@@ -20,7 +20,8 @@ enum EngineNote {
 
 @MainActor
 final class EngineGuest: GuestControl {
-    func setSettingsPause(_ on: Bool) { vision_settings_pause(on ? 1 : 0) }
+    func setPaused(_ on: Bool) { vision_pause(on ? 1 : 0) }
+    func setSettingsOpen(_ on: Bool) { vision_settings_open(on ? 1 : 0) }
 }
 
 @MainActor

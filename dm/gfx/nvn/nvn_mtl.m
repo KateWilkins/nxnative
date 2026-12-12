@@ -23116,14 +23116,14 @@ static int encode_args_full(__unsafe_unretained id<MTLCommandEncoder> en, __unsa
                 }
                 const p_bind_buf *u = reg < 16 ? (b->kind == NVN_RB_UBOP ? &S.ubo[nvn_stage][reg] : &S.ssbo[nvn_stage][reg]) : NULL; void *mb; uint64_t mo = 0, gpu = 0;
                 static struct { uint64_t gen; pc_ent pc; } g_sbm[NVN_RESOURCE_STAGES][16];
-                if (u && u->addr && u->size) {
-                    uint64_t sz = u->size, wlen = 0, blen = 0; int ok = 0;
-                    int sm = b->kind == NVN_RB_SBUFP && reg < 16 && pc_tp() == g_pc_rep_tp;
+                if (u && u->addr && (u->size || b->kind == NVN_RB_SBUFP)) {
+                    uint64_t sz = u->size ? u->size : MTL_LEN_UNKNOWN, wlen = 0, blen = 0; int ok = 0;
+                    int sm = b->kind == NVN_RB_SBUFP && u->size && reg < 16 && pc_tp() == g_pc_rep_tp;
                     if (sm && g_sbm[nvn_stage][reg].gen == pgen && u->addr >= g_sbm[nvn_stage][reg].pc.lo && u->addr < g_sbm[nvn_stage][reg].pc.hi && sz <= UINT64_MAX - u->addr && pc_holds(&g_sbm[nvn_stage][reg].pc, u->addr, sz)) {
                         mo = u->addr - g_sbm[nvn_stage][reg].pc.base; gpu = g_sbm[nvn_stage][reg].pc.gpu + mo; blen = g_sbm[nvn_stage][reg].pc.blen;
                         wlen = u->size;
                         ok = 1;
-                    } else if (mtl_gpu_addr_len(u->addr, sz, &mb, &mo, &gpu, &blen)) {
+                    } else if (u->size ? mtl_gpu_addr_len(u->addr, sz, &mb, &mo, &gpu, &blen) : mtl_gpu_addr_len_why(u->addr, MTL_LEN_UNKNOWN, &mb, &mo, &gpu, &blen, "SBUFP size=0")) {
                         if (sm) { const pc_ent *c = pc_get(u->addr, sz); if (c && c->buf == (__bridge id<MTLBuffer>)mb) { g_sbm[nvn_stage][reg].gen = pgen; g_sbm[nvn_stage][reg].pc = *c; } else g_sbm[nvn_stage][reg].pc.hi = 0; }
                         wlen = sbw_len(u->size, mb, mo); ok = 1;
                     } else if (u->size > 1) {
@@ -23134,7 +23134,7 @@ static int encode_args_full(__unsafe_unretained id<MTLCommandEncoder> en, __unsa
                         }
                     }
                     uint64_t room = blen > mo ? blen - mo : 0;
-                    if (sbuf_sparse(sblen, b, u->addr, u->size, room))
+                    if (u->size && sbuf_sparse(sblen, b, u->addr, u->size, room))
                         return encode_args_slow(en, sh, nvn_stage, metal_vertex, rt, arg_len, render_binding);
                     if (ok) {
                         p[b->aid] = gpu;
@@ -23464,7 +23464,10 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
             const p_bind_buf *u = reg < 16 ? (b->kind == NVN_RB_UBOP ? &S.ubo[nvn_stage][reg] : &S.ssbo[nvn_stage][reg]) : NULL;
             void *mb; uint64_t mo, gpu, blen = 0;
             // Bind the first Metal buffer directly. A sized sparse binding can also address later mapped pages through sbuf_sparse.
-            int hit = u && u->addr && u->size && mtl_gpu_addr_len(u->addr, u->size, &mb, &mo, &gpu, &blen);
+            // In NVN, BindStorageBuffer with a non-zero address and size == 0 binds an unbounded storage buffer (BotW particles, DKB ModelCluster);
+            // BindUniformBuffer with size == 0 unbinds the slot (zero/dummy).
+            int hit = u && u->addr && (u->size ? mtl_gpu_addr_len(u->addr, u->size, &mb, &mo, &gpu, &blen)
+                                               : (b->kind == NVN_RB_SBUFP && mtl_gpu_addr_len_why(u->addr, MTL_LEN_UNKNOWN, &mb, &mo, &gpu, &blen, "SBUFP size=0")));
             if (!hit && u && u->addr && u->size > 1) {
                 uint64_t plo = 0, phi = 0;
                 uint64_t clamped = mtl_pool_span(u->addr, &plo, &phi) && phi > u->addr && u->size > phi - u->addr ? phi - u->addr : 1;
@@ -23479,7 +23482,7 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
             has_sparse_buf |= sparse != 0;
             if (hit) {
                 __unsafe_unretained id<MTLBuffer> buf = (__bridge id<MTLBuffer>)mb;
-                sbq_slot *qs = nvn_stage == 5 && b->kind == NVN_RB_SBUFP && !sparse && (!b->rw || (reg < 32 && (sh->sb_ro >> reg & 1))) && u->size <= SBQ_MAX && mtl_sb_snap_on() ? sbq_find(sh, u->addr, u->size) : NULL;
+                sbq_slot *qs = nvn_stage == 5 && b->kind == NVN_RB_SBUFP && !sparse && u->size && (!b->rw || (reg < 32 && (sh->sb_ro >> reg & 1))) && u->size <= SBQ_MAX && mtl_sb_snap_on() ? sbq_find(sh, u->addr, u->size) : NULL;
                 if (qs) {
                     slots[aid] = qs->gpu; USE((__bridge id<MTLBuffer>)qs->buf, MTLResourceUsageRead);
                     sblen_put_len(sblen, b, qs->len, 0);
@@ -25181,7 +25184,7 @@ static __attribute__((noinline)) void sh_lists_make(NvShader *sh) {
             case NVN_RB_TEXU: case NVN_RB_SAMPU: case NVN_RB_SBUFU: case NVN_RB_SBUFQ: case NVN_RB_IMGU: case NVN_RB_TBUFU: sh->buf_idx[m++] = (uint8_t)i; break;
             default: break;
         }
-        if (sh->rf.b[i].kind == NVN_RB_SBUFU || sh->rf.b[i].kind == NVN_RB_SBUFQ || sh->rf.b[i].kind == NVN_RB_GMEM) unk = 1;
+        if (sh->rf.b[i].kind == NVN_RB_SBUFP || sh->rf.b[i].kind == NVN_RB_SBUFU || sh->rf.b[i].kind == NVN_RB_SBUFQ || sh->rf.b[i].kind == NVN_RB_GMEM) unk = 1;
     }
     sh->tex_n = (uint8_t)n; sh->buf_n = (uint8_t)m; sh->has_unk_buf = (uint8_t)unk; __atomic_store_n(&sh->lists_nb, sh->rf.nb + 1, __ATOMIC_RELEASE);
     os_unfair_lock_unlock(&g_sh_lists_lock);
@@ -25189,7 +25192,7 @@ static __attribute__((noinline)) void sh_lists_make(NvShader *sh) {
 static inline void sh_lists(NvShader *sh) { if (__builtin_expect(__atomic_load_n(&sh->lists_nb, __ATOMIC_ACQUIRE) != sh->rf.nb + 1, 0)) sh_lists_make(sh); }
 static inline int sh_tex_list(NvShader *sh, const uint8_t **l) { sh_lists(sh); *l = sh->tex_idx; return sh->tex_n; }
 static inline int sh_buf_list(NvShader *sh, const uint8_t **l) { sh_lists(sh); *l = sh->buf_idx; return sh->buf_n; }
-// Pre-promote any chunked large pool that a shader's unknown-length bindings (SBUFU / SBUFQ / GMEM) will touch, before a render or compute encoder opens, so old chunks are drained and freed first.
+// Pre-promote any chunked large pool that a shader's unknown-length bindings (size=0 SBUFP / SBUFU / SBUFQ / GMEM) will touch, before a render or compute encoder opens, so old chunks are drained and freed first.
 static void big_prepare_shader(NvShader *sh, int nvn_stage) {
     if (!sh || !atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed)) return;
     sh_lists(sh);
@@ -25197,7 +25200,12 @@ static void big_prepare_shader(NvShader *sh, int nvn_stage) {
     int gm = 0;
     for (int i = 0; i < sh->buf_n; i++) {
         const nvn_rbind *b = &sh->rf.b[sh->buf_idx[i]];
-        if (b->kind == NVN_RB_SBUFU) {
+        if (b->kind == NVN_RB_SBUFP) {
+            if (b->reg < 16) {
+                const p_bind_buf *u = &S.ssbo[nvn_stage][b->reg];
+                if (u->addr && !u->size) big_prepare_addr(u->addr, "SBUFP size=0");
+            }
+        } else if (b->kind == NVN_RB_SBUFU) {
             uint64_t addr = 0; ubo_read(nvn_stage, b->reg, b->off, 8, &addr);
             big_prepare_addr(ucb_handle_addr(addr), "SBUFU");
         } else if (b->kind == NVN_RB_SBUFQ) {
@@ -26808,7 +26816,11 @@ static inline __attribute__((always_inline)) int ubd_conflict_b(__unsafe_unretai
             if (b->n) { if (ubd_hits(0, UINT64_MAX)) return 1; }
             else { uint64_t addr; ubo_read(st, b->reg, b->off, 8, &addr); if (ubd_sbuf_addr_hit(ucb_handle_addr(addr))) return 1; }
         } }
-    else if (b->kind == NVN_RB_SBUFP || b->kind == NVN_RB_UBOP) { if (ubd_hits(u->addr, u->addr + (u->size ? u->size : 1))) return 1; }
+    else if (b->kind == NVN_RB_SBUFP) {
+        if (u->size) { if (ubd_hits(u->addr, u->addr + u->size)) return 1; }
+        else if (ubd_sbuf_addr_hit(u->addr)) return 1;
+    }
+    else if (b->kind == NVN_RB_UBOP) { if (u->size && ubd_hits(u->addr, u->addr + u->size)) return 1; }
     return 0;
 }
 static int ubd_conflict_sh_(__unsafe_unretained NvShader *sh, int st) {
@@ -26947,7 +26959,7 @@ static int rtmd_conflict_sh(__unsafe_unretained NvShader *sh, int st) {
             case NVN_RB_SBUFP:
                 if (b->reg < 16) {
                     const p_bind_buf *u = &S.ssbo[st][b->reg];
-                    if (u->addr && rtmd_hits_range(u->addr, u->addr + (u->size ? u->size : 1))) return 1;
+                    if (u->addr && (u->size ? rtmd_hits_range(u->addr, u->addr + u->size) : rtmd_sbuf_addr_hit(u->addr))) return 1;
                 }
                 break;
             case NVN_RB_CBUF: case NVN_RB_UBOP: case NVN_RB_TEXU: case NVN_RB_SAMPU:
@@ -27483,7 +27495,14 @@ static void lc_resolve_stage(NvShader *sh, int st) {
             case NVN_RB_SBUFP:
                 if (b->reg < 16) {
                     const p_bind_buf *u = &S.ssbo[st][b->reg];
-                    if (u->addr) lc_land_storage_range(u->addr, u->addr + (u->size ? u->size : 1));
+                    if (u->addr) {
+                        if (u->size) lc_land_storage_range(u->addr, u->addr + u->size);
+                        else {
+                            uint64_t plo = 0, phi = 0;
+                            if (mtl_pool_span(u->addr, &plo, &phi) && phi > u->addr) lc_land_storage_range(u->addr, phi);
+                            else sbuf_any = 1;
+                        }
+                    }
                 }
                 break;
             case NVN_RB_SBUFQ: {

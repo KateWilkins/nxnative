@@ -69,8 +69,21 @@ class JobSelection(unittest.TestCase):
         self.assertEqual(check_ci.select_jobs(['dm/gfx/tools/own_compilers.py'], fast=True), ['lint-python', 'tool-tests'])
         self.assertEqual(
             check_ci.select_jobs(['dm/gfx/tools/host_msl.py']),
-            ['lint-python', 'tool-tests', 'host-tests', 'sanitizers', 'build'],
+            ['lint-python', 'tool-tests', 'host-tests', 'sanitizers', 'build', 'ios-build'],
         )
+        self.assertEqual(
+            check_ci.select_jobs(['dm/tools/gen_arm32_bridges.py']),
+            ['lint-python', 'tool-tests', 'lint-c', 'host-tests', 'sanitizers', 'build', 'ios-build'],
+        )
+        self.assertEqual(
+            check_ci.select_jobs(['dm/tools/arm32_xlate.c']),
+            ['tool-tests', 'host-tests', 'sanitizers', 'build'],
+        )
+        self.assertEqual(
+            check_ci.select_jobs(['dm/host/Makefile']),
+            ['tool-tests', 'lint-c', 'host-tests', 'sanitizers', 'build', 'ios-build'],
+        )
+        self.assertIn('dm/tools/tests/test_host_headers.py', check_ci.select_tool_tests(['dm/host/Makefile']).files)
 
     def test_host_c_change_triggers_full_c_pipeline_and_focused_tool_tests(self):
         self.assertEqual(

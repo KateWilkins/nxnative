@@ -78,6 +78,7 @@
 #   · PARC (Yakuza Kiwami): GLSLC outputs in SLLZ-compressed effects and stages, see parc.py
 #   · BPAK (Jade, Beyond Good & Evil - 20th Anniversary Edition): LZ4-compressed .sbc records with separate NVN stages; see bpak_shaders
 #   · BL (Tactics Ogre: Reborn): a scrambled ZIP member in Data/Shaders/Shader.dat holds an ARC with GLSLC outputs, see bl_shader_archive
+#   · Kha / Kinc (CrossCode): Haxe Unserializer Bytes strings (s<len>:<haxe-base64>) in main, each decoding to {u32 control_len, control, u32 code_len, code, reflection}, see kha_shaders
 # Code area: 0x30 header + (graphics) 0x50 SPH + instructions; header magic 0x12345678 for graphics, 0x12345679 for compute. The control section starts with 0x98761234, +0x704 = code area length,
 #   +0x700 = start of the c1 constant segment within the code area; for compute +0x748 thread group xyz (u32 ×3), +0x754 shared memory bytes (checked one by one against PC reflection on D2R's 22 compute shaders).
 # Stage: BNSH uses the stage slot; BAHS uses bits 10..13 of SPH word 0 (1 vertex 2 hull 3 domain 4 geometry 5 pixel), and a compute header means compute.
@@ -5092,6 +5093,7 @@ def sarc_members(d, label='SARC'):
     entry = struct.Struct(order + 'IIII')
     for i in range(n):
         _, attr, s, e = entry.unpack_from(d, hl + 12 + entry.size * i)
+        if s == e and s <= len(d) - doff + 0x100: continue   # empty trailing member whose aligned start sits just past unpadded EOF (Pikmin 3 Deluxe: 0-byte exist.bin in 135 .szs archives)
         if not s <= e <= len(d) - doff: red(f'{label}: SARC member {i} at {s:#x}..{e:#x} of the data lies outside its {len(d) - doff:#x} bytes')
         if attr >> 24:   # up to the name's own NUL: splitting the rest of the archive per member was quadratic (Fire Emblem Fortune's Weave's Layout/Common.arc.zst: 6 minutes)
             o = names + (attr & 0xffffff) * 4; z = d.find(b'\0', o)
@@ -7091,6 +7093,67 @@ def spelunky_shaders(img, label):
     return found
 
 
+HAXE_B64_DEC = {c: i for i, c in enumerate(b'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789%:')}
+KHA_SHADER_MAGIC = b'ADQSdp'   # bytes 3..7 of {u32 ctl_len (< 16 MiB), CTL_MAGIC 34 12 76 98} in Haxe base64
+KHA_SHADER_RE = re.compile(rb's(\d{3,7}):([A-Za-z0-9%:]{4}ADQSdp[A-Za-z0-9%:]+)')
+
+
+def haxe_b64_decode(data):
+    """Decode Haxe Unserializer's base64 byte alphabet (A-Za-z0-9%:, unpadded)."""
+    out = bytearray()
+    n = len(data)
+    i = 0
+    while i + 3 < n:
+        a, b, c, d = HAXE_B64_DEC[data[i]], HAXE_B64_DEC[data[i + 1]], HAXE_B64_DEC[data[i + 2]], HAXE_B64_DEC[data[i + 3]]
+        out.append((a << 2) | (b >> 4))
+        out.append(((b & 15) << 4) | (c >> 2))
+        out.append(((c & 3) << 6) | d)
+        i += 4
+    rem = n - i
+    if rem == 2:
+        out.append((HAXE_B64_DEC[data[i]] << 2) | (HAXE_B64_DEC[data[i + 1]] >> 4))
+    elif rem == 3:
+        a, b, c = HAXE_B64_DEC[data[i]], HAXE_B64_DEC[data[i + 1]], HAXE_B64_DEC[data[i + 2]]
+        out.append((a << 2) | (b >> 4))
+        out.append(((b & 15) << 4) | (c >> 2))
+    elif rem == 1:
+        raise ValueError('truncated Haxe base64 payload')
+    return bytes(out)
+
+
+def kha_shaders(img, label):
+    """Kha / Kinc Switch NVN shaders embedded in main as Haxe Unserializer Bytes strings (s<len>:<haxe-base64>).
+    Each decoded blob is {u32 control_len, control, u32 code_len, code, reflection table} (kinc_g4_shader_init)."""
+    found = []
+    for m in KHA_SHADER_RE.finditer(img):
+        slen = int(m.group(1))
+        body = m.group(2)
+        if len(body) < slen:
+            continue
+        where = f'{label}#KHA@{m.start():#x}'
+        try:
+            raw = haxe_b64_decode(body[:slen])
+        except ValueError as error:
+            red(f'{where}: {error}')
+        if len(raw) < 0x768 or raw[4:8] != CTL_MAGIC:
+            continue
+        ctl_size, = field(raw, '<I', 0, where)
+        ctl = span(raw, 4, ctl_size, where)
+        code_size, = field(raw, '<I', 4 + ctl_size, where)
+        code = span(raw, 8 + ctl_size, code_size, where)
+        stored_ctl, = field(ctl, '<I', 0x20, where)
+        if stored_ctl > ctl_size:
+            red(f'{where}: control length {stored_ctl:#x} exceeds {ctl_size:#x}')
+        ctl = ctl[:stored_ctl]
+        stage = glslc_stage(ctl, code)
+        if not stage:
+            red(f'{where}: invalid shader stage')
+        if why := check(where, stage, ctl, code):
+            red(f'{where}: {why}')
+        found.append((where, stage, ctl, code))
+    return found
+
+
 def scan_batch(jobs):   # scan_file over a batch of jobs, in a pool worker
     return [scan_file(j) for j in jobs]
 
@@ -7285,6 +7348,8 @@ def main():
         found += retro_main_forms(img, 'main' + ('@' + tag if tag else ''))   # Retro's startup material archive, LZSS in main (Donkey Kong Country: Tropical Freeze)
         if b'spel2:/Data/ShadersNX/' in img:
             found += spelunky_shaders(img, 'main' + ('@' + tag if tag else ''))
+        if KHA_SHADER_MAGIC in img:
+            found += kha_shaders(img, 'main' + ('@' + tag if tag else ''))
         if RGXD in img: found += rgxd_shaders(img, 'main' + ('@' + tag if tag else ''))   # RAGE's built-in effects (Red Dead Redemption: 20 in main's data, 168 shaders that shaders.rpf lacks)
         if CGSB in img: found += cgsb_scan(img, 'main' + ('@' + tag if tag else ''))   # FromSoftware Switch 2 embedded CGSB shaders in main
         found += raw_shaders(img, 'main' + ('@' + tag if tag else ''),

@@ -168,7 +168,14 @@ def match_any(path: str, patterns: tuple[str, ...]) -> bool:
 
 
 def is_lint_c_path(path: str) -> bool:
-    if path in ('.clang-tidy', 'dm/tools/lint_c.py', 'dm/tools/lint_c_baseline.tsv', '.github/workflows/lint-c.yml', 'dm/mac/min_os.mk'):
+    if path in (
+        '.clang-tidy',
+        'dm/tools/lint_c.py',
+        'dm/tools/lint_c_baseline.tsv',
+        'dm/tools/gen_arm32_bridges.py',
+        '.github/workflows/lint-c.yml',
+        'dm/mac/min_os.mk',
+    ):
         return True
     if path.startswith('dm/host/'):
         return True
@@ -190,7 +197,7 @@ def is_lint_c_source(path: str) -> bool:
 
 
 def is_host_or_gfx_code(path: str) -> bool:
-    if path in ('.github/workflows/tests.yml', 'dm/mac/min_os.mk'):
+    if path in ('.github/workflows/tests.yml', 'dm/mac/min_os.mk', 'dm/tools/gen_arm32_bridges.py', 'dm/tools/arm32_xlate.c'):
         return True
     if path.startswith(('dm/host/', 'dm/sanitizers/')):
         return True
@@ -218,7 +225,7 @@ def is_build_path(path: str, profiles: tuple[str, ...]) -> bool:
 
 
 def is_ios_build_path(path: str, *, full: bool = False) -> bool:
-    if path == '.github/workflows/tests.yml':
+    if path in ('.github/workflows/tests.yml', 'dm/host/Makefile', 'dm/tools/gen_arm32_bridges.py', 'dm/gfx/tools/host_msl.py'):
         return True
     if path.startswith('dm/ios/') and not path.startswith('dm/ios/tests/'):
         return True

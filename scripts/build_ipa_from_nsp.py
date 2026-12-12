@@ -937,6 +937,7 @@ def check_aarch64(exefs, what, hint=''):   # main.npdm's 64-bit instruction flag
 
 
 def check_versions_aarch64(dirs, logs, g, name):   # every extracted version of a game that has a profile; names the version and the registered ones that can be packed instead
+    if getattr(g, 'get', lambda *_: '')('arch', '') == '32': return   # 32-bit ARM profile (AOT translated via arm32_xlate)
     for ver, d in dirs.items():
         xlog = logs / f'extract_{ver}.log'
         dv = re.search(r'display version ([^\r\n]+)', xlog.read_text(errors='replace')) if xlog.is_file() else None
@@ -1844,30 +1845,53 @@ def trinity_refresh_matched(patched):
 
 
 def stage_upgrade_split(game, app, dlc_roms):
-    """Switch 2 Edition upgrade packs (Breath of the Wild 04007EF00011E001) ship program 0's Switch 1 RomFS separately from program 1's .nrr stub and mount the upgrade add-on (aoc/3.img,
-    System/AoCUpgradeVersion.txt) only when content:/System/Version.txt is absent. Single-program NUPs that flatten program 0 into program 1's RomFS.img while leaving the upgrade add-on in
-    aoc/ break that check. Reconstruct the native split without touching RomFS.img: clone RomFS.img to romfs_programs/0.img (APFS copy-on-write) and build a .nrr-only RomFS.upgrade_stub.img."""
+    """Reconstruct the native two-program layout for single-program Switch 2 Edition NUPs that flatten program 0's Switch 1 RomFS into program 1's RomFS.img while leaving the upgrade
+    add-on separate in aoc/. Without modifying RomFS.img, clone it to romfs_programs/0.img (APFS copy-on-write) and build a minimal RomFS.upgrade_stub.img so program 1 mounts
+    conorig: (program 0) and aocup: (the upgrade add-on). Returns (stub, keep_base_shaders), or (None, False) when nothing needs splitting:
+    - System/Version.txt + .nrr/*.nrr (Breath of the Wild 04007EF00011E001): .nrr-only stub; split_shaders uses the stub so Switch 1's unused NVN1 shaders are skipped.
+    - System/AddressTable + System/RegionLangMask.txt (Super Mario Bros. Wonder 040015100B514001): System/RegionLangMask.txt-only stub; split_shaders keeps the flattened image
+      because the Switch 2 profile's Effect, Lib and Layout shader tables include archives from program 0."""
     if not (app & 0xfff) or not dlc_roms:
-        return None
+        return None, False
     source = rfs.source(game)
     if not rfs.is_image(source):
-        return None
+        return None, False
     prog0 = game / pack_nup.PROGRAMS / '0.img'
     staged_mark = prog0.with_name('0.img.staged')
     if prog0.exists() and not staged_mark.is_file():
-        return None
-    if not (source / 'System/Version.txt').is_file():
-        return None
-    if (source / 'System/AoCUpgradeVersion.txt').is_file() or (source / 'Model/TexH.sbyml').is_file():
-        return None
-    nrr_dir = source / '.nrr'
-    if not nrr_dir.is_dir():
-        return None
-    nrrs = sorted(p for p in nrr_dir.iterdir() if p.is_file() and p.name.endswith('.nrr'))
-    if not nrrs:
-        return None
-    if not any((rfs.Path(d) / 'System/AoCUpgradeVersion.txt').is_file() for d in dlc_roms):
-        return None
+        return None, False
+
+    stub_tag = stub_files = label = None
+    keep_base_shaders = False
+    if ((source / 'System/Version.txt').is_file()
+            and not (source / 'System/AoCUpgradeVersion.txt').is_file()
+            and not (source / 'Model/TexH.sbyml').is_file()
+            and (source / '.nrr').is_dir()):
+        nrrs = sorted(p for p in (source / '.nrr').iterdir() if p.is_file() and p.name.endswith('.nrr'))
+        if nrrs and any((rfs.Path(d) / 'System/AoCUpgradeVersion.txt').is_file() for d in dlc_roms):
+            stub_tag = 'upgrade-stub-v1'
+            stub_files = [(f'.nrr/{p.name}', p.read_bytes()) for p in nrrs]
+            label = '.nrr-only'
+    elif ((source / 'System/AddressTable').is_dir()
+            and (source / 'System/RegionLangMask.txt').is_file()
+            and not (source / 'System/AocUpgradeVersion.txt').is_file()):
+        def has_separate_upgrade_tables(d):
+            root = rfs.Path(d)
+            if not (root / 'System/AocUpgradeVersion.txt').is_file():
+                return False
+            return any(
+                p.is_file() and not (source / sub / p.name).is_file()
+                for sub in ('System/AddressTable', 'System/HeapSize')
+                if (root / sub).is_dir()
+                for p in (root / sub).iterdir()
+            )
+        if any(has_separate_upgrade_tables(d) for d in dlc_roms):
+            stub_tag = 'upgrade-stub-v2'
+            stub_files = [('System/RegionLangMask.txt', (source / 'System/RegionLangMask.txt').read_bytes())]
+            keep_base_shaders = True
+            label = 'System/RegionLangMask.txt-only'
+    if stub_files is None:
+        return None, False
 
     source_id = romfs_image.file_identity(source)
     prog0.parent.mkdir(parents=True, exist_ok=True)
@@ -1880,20 +1904,20 @@ def stage_upgrade_split(game, app, dlc_roms):
 
     stub = game / 'RomFS.upgrade_stub.img'
     stub_key = stub.with_suffix('.key')
-    nrr_data = [(p.name, p.read_bytes()) for p in nrrs]
-    key_in = fingerprint('upgrade-stub-v1', source_id, [(n, hashlib.sha256(b).hexdigest()) for n, b in nrr_data])
+    key_in = fingerprint(stub_tag, source_id, [(rel, hashlib.sha256(b).hexdigest()) for rel, b in stub_files])
     if not (stub.is_file() and reused(stub_key, fingerprint(key_in, romfs_image.file_identity(stub))) is not None):
         with tempfile.TemporaryDirectory(prefix='upgrade-stub-', dir=game) as tmp:
             root = Path(tmp) / 'romfs'
-            (root / '.nrr').mkdir(parents=True)
-            for name, data in nrr_data:
-                (root / '.nrr' / name).write_bytes(data)
+            for rel, data in stub_files:
+                dst = root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(data)
             part = Path(tmp) / stub.name
             romfs_image.pack(root, part)
             os.replace(part, stub)
         stub_key.write_text(f'{fingerprint(key_in, romfs_image.file_identity(stub))}\n')
-    say(f'Switch 2 Edition upgrade pack: staged flattened base RomFS as {pack_nup.PROGRAMS}/0.img and .nrr-only program {app & 0xfff} stub ({stub.name})')
-    return rfs.Path(stub)
+    say(f'Switch 2 Edition upgrade pack: staged flattened base RomFS as {pack_nup.PROGRAMS}/0.img and {label} program {app & 0xfff} stub ({stub.name})')
+    return rfs.Path(stub), keep_base_shaders
 
 
 def packed_romfs(repo, game, app, *, trinity_overlay=None, source=None):
@@ -2237,24 +2261,70 @@ def provisional_modules(g, exe_dir, nros):
     return set_keys(g, {'modules': (' '.join(mods), f'the NROs the game loads at run time import from {why}, which main does not')} if add else {}, 'After the NRO collection', edit=row)
 
 
+def ensure_arm32_xlate(repo, dst_dir, logs):
+    """Compile dm/tools/arm32_xlate.c on demand into dst_dir/arm32_xlate and reuse when inputs match."""
+    src = repo / 'dm/tools/arm32_xlate.c'
+    hdr = repo / 'dm/host/arm32.h'
+    exe = dst_dir / 'arm32_xlate'
+    kf = dst_dir / 'arm32_xlate.key'
+    key = fingerprint(('files', [src, hdr]))
+    if exe.is_file() and reused(kf, key) is not None:
+        return exe
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    tmp = dst_dir / 'arm32_xlate.partial'
+    run(['clang', '-O2', '-Wall', '-Wextra', '-Wno-unused-function', f'-I{repo / "dm/host"}', str(src), '-o', str(tmp)], logs / 'build_arm32_xlate.log')
+    tmp.replace(exe)
+    kf.write_text(f'{key}\n')
+    return exe
+
+
 def rewrite(py, repo, exe_dir, out, env, logs, g, provisional=False, *, romfs=None, dlc_roms=()):
-    """patch_nso.py on every code module (each writes its own <module>.* files, all the same build_src.sha256 line), each with its log, as many at once as the Mac has cores.
+    """patch_nso.py (or arm32_xlate for 32-bit ARM titles) on every code module, each with its log, as many at once as the Mac has cores.
     The modules are the profile's and the NROs the game registers (collect_nros; nro.tsv beside them lists those); a provisional profile first gets the subsdks those NROs import from, and its build row every module it lists (provisional_modules).
-    Reused when the modules, patch_nso.py (with jump_solver.py, nso.py, nso_code.py, nso_asm.py and the selected profile's function rules / the patch files of their builds), its switches and capstone are as at the
-    last successful rewrite (Monster Hunter Rise's main alone takes 5.5 min). Returns the profile"""
+    Reused when the modules, rewriter/translator and inputs are unchanged. Returns the profile"""
     import capstone
     try: workers = int(env['DM_REWRITE_J']) if env.get('DM_REWRITE_J') else None
     except ValueError: raise BuildError('DM_REWRITE_J must be a positive integer') from None
     if workers is not None and workers < 1: raise BuildError('DM_REWRITE_J must be a positive integer')
     PROG.stage('rewrite', step='checking the inputs')
+    is_arm32 = 'pg' in globals() and not pg.aarch64(exe_dir / 'main.npdm')
     nro_dir = out.with_name('nro_' + out.name.removeprefix('patched_'))
-    nros = collect_nros(py, repo, romfs if romfs is not None else rfs.source(exe_dir.parent), nro_dir, env, logs, dlc_roms=dlc_roms)
-    if provisional: g = provisional_modules(g, exe_dir, nros)
+    nros = {} if is_arm32 else collect_nros(py, repo, romfs if romfs is not None else rfs.source(exe_dir.parent), nro_dir, env, logs, dlc_roms=dlc_roms)
+    if provisional and not is_arm32: g = provisional_modules(g, exe_dir, nros)
     mods = g.modules_in(exe_dir)   # a version may lack a module of the profile another version has (game.py build_modules)
     manifest = nro_dir / 'nro.tsv'
     src = {m: exe_dir / m for m in mods} | nros
     names = list(src)
     kf = out.with_name(out.name + '.key')
+    if is_arm32:
+        key = fingerprint(('files', [repo / 'dm/tools/arm32_xlate.c', repo / 'dm/host/arm32.h'] + list(src.values())), names, 'arm32')
+        if rewrite_outputs_complete(out, names, False, arm32=True) and reused(kf, key) is not None:
+            PROG.end(f'{", ".join(mods)} (arm32), reused (inputs unchanged)')
+            return g
+        xlate = ensure_arm32_xlate(repo, out.parent, logs)
+        tmp = out.with_name(out.name + '.partial'); rmtree(tmp); tmp.mkdir(parents=True); logs.mkdir(parents=True, exist_ok=True)
+        PROG.set(step=', '.join(mods) + ' (arm32)', done=0, total=len(names), unit='modules')
+        cores = max(2, os.cpu_count() or 4)
+        try:
+            proc_group.run_parallel(
+                names, cores,
+                lambda m: [str(xlate), str(src[m]), str(tmp / m)],
+                lambda m: logs / f'rewrite_{m}.log',
+                env=env, tool='arm32_xlate',
+                on_done=lambda done: PROG.set(done=done),
+            )
+        except proc_group.ParallelError as e:
+            PROG.end(ok=False)
+            with open(e.log, errors='replace') as lf: tail = ''.join(collections.deque(lf, maxlen=40)).rstrip('\n')
+            PROG.say(f'---- last lines of {e.log} ----\n' + tail)
+            raise BuildError(f'arm32_xlate exit code {e.returncode} on {e.item} (full output: {e.log})') from None
+        missing = missing_rewrite_outputs(tmp, names, False, arm32=True)
+        if missing:
+            PROG.end(ok=False)
+            raise BuildError(f'arm32_xlate finished without expected outputs: {", ".join(missing)}')
+        rmtree(kf); swap_in(tmp, out); kf.write_text(f'{key}\n')
+        PROG.end(', '.join(mods) + ' (arm32)')
+        return g
     # the repository profile's build rows decide which builds the rewriter treats as the game's own (SDK-wide function patches skip those), so they are inputs too
     try: own = [l for l in (repo / 'dm/games' / Path(env.get('DM_GAME') or '-').name / 'game.tsv').read_text(encoding='utf-8').splitlines() if l.startswith('build\t')]
     except OSError: own = []
@@ -2405,14 +2475,14 @@ def build_mac_host(repo, out, env, logs, g):
     and the macOS SDK) are as at the last build into out. The host runs the game's own arm64 code natively, so an Intel Mac stops here (GitHub issue #54)"""
     if not apple_silicon(): raise BuildError('this step boots the game in the Mac host, which runs the game\'s own arm64 code natively: it needs a Mac with Apple silicon, and this Mac has an Intel processor')
     host = repo / 'dm/host'
-    run(['make', '-s', f'GAME={g.id}', f'gen/{g.id}/game_profile.h', 'gen/vpx/libvpx.a', 'gen/dav1d/libdav1d.a', 'gen/opus/libopus.a', 'host_msl'], logs / 'mac_host_make.log', env=env, cwd=host)
+    run(['make', '-s', f'GAME={g.id}', 'host_headers', 'gen/vpx/libvpx.a', 'gen/dav1d/libdav1d.a', 'gen/opus/libopus.a'], logs / 'mac_host_make.log', env=env, cwd=host)
     built = host / f'gen/{g.id}/dmhost'
     dry = subprocess.run(['make', '-n', '-B', f'GAME={g.id}', f'gen/{g.id}/dmhost'], env=env, cwd=host, capture_output=True, text=True)
     cmd = [l for l in dry.stdout.splitlines() if l.startswith('clang') and f' -o gen/{g.id}/' in l]   # the host's compiles and its link, not the libraries'
     if not any(f' -o gen/{g.id}/dmhost ' in l for l in cmd): raise BuildError(f'make -n gave no link line for the Mac host: {dry.stderr.strip()[-500:]}')
     kf, tp = out.with_name(out.name + '.key'), repo / 'dm/third_party'
     srcs = [p for d in HOST_DIRS for p in sorted((repo / d).iterdir()) if p.is_file() and p.suffix in ('.c', '.m', '.h', '.S', '.inc')]
-    common = fingerprint(cmd, ('files', [host / f'gen/{g.id}/game_profile.h', host / 'gen/msl-macosx/host_msl_gen.h', host / 'gen/vpx/libvpx.a', host / 'gen/dav1d/libdav1d.a', host / 'gen/opus/libopus.a', tp / 'stb_vorbis/stb_vorbis.c']),
+    common = fingerprint(cmd, ('files', [host / f'gen/{g.id}/game_profile.h', host / 'gen/msl-macosx/host_msl_gen.h', host / 'gen/arm32_bridges_gen.h', host / 'gen/vpx/libvpx.a', host / 'gen/dav1d/libdav1d.a', host / 'gen/opus/libopus.a', tp / 'stb_vorbis/stb_vorbis.c']),
                          ('tree', tp / 'vulkan-headers/include'), ('tree', tp / 'libvpx/vpx'), ('tree', tp / 'dav1d/include'), ('tree', tp / 'opus/include'), ('cmd', ['clang', '--version']), ('cmd', ['xcrun', '--show-sdk-build-version']), env=env)
     key = fingerprint(common, ('files', srcs))
     chain = repo / CHAIN_H
@@ -4681,8 +4751,9 @@ def _main(args, cleanup):
     PROG.add(glslc + vkcap + glcap + uedec + (gfx == 'nvn') + 2 * nvn_gl)
     aoc = stage_external_dlc(work, aoc_dir) if aoc_dir is not None else extract_aoc(nx, keys, repo, work, app, fam, logs)
     dlc_roms = sorted(p for p in aoc.iterdir() if not p.name.startswith('._') and (p.is_dir() or p.suffix.lower() == '.img')) if aoc else []
-    upgrade_stub = stage_upgrade_split(game, app, dlc_roms)
+    upgrade_stub, keep_base_shaders = stage_upgrade_split(game, app, dlc_roms)
     game_romfs = upgrade_stub or rfs.source(game)
+    split_romfs = rfs.source(game) if keep_base_shaders else game_romfs   # Wonder's flattened image stays what the shader split reads (Effect, Lib and Layout archives from program 0)
     if provisional and upgrade_stub is not None:
         g = reconcile_provisional_marker(g, game_romfs)
     base = next((dirs[v] for v in versions if picks[v][1] is None), dirs[versions[0]])   # the folder the base game was extracted to alone
@@ -4794,7 +4865,7 @@ def _main(args, cleanup):
             return g
         derive_dlc = (lambda: derive_shader_tables('the optional shader content differs from the registered tables (DLC or gameplay captures)')) if not write_tables else None
         derive_compute = (lambda: derive_shader_tables('the reader decoded additional compute kernels from this registered build')) if not write_tables else None
-        pkey = split_shaders(py, repo, [game_romfs if v == pkg_ver else rfs.source(dirs[v]) for v in sv], [dirs[v] / 'ExeFS/main' for v in sv], sh / 'pkg', env, logs, g, own, oodle, dlc_roms, derive_dlc, derive_compute, glslc_play=play, write_tables=write_tables)
+        pkey = split_shaders(py, repo, [split_romfs if v == pkg_ver else rfs.source(dirs[v]) for v in sv], [dirs[v] / 'ExeFS/main' for v in sv], sh / 'pkg', env, logs, g, own, oodle, dlc_roms, derive_dlc, derive_compute, glslc_play=play, write_tables=write_tables)
         if observed_glslc is not None: check_glslc_coverage(observed_glslc, g)
         seen = seen_keys(g, sh, seen_logs(work, app), seen_lists(work, app)) if seen_shaders else None
         ios = build_shaders(py, repo, sh, xlate, env, logs, g, pkey, mac, seen, None if mac else ios_wants_pulling(g, ios_gpus(gpu_opt, g, default_gpu_opt), prepare_xcode, env))

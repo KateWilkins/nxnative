@@ -579,6 +579,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** `shader_split.py` lists a file that starts with `PAK` by its own header (`heaps_pak_files`; a file that does not parse as one, ending in `DATA`, goes on to the other readers), reads only its `shaders.cache.nx`, and decodes each comment (`heaps_shaders`). Each output holds both stages, so they pair with each other ([GLSLC outputs holding several stages](#glslc-outputs-holding-several-stages)).
 - **Found on:** [Dead Cells](../../dm/games/0100646009FBE000/README.md): `res1.pak`, 1,222 outputs, 1,262 unique shaders and 1,222 pairs.
 
+### Kha / Kinc NVN shaders in Haxe-serialized strings
+
+- **Symptom:** the NSP script stops at `the shader split found no shaders in main or the RomFS` on a Haxe/hxcpp game using Kha and Kinc (`kha.Shaders`, `Kore::Graphics4::Shader`) whose RomFS holds only media and JSON data.
+- **Cause:** `kha.Shaders` embeds each compiled `.switch` shader blob in `main`'s read-only data as a Haxe `Unserializer` `Bytes` string (`s<len>:<haxe-base64>`, using Haxe's unpadded `A-Za-z0-9%:` alphabet). At startup `kha.Shaders.initShaders()` unserializes each string and passes the raw bytes to `kinc_g4_shader_init`, which reads `{u32 control_len, u8 control[control_len], u32 code_len, u8 code[code_len]}` followed by Kinc's uniform and attribute reflection table. Because the bytes are base64-encoded, raw `CTL_MAGIC` (`34 12 76 98`) never appears in `main`.
+- **Fix:** `shader_split.py` (`kha_shaders`, guarded by `KHA_SHADER_MAGIC = b'ADQSdp'`, the Haxe base64 encoding of byte 3 of `control_len` `< 16 MiB` plus `CTL_MAGIC` at payload offset 4) decodes each matching `s<len>:` string with `haxe_b64_decode`, validates the control and code spans with `glslc_stage` and `check`, and emits each NVN stage.
+- **Check:** `dm/tools/tests/test_split_kha.py` covers `haxe_b64_decode` across all remainder lengths, valid vertex/pixel Kha shader blobs in `main`, ignoring non-shader Haxe strings, and `[RED]` rejection of truncated or out-of-bounds payloads.
+- **Found on:** [CrossCode](../../dm/games/01003D90058FC000/README.md) (1.0.19 / `v983040`): 6 unique NVN stages (3 vertex, 3 pixel) embedded in `main`.
+
 ### Gzip-wrapped shader archives
 
 - **Symptom:** only movies render, while the 3D scene reports missing shaders and programs without a vertex stage; the shader split finds loose programs but misses those in `Shaders/Shaders.arc.gz`.

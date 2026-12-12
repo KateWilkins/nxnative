@@ -1,5 +1,5 @@
-// The Settings window. It opens in front of Play; its appearance pauses the game and its disappearance, by Run or by any other close, resumes it
-// (PlayerModel.settingsOpened / settingsClosed). Every control applies at once: the Play window reads the same model.
+// The Settings window. It opens in front of Play and the game keeps running behind it; Done, or any other close, only closes it
+// (PlayerModel.settingsOpened / settingsClosed). Pausing is the Play button's job. Every control applies at once: the Play window reads the same model.
 import SwiftUI
 import UIKit
 
@@ -45,11 +45,11 @@ struct SettingsView: View {
             Spacer(minLength: 0)
 
             Button {
-                Engine.log("settings: Run")
+                Engine.log("settings: Done")
                 model.settingsClosed()
                 dismissWindow(id: SceneID.settings)
             } label: {
-                Label("Run", systemImage: "play.fill").frame(maxWidth: .infinity)
+                Label("Done", systemImage: "checkmark").frame(maxWidth: .infinity)   // not "Run": closing Settings no longer starts anything
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)

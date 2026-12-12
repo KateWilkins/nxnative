@@ -1,7 +1,8 @@
 // The visionOS player's state, owned once by the App and shared by its two windows (DmVisionApp.swift).
-// Mode is derived from the Settings window: its appearance means Settings, its disappearance (Run, the window's close button, or any other route) means Play.
-// The guest is paused exactly once on the way into Settings and resumed exactly once on the way out, through GuestControl (EngineBridge.swift in the app,
-// a counting fake in the tests). Nothing here calls the engine directly, so the transitions run in unit tests without a game.
+// Mode is derived from the Settings window: its appearance means Settings, its disappearance (Done, the window's close button, or any other route) means Play.
+// The Play button toggles the pause: the guest is paused exactly once on the way in and resumed exactly once on the way out, through GuestControl (EngineBridge.swift
+// in the app, a counting fake in the tests). Settings does not pause: the game runs behind it, and opening or closing it never changes a pause the person chose.
+// Nothing here calls the engine directly, so the transitions run in unit tests without a game.
 import Foundation
 import Observation
 
@@ -29,8 +30,10 @@ enum Dimming: String, CaseIterable, Identifiable, Sendable {
 
 @MainActor
 protocol GuestControl: AnyObject {
-    // On: the guest clock parks (front_vision.m vision_settings_pause, DM_CLOCK_VISION_UI). Off: it runs again.
-    func setSettingsPause(_ on: Bool)
+    // On: the guest clock and its sound park (front_vision.m vision_pause, DM_CLOCK_VISION_UI). Off: they run again.
+    func setPaused(_ on: Bool)
+    // The Settings window is open or closed (front_vision.m vision_settings_open): the game keeps its focus while Play sits inactive behind it.
+    func setSettingsOpen(_ on: Bool)
 }
 
 @MainActor
@@ -40,8 +43,12 @@ final class PlayerModel {
     private(set) var mode: PlayerMode = .play
     // True once the game view exists and the guest is starting (front_vision.m startGame posts dm.vision.play). The ornament shows only then.
     private(set) var gameRunning = false
-    // Whether this model has parked the guest clock. Changes only through syncPause, so each direction calls the guest once.
+    // The person paused with the Play button. Only the button changes it, so Settings opening or closing cannot undo it.
+    private(set) var userPaused = false
+    // Whether this model has parked the guest. Changes only through syncPause, so each direction calls the guest once.
     private(set) var paused = false
+    // Whether the guest was told Settings is open. Changes only through syncSettings, for the same once-per-transition rule.
+    @ObservationIgnored private var settingsReported = false
     // The presented picture's width / height (front_picture_shape), for the window's shape and the curved mesh.
     var pictureAspect: Double = 16.0 / 9.0
     // Bumped when the presented frame's format changes (HDR on or off), so the curved mesh makes a matching texture.
@@ -72,23 +79,29 @@ final class PlayerModel {
         curveAmount = defaults.object(forKey: Keys.curveAmount) == nil ? Self.defaultCurveAmount : Self.clamp(defaults.double(forKey: Keys.curveAmount))
     }
 
-    // The game presented its first frame. If Settings is already open, the pause starts now.
+    // The game presented its first frame.
     func gameStarted() {
         guard !gameRunning else { return }
         gameRunning = true
+    }
+
+    // The Play button: pause the running game, or let a paused one run. Before the game exists there is nothing to pause.
+    func togglePause() {
+        guard gameRunning else { return }
+        userPaused.toggle()
         syncPause()
     }
 
-    // The Settings window appeared. Idempotent: a second call is not a second pause.
+    // The Settings window appeared. Idempotent: a second call tells the guest nothing new.
     func settingsOpened() {
         mode = .settings
-        syncPause()
+        syncSettings()
     }
 
-    // The Settings window went away, by Run, by its close button, or because the app is closing. Idempotent.
+    // The Settings window went away, by Done, by its close button, or because the app is closing. Idempotent.
     func settingsClosed() {
         mode = .play
-        syncPause()
+        syncSettings()
     }
 
     func notePicture(width: Double, height: Double) {
@@ -99,10 +112,17 @@ final class PlayerModel {
     func frameFormatChanged() { frameGeneration += 1 }
 
     private func syncPause() {
-        let want = mode == .settings && gameRunning
+        let want = userPaused && gameRunning
         guard want != paused else { return }
         paused = want
-        guest.setSettingsPause(want)
+        guest.setPaused(want)
+    }
+
+    private func syncSettings() {
+        let open = mode == .settings
+        guard open != settingsReported else { return }
+        settingsReported = open
+        guest.setSettingsOpen(open)
     }
 
     private func save() {

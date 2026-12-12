@@ -32,8 +32,10 @@ int vision_frame_desc(int *w, int *h, int *hdr);
 // Replace the whole touch set. n = 0 lifts every finger. ids are 0..15. Ignored while the controller prompt is up.
 void vision_touch_replace(const uint32_t *ids, const float *x, const float *y, int n);
 void vision_log(const char *line);
-// Park (1) or release (0) the guest clock for the Settings window (DM_CLOCK_VISION_UI). PlayerModel calls it once per transition.
-void vision_settings_pause(int on);
+// Park (1) or release (0) the guest clock and its sound for the Play button's pause (DM_CLOCK_VISION_UI). PlayerModel calls it once per transition.
+void vision_pause(int on);
+// The Settings window is open (1) or closed (0). It does not pause the game; it keeps the game in focus while the Play window behind it reports inactive. Once per transition.
+void vision_settings_open(int on);
 
 #ifdef __cplusplus
 }

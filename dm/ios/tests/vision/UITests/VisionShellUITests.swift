@@ -1,4 +1,4 @@
-// Drives the real windows in the visionOS simulator with the stub engine: Settings, Run, Settings again, close by Play, the curved screen,
+// Drives the real windows in the visionOS simulator with the stub engine: Settings (which must not pause), the Play button's pause and resume, Done, the curved screen,
 // checking the guest's pause and resume counts after each step (the stub's "guest.state" label).
 // XCUITest on the visionOS simulator delivers a tap aimed at an ornament to the window behind it (measured: the stub's flat view counted the touch),
 // so these tests tap the harness-only in-window copy of the same ModeOrnament view ("inwindow." identifiers, DmVisionApp.swift VISION_SHELL),
@@ -33,40 +33,43 @@ final class VisionShellUITests: XCTestCase {
         waitState("running · pauses 0 · resumes 0")
     }
 
-    func testSettingsRunSettingsAgain() {
+    func testSettingsKeepsRunningAndPlayToggles() {
         ready()
 
         settingsButton.tap()
         XCTAssertTrue(runButton.waitForExistence(timeout: 10), "Settings window opened")
-        waitState("paused · pauses 1 · resumes 0")
+        waitState("running · pauses 0 · resumes 0")   // Settings does not pause
         XCTAssertTrue(app.buttons["mode.settings"].isSelected, "Settings is highlighted while open")
         XCTAssertFalse(app.buttons["mode.play"].isSelected)
 
-        runButton.tap()
-        XCTAssertTrue(runButton.waitForNonExistence(timeout: 10), "Run closed the Settings window")
-        waitState("running · pauses 1 · resumes 1")
+        playButton.tap()   // pause with Settings still open
+        waitState("paused · pauses 1 · resumes 0")
+        XCTAssertTrue(runButton.exists, "Play leaves the Settings window open")
+
+        runButton.tap()   // Done: closing Settings does not resume a chosen pause
+        XCTAssertTrue(runButton.waitForNonExistence(timeout: 10), "Done closed the Settings window")
+        waitState("paused · pauses 1 · resumes 0")
         XCTAssertTrue(app.buttons["mode.play"].isSelected)
 
-        settingsButton.tap()   // the old tray failed here: only the first click worked
+        settingsButton.tap()   // opening it again does not either
         XCTAssertTrue(runButton.waitForExistence(timeout: 10), "Settings opened a second time")
-        waitState("paused · pauses 2 · resumes 1")
+        waitState("paused · pauses 1 · resumes 0")
 
-        settingsButton.tap()   // Settings while Settings is open: still one window, no second pause
+        settingsButton.tap()   // Settings while Settings is open: still one window
         sleep(1)
         XCTAssertEqual(app.buttons.matching(identifier: "settings.run").count, 1, "one Settings window")
-        waitState("paused · pauses 2 · resumes 1")
 
-        playButton.tap()
-        XCTAssertTrue(runButton.waitForNonExistence(timeout: 10), "Play closed the Settings window")
-        waitState("running · pauses 2 · resumes 2")
+        playButton.tap()   // Play resumes
+        waitState("running · pauses 1 · resumes 1")
 
-        for round in 3...5 {   // a few more round trips stay balanced
-            settingsButton.tap()
-            XCTAssertTrue(runButton.waitForExistence(timeout: 10), "round \(round)")
+        for _ in 1...3 {   // a few more round trips change nothing
             runButton.tap()
-            XCTAssertTrue(runButton.waitForNonExistence(timeout: 10), "round \(round)")
-            waitState("running · pauses \(round) · resumes \(round)")
+            XCTAssertTrue(runButton.waitForNonExistence(timeout: 10))
+            settingsButton.tap()
+            XCTAssertTrue(runButton.waitForExistence(timeout: 10))
+            waitState("running · pauses 1 · resumes 1")
         }
+        runButton.tap()
     }
 
     func testCurvedScreenAppearsInsideThePlayWindow() {
@@ -77,9 +80,9 @@ final class VisionShellUITests: XCTestCase {
         if (curved.value as? String) != "1" { curved.tap() }
         let screen = app.descendants(matching: .any)["play.curved"]
         XCTAssertTrue(screen.waitForExistence(timeout: 10), "the curved screen is in the Play window")
-        waitState("paused · pauses 1 · resumes 0 · touches 0 · curved")
+        waitState("running · pauses 0 · resumes 0 · touches 0 · curved")
         runButton.tap()
-        waitState("running · pauses 1 · resumes 1 · touches 0 · curved")
+        waitState("running · pauses 0 · resumes 0 · touches 0 · curved")
         // Frames reach the curved screen: the stub presents like the headset (2560x1440, an event after the frame) and shows the mirror's count.
         let label = app.staticTexts["guest.state"]
         let mirrored = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label MATCHES %@", ".*mirrored [0-9]{2,}.*"), object: label)
@@ -90,7 +93,7 @@ final class VisionShellUITests: XCTestCase {
         curved.tap()
         XCTAssertTrue(screen.waitForNonExistence(timeout: 10), "the curved screen goes away when turned off")
         runButton.tap()
-        waitState("running · pauses 2 · resumes 2 · touches 0")
+        waitState("running · pauses 0 · resumes 0 · touches 0")
     }
 
     // 11 Dec 2026: turning the curve off while a mirrored frame was still on the GPU crashed the app in RealityKit's present completion
@@ -107,7 +110,7 @@ final class VisionShellUITests: XCTestCase {
         Thread.sleep(forTimeInterval: 1.5)
         XCTAssertEqual(app.state, .runningForeground, "the app survived the curve going on and off")
         runButton.tap()
-        waitState("running · pauses 1 · resumes 1 · touches 0")
+        waitState("running · pauses 0 · resumes 0 · touches 0")
     }
 
     // 11 Dec 2026: with the curve already on at launch, the curved screen stayed black in about half of all starts (the headset showed the

@@ -155,7 +155,8 @@ int vision_frame_desc(int *w, int *h, int *hdr) {
 }
 void vision_touch_replace(const uint32_t *ids, const float *x, const float *y, int n) { (void)ids; (void)x; (void)y; if (n > 0) g_touches++; state_refresh(); }
 void vision_log(const char *line) { shell_log(@(line)); }
-void vision_settings_pause(int on) {
+void vision_settings_open(int on) { shell_log(on ? @"settings open" : @"settings closed"); }
+void vision_pause(int on) {
     shell_log(on ? @"pause" : @"resume");
     if (on) g_pauses++; else g_resumes++;
     g_paused = on;

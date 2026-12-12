@@ -10,8 +10,9 @@ How to build and install a game: [README](../README.md#how-to-play).
 
 Pack with `--platform visionos`. The game is the same one the iPhone runs, in a window on visionOS 27, not a VR view. The picture fills the Play window and keeps its shape while you resize it. When the game starts, the window's pixel size becomes the game's resolution for the rest of the session; resizing later scales the picture.
 
-- **Play and Settings:** a tray on the left edge of the Play window. It shows two icons; look at it and it widens to show their names. The current one is highlighted.
-- **Settings** pauses the game and opens a Settings window in front of the Play window. Changes apply at once, so you can see them on the paused picture. **Run** (or **Play** in the tray, or closing the Settings window any other way) closes it and the game carries on.
+- **Play/Pause and Settings:** a tray on the left edge of the Play window. It shows two icons; look at it and it widens to show their names. **Pause** (shown while the game runs) pauses the game and its sound; the same button then reads **Play** and resumes it.
+- **Settings** opens a Settings window in front of the Play window. The game keeps running behind it, and changes apply at once; press **Pause** in the tray first if you want a still picture. **Done** (or closing the Settings window any other way) closes it and leaves the game as it was, running or paused.
+- If another app takes the sound while you are away, it comes back with your next press on a controller or your next touch of the game.
 - **Dimming:** Off, Dim or Dark darkens the room around the windows. visionOS applies it while one of the game's windows is the one you are using.
 - **Curved screen** bends the picture inside the Play window, edges toward you, like a curved monitor. **Curvature** goes from flat to a clear wrap: the edges come forward about 15 cm at most, however wide the window (about 74 degrees edge to edge on a window of average size, up to 100 on a small one). The curved picture moves, resizes and closes with the window. It is a copy of each frame, which costs a little latency; the flat window is the full-frame-rate path.
 

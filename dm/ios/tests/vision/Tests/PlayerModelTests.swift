@@ -5,9 +5,11 @@ import XCTest
 @MainActor
 private final class CountingGuest: GuestControl {
     var calls: [Bool] = []
+    var settings: [Bool] = []
     var pauses: Int { calls.filter { $0 }.count }
     var resumes: Int { calls.filter { !$0 }.count }
-    func setSettingsPause(_ on: Bool) { calls.append(on) }
+    func setPaused(_ on: Bool) { calls.append(on) }
+    func setSettingsOpen(_ on: Bool) { settings.append(on) }
 }
 
 @MainActor
@@ -37,18 +39,21 @@ final class PlayerModelTests: XCTestCase {
         let (model, guest) = running()
         XCTAssertEqual(model.mode, .play)
         XCTAssertFalse(model.paused)
+        XCTAssertFalse(model.userPaused)
         XCTAssertEqual(guest.calls, [])
+        XCTAssertEqual(guest.settings, [])
     }
 
-    func testSettingsThenRunPausesOnceAndResumesOnce() {
+    // Settings never parks the guest: it runs behind the window. The guest only hears that Settings is open, once per transition.
+    func testSettingsDoesNotPauseTheGuest() {
         let (model, guest) = running()
         model.settingsOpened()
         XCTAssertEqual(model.mode, .settings)
-        XCTAssertTrue(model.paused)
+        XCTAssertFalse(model.paused)
         model.settingsClosed()
         XCTAssertEqual(model.mode, .play)
-        XCTAssertFalse(model.paused)
-        XCTAssertEqual(guest.calls, [true, false])
+        XCTAssertEqual(guest.calls, [])
+        XCTAssertEqual(guest.settings, [true, false])
     }
 
     // Regression: the old tray only worked for the first click. Every round trip must work and stay balanced.
@@ -60,51 +65,65 @@ final class PlayerModelTests: XCTestCase {
             model.settingsClosed()
             XCTAssertEqual(model.mode, .play)
         }
-        XCTAssertEqual(guest.pauses, 5)
-        XCTAssertEqual(guest.resumes, 5)
-        XCTAssertEqual(guest.calls, Array(repeating: [true, false], count: 5).flatMap { $0 })
+        XCTAssertEqual(guest.calls, [])
+        XCTAssertEqual(guest.settings, Array(repeating: [true, false], count: 5).flatMap { $0 })
     }
 
-    // Run calls settingsClosed, and the window's onDisappear calls it again: still one resume.
+    // Done calls settingsClosed, and the window's onDisappear calls it again: still one close.
     func testDuplicateCallsDoNotDoubleCount() {
         let (model, guest) = running()
         model.settingsOpened()
         model.settingsOpened()
         model.settingsClosed()
         model.settingsClosed()
+        XCTAssertEqual(guest.settings, [true, false])
+    }
+
+    // The Play button: each click is one pause or one resume.
+    func testPlayButtonTogglesPauseOncePerClick() {
+        let (model, guest) = running()
+        model.togglePause()
+        XCTAssertTrue(model.userPaused)
+        XCTAssertTrue(model.paused)
+        XCTAssertEqual(guest.calls, [true])
+        model.togglePause()
+        XCTAssertFalse(model.userPaused)
+        XCTAssertFalse(model.paused)
         XCTAssertEqual(guest.calls, [true, false])
     }
 
-    // Closing the Settings window by its close button (only onDisappear fires) resumes too.
-    func testCloseByAnyRouteResumes() {
+    // A pause the person chose survives Settings opening and closing, by any route.
+    func testSettingsNeverChangesAChosenPause() {
         let (model, guest) = running()
+        model.togglePause()
         model.settingsOpened()
-        model.settingsClosed()   // the only call the close button makes, through onDisappear
-        XCTAssertFalse(model.paused)
-        XCTAssertEqual(guest.resumes, 1)
-        model.settingsOpened()   // and Settings opens again afterwards
+        model.settingsClosed()
+        model.settingsClosed()
         XCTAssertTrue(model.paused)
-        XCTAssertEqual(guest.pauses, 2)
+        XCTAssertEqual(guest.calls, [true])
+        model.togglePause()
+        XCTAssertEqual(guest.calls, [true, false])
     }
 
-    func testPlayWhileAlreadyPlayingDoesNothing() {
-        let (model, guest) = running()
-        model.settingsClosed()
+    // No game yet: the button has nothing to pause.
+    func testToggleBeforeGameStartDoesNothing() {
+        let guest = CountingGuest()
+        let model = PlayerModel(guest: guest, defaults: defaults)
+        model.togglePause()
+        XCTAssertFalse(model.userPaused)
         XCTAssertEqual(guest.calls, [])
     }
 
-    // Settings opened before the game started pauses only when the game starts, once.
-    func testSettingsBeforeGameStartPausesAtStart() {
+    // Settings opened before the game started is reported to the guest at once and pauses nothing.
+    func testSettingsBeforeGameStartPausesNothing() {
         let guest = CountingGuest()
         let model = PlayerModel(guest: guest, defaults: defaults)
         model.settingsOpened()
+        model.gameStarted()
         XCTAssertEqual(guest.calls, [])
-        model.gameStarted()
-        XCTAssertEqual(guest.calls, [true])
-        model.gameStarted()
-        XCTAssertEqual(guest.calls, [true])
+        XCTAssertEqual(guest.settings, [true])
         model.settingsClosed()
-        XCTAssertEqual(guest.calls, [true, false])
+        XCTAssertEqual(guest.settings, [true, false])
     }
 
     func testSettingsPersistAndClamp() {

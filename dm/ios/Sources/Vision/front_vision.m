@@ -61,6 +61,7 @@ static void pads_reread(void);
 static int cp_poll(void);
 static void screen_refresh(void);
 static void vision_audio_session(void);
+static void vision_input_resume(void);
 static void vision_spatial(AVAudioSession *s);
 static UIWindow *vision_app_window(void);
 
@@ -76,7 +77,8 @@ static _Atomic int g_hdr_want;
 static int g_hdr_mode;
 static char g_scene_id[128];
 static int g_audio_ready;
-static int g_session_off, g_audio_bg, g_audio_intr;
+static int g_session_off, g_audio_user, g_settings_open, g_inactive;   // main thread only
+static _Atomic int g_audio_bg, g_audio_intr;   // also read on the input threads (vision_input_resume)
 static ctrl_prompt g_cp;
 static pad_slots g_slots;
 static GCController *g_held[DM_PLAYERS];
@@ -212,7 +214,7 @@ static int finger_slot(UITouch *t) {
     }
     dm_touch_set(n ? buf : NULL, n);
 }
-- (void)touchesBegan:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e { (void)t; [self pushTouches:e]; }
+- (void)touchesBegan:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e { (void)t; vision_input_resume(); [self pushTouches:e]; }
 - (void)touchesMoved:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e { (void)t; [self pushTouches:e]; }
 - (void)touchesEnded:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e { (void)t; [self pushTouches:e]; }
 - (void)touchesCancelled:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e { (void)t; [self pushTouches:e]; }
@@ -724,7 +726,19 @@ static void vision_audio_session(void) {
 void front_vision_audio_session(void) { vision_audio_session(); }
 int dm_ios_output_channels(void) { return (int)AVAudioSession.sharedInstance.outputNumberOfChannels; }
 
-static void vision_audio_apply(void) { dm_audio_suspend(g_audio_bg || g_audio_intr); }
+static void vision_audio_apply(void) { dm_audio_suspend(g_audio_bg || g_audio_intr || g_audio_user); }
+// Another app took the sound and no resumption notice came: the Play window stays active and visible, so its scene phase never changes when the person switches back.
+// Their next input to the game is the event that says they returned. The input threads pay one flag read; the main queue is used only while an interruption is pending.
+static void vision_input_resume(void) {
+    if (!g_audio_intr || g_audio_bg) return;   // background resumes through vision_focus
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!g_audio_intr || g_audio_bg) return;   // the resumption notice or another input got here first
+        LOG("audio session: resuming on user input");
+        vision_audio_session();
+        if (g_session_off) return;   // still refused: stay suspended, the next input tries again
+        g_audio_intr = 0; vision_audio_apply();
+    });
+}
 static BOOL vision_same_outputs(NSArray<AVAudioSessionPortDescription *> *previous, NSArray<AVAudioSessionPortDescription *> *current) {
     if (previous.count != current.count) return NO;
     for (NSUInteger i = 0; i < current.count; i++) {
@@ -781,19 +795,27 @@ static void motion_rearm_all(void) {
     if (g_merge) { for (GCController *c in GCController.controllers) if (c.extendedGamepad) dm_motion_rearm(c); return; }
     for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p]) dm_motion_rearm(g_held[p]);
 }
+// The Play window went inactive: the game sees OutOfFocus (many games pause themselves on it), its movie decoders wait and held input lifts.
+static void vision_blur(void) { dm_movie_active(0); vision_release_input(); dm_focus_set(2); }
 void vision_focus(int ev) {
     if (!g_layer) return;
     switch (ev) {
     case 0:
-        dm_movie_active(0); vision_release_input(); dm_focus_set(2); break;
+        // Settings opens in front of Play and may make it inactive. That is not the person leaving the game: it keeps its focus and runs on.
+        g_inactive = 1;
+        if (g_settings_open) { LOG("play window inactive with Settings open: the game keeps its focus"); break; }
+        vision_blur(); break;
     case 1:
+        g_inactive = 0;
         UIApplication.sharedApplication.idleTimerDisabled = NO;
         dm_focus_set(3); g_audio_bg = 1; vision_audio_apply();
         guest_clock_freeze_for(1, 1); save_sync_background(); dm_gfx_suspend(1); vision_release_input();
         break;
     case 2:
+        if (g_inactive && g_settings_open) break;   // the game never lost focus (case 0), so there is nothing to bring back
         dm_gfx_suspend(0); guest_clock_freeze_for(1, 0); vision_audio_session(); g_audio_bg = 0; vision_audio_apply(); dm_focus_set(2); break;
     case 3:
+        g_inactive = 0;
         UIApplication.sharedApplication.idleTimerDisabled = YES;
         if (g_audio_intr) { LOG("audio session: active again with no interruption-ended notice; resuming"); g_audio_intr = 0; g_session_off = 1; }
         if (g_session_off) vision_audio_session();
@@ -830,6 +852,10 @@ static uint64_t pad_buttons(GCExtendedGamepad *g) {
 }
 static void pad_apply(int p, uint64_t m, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
     m = pad_map_apply(&g_padmap, m);
+    // The first press after a quiet pad is the person back at the game; edge only, so a held stick does not retry the audio session on every event.
+    static unsigned live; unsigned bit = 1u << p; int down = m || lx || ly || rx || ry;
+    if (down && !(live & bit)) vision_input_resume();
+    if (down) live |= bit; else live &= ~bit;
     dm_pad_set_player(p, m, lx, ly, rx, ry);
 }
 static void pad_share(GCController *c) {
@@ -1189,7 +1215,21 @@ bool dm_pad_custom_changed(void) { return false; }
 void dm_pad_custom_reset(void) {}
 void dm_gamepad_touch_feedback(bool on) { (void)on; }
 
-void vision_settings_pause(int on) { guest_clock_freeze_for(DM_CLOCK_VISION_UI, on ? 1 : 0); }
+// The Play button's pause: the guest clock parks (DM_CLOCK_VISION_UI) and the sound goes with it, so output does not run dry against a frozen game.
+// Its own reason beside background (vision_focus) and interruption, so none of them releases another's hold.
+void vision_pause(int on) {
+    g_audio_user = on;
+    if (on) vision_audio_apply();
+    guest_clock_freeze_for(DM_CLOCK_VISION_UI, on ? 1 : 0);
+    if (!on) vision_audio_apply();
+}
+// Settings is open (1) or closed (0). It never pauses the game; this only keeps a Play window that goes inactive behind it (vision_focus 0) from reading as leaving the game.
+// Either order of the two events works: Settings can appear before or after Play reports inactive.
+void vision_settings_open(int on) {
+    g_settings_open = on;
+    if (!g_layer || !g_inactive) return;   // focus follows the Play window unless it is inactive
+    if (on) { pads_reread(); dm_focus_set(1); dm_movie_active(1); } else vision_blur();
+}
 void vision_lock_drawable(void) {
     if (g_drawable_locked || !g_layer || !g_game) return;
     CGFloat scale = vision_point_scale(g_game.traitCollection);
@@ -1227,6 +1267,10 @@ int vision_frame_desc(int *w, int *h, int *hdr) {
 }
 void vision_touch_replace(const uint32_t *ids, const float *x, const float *y, int n) {
     if (cp_blocks_input(g_cp.phase)) return;
+    static int down;   // curved screen: one resume per touch-down, not per move
+    int now = n > 0 && ids && x && y;
+    if (now && !down) vision_input_resume();
+    down = now;
     if (n <= 0 || !ids || !x || !y) { dm_touch_set(NULL, 0); return; }
     dm_touch t[16]; int w = 0;
     if (n > 16) n = 16;

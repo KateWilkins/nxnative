@@ -1,7 +1,7 @@
 // visionOS player: two windows and one model.
 // Play (Window "play") shows the game, flat in its UIKit Metal view or curved on a RealityKit mesh inside the same window (CurvedScreen.swift).
-// A leading ornament holds Play and Settings (ModeOrnament.swift). Settings (Window "settings") opens in front of Play; while it is on screen
-// the guest is paused (PlayerModel). There is no immersive space: dimming is the windows' preferredSurroundingsEffect.
+// A leading ornament holds Play/Pause and Settings (ModeOrnament.swift). Settings (Window "settings") opens in front of Play; the game keeps running
+// behind it, and only the Play button pauses (PlayerModel). There is no immersive space: dimming is the windows' preferredSurroundingsEffect.
 import SwiftUI
 import UIKit
 

@@ -1,4 +1,4 @@
-// The Play window's leading ornament: Play and Settings, always present and always tappable.
+// The Play window's leading ornament: Play (Pause while the game runs) and Settings, always present and always tappable.
 // Gaze expansion is a system hover effect: the app is never told where the person looks, so nothing here reads hover state.
 // The tray lays out icon plus label at full width; while no one looks at it, a clip shows only the icon column next to the window,
 // and the labels are transparent. Looking at any part of the tray activates the whole group, which widens the clip and fades the labels in.
@@ -7,7 +7,6 @@ import SwiftUI
 struct ModeOrnament: View {
     @Bindable var model: PlayerModel
     @Environment(\.openWindow) private var openWindow
-    @Environment(\.dismissWindow) private var dismissWindow
     // Accessibility identifiers are idPrefix + "mode.play" / "mode.settings". The simulator harness puts a second copy in the window with its own prefix.
     var idPrefix = ""
     @Namespace private var hoverSpace
@@ -17,10 +16,10 @@ struct ModeOrnament: View {
     var body: some View {
         let group = HoverEffectGroup(hoverSpace)
         VStack(alignment: .trailing, spacing: 6) {
-            ModeButton(title: "Play", systemImage: "play.fill", selected: model.mode == .play, group: group, id: idPrefix + "mode.play") {
-                Engine.log("ornament: Play")
-                model.settingsClosed()
-                dismissWindow(id: SceneID.settings)
+            // One button that toggles: it names what a click does, so it reads Pause while the game runs and Play while paused. Settings stays as it is.
+            ModeButton(title: model.userPaused ? "Play" : "Pause", systemImage: model.userPaused ? "play.fill" : "pause.fill", selected: model.mode == .play, group: group, id: idPrefix + "mode.play") {
+                Engine.log("ornament: \(model.userPaused ? "Play" : "Pause")")
+                model.togglePause()
             }
             ModeButton(title: "Settings", systemImage: "gearshape.fill", selected: model.mode == .settings, group: group, id: idPrefix + "mode.settings") {
                 Engine.log("ornament: Settings")
