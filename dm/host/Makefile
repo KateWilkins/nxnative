@@ -84,8 +84,10 @@ MSL_MIN_iphoneos = 26.0
 MSL_SRC = $(sort $(wildcard ../gfx/msl/*.metal))
 MSL_H = gen/msl-$(MSL_SDK)/host_msl_gen.h
 ARM32_BRIDGES_H = gen/arm32_bridges_gen.h
-$(ARM32_BRIDGES_H): ../tools/gen_arm32_bridges.py $(wildcard hle_*.c ../gfx/*.c ../gfx/*/*.c ../gfx/*/*.m)
+$(ARM32_BRIDGES_H): ../tools/gen_arm32_bridges.py $(filter-out hle_arm32.c,$(wildcard hle_*.c ../gfx/*.c ../gfx/*/*.c ../gfx/*/*.m))
 	"$(PYTHON)" ../tools/gen_arm32_bridges.py $@
+.PHONY: arm32_bridges
+arm32_bridges: $(ARM32_BRIDGES_H)
 # Recheck the toolchain and target on every build; the generator keeps the header unchanged when its inputs match.
 $(MSL_H): $(MSL_SRC) ../gfx/tools/host_msl.py FORCE
 	"$(PYTHON)" ../gfx/tools/host_msl.py --sdk $(MSL_SDK) $(if $(MSL_MIN_$(MSL_SDK)),--min $(MSL_MIN_$(MSL_SDK))) $@ $(MSL_SRC)
@@ -94,6 +96,10 @@ host_msl: $(MSL_H)
 .DEFAULT_GOAL := dmhost   # The header generation rules are written first below, so the default goal must be stated explicitly (otherwise make only generates the headers and does not build the host)
 .PHONY: game_profile
 game_profile: $(GAME_H)
+# Every generated header needed to parse/compile the host: callers that inspect make -n (lint_c.py, gen_build.py, compile_check.py, build_ipa_from_nsp.py) build this target so a new generated header is never missed on a clean checkout.
+HOST_GEN_H = $(GAME_H) $(MSL_H) $(ARM32_BRIDGES_H)
+.PHONY: host_headers
+host_headers: $(HOST_GEN_H)
 # Regenerated on every make (FORCE): the same GAME can come from another profile folder (DM_GAMES_FIRST), whose game.tsv may be older than the header; game.py writes it only when it changes
 $(GAME_H): $(GAME_DIR)/game.tsv ../games/game.py FORCE
 	@"$(PYTHON)" ../games/game.py header $(GAME) $@
@@ -112,7 +118,7 @@ endif
 OBJ_DIR = gen/$(GAME)/obj
 HOST_OBJ = $(foreach s,$(HOST_SRC),$(if $(filter ../gfx/%,$(s)),$(OBJ_DIR)/gfx/$(s:../gfx/%=%).o,$(OBJ_DIR)/host/$(s).o))   # the line's order: the link lays code out in it
 HOST_BIN = gen/$(GAME)/dmhost
-$(OBJ_DIR)/host/%.o: % Makefile ../mac/min_os.mk | $(GAME_H) $(MSL_H) $(ARM32_BRIDGES_H)
+$(OBJ_DIR)/host/%.o: % Makefile ../mac/min_os.mk | $(HOST_GEN_H)
 	@mkdir -p $(dir $@)
 	$(CCACHE) clang $(HOST_CFLAGS) -MMD -MP -c $< -o $@
 HOST_CXXFLAGS = $(CFLAGS) -std=c++17 -I$(SPIRV_CROSS)

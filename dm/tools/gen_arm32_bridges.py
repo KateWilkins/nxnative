@@ -318,7 +318,7 @@ def main():
     out_path.parent.mkdir(parents=True, exist_ok=True)
     if not out_path.exists() or out_path.read_text() != content:
         out_path.write_text(content)
-    print(f'gen_arm32_bridges: {len(entries)} entries -> {out_path}')
+    print(f'gen_arm32_bridges: {len(entries)} entries -> {out_path}', file=sys.stderr)
 
 
 if __name__ == '__main__':
