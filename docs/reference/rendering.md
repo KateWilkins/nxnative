@@ -2938,6 +2938,14 @@ The Vulkan layer (`dm/gfx/vk/hle_vk.m`) was written for Hades. Super Mario Galax
 - **Check:** `check_t_vk_cmds` covers empty/barrier-only submits, idle host-side copy/overlap/fill/update/secondary execution, subsequent GPU visibility via indirect draw, >1 MiB GPU fallback, and busy-queue RAW ordering with empty-submit fence waits.
 - **Found on:** [Unavowed](../../dm/games/0100C18014DC0000/README.md#controls-tutorial-slowdown) (bgfx `BufferVK::update` submits one 32-byte staging copy and calls `vkQueueWaitIdle` per dynamic buffer update; Controls tutorial rose from 47.5 fps to 60.1 fps with zero empty display-link ticks).
 
+### Vulkan `vkMapMemory` leaks transient `MTLBuffer` allocations on guest threads
+
+- **Symptom:** `IOAccelerator (graphics)` dirty memory and region count grow steadily every frame (for example, +60 `rw-/rw-` 80–112 KiB regions/s, ~6.5 MB/s) even though `vkFreeMemory` runs and the host's reported Vulkan `buffer memory` stays flat.
+- **Cause:** `h_vkMapMemory` (`dm/gfx/vk/hle_vk.m`) accessed `b.contents` without an enclosing `@autoreleasepool`. Because `MTLBuffer.contents` is declared `NS_RETURNS_INNER_POINTER`, Clang ARC emits `objc_retainAutorelease(b)` before `[b contents]`. Guest pthreads created by `nn::os::CreateThread` have no autorelease pool, so every mapped transient `VkDeviceMemory`'s backing `MTLBuffer` stayed retained in the thread's root pool until thread exit even after `vkFreeMemory` cleared `m->buf`.
+- **Fix:** wrap `mem_buf(m)` and `b.contents` inside `@autoreleasepool` in `h_vkMapMemory` so the `objc_retainAutorelease` reference drains before returning to the guest.
+- **Check:** `test_map_memory_lifetime` in `t_vk_swapchain_life` (`make -C dm/gfx/tests GAME=<id> t_vk_swapchain_life`) allocates, maps, unmaps, and frees `VkDeviceMemory` on a raw pthread with no enclosing `@autoreleasepool` and verifies that a `__weak id<MTLBuffer>` reference becomes `nil` immediately after `vkFreeMemory` while the thread is still alive.
+- **Found on:** [Crypt of the NecroDancer](../../dm/games/0100CEA007D08000/README.md#frame-rate-and-memory) (4.2.1-b5668, bgfx on Vulkan 1.1: `IOAccelerator (graphics)` dropped from 515 → 711 MB at +6.5 MB/s to a flat 93 MB with 0 leaked regions over 20 s).
+
 ## OpenGL layer
 
 Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.4.0) and Balatro (LÖVE 11.4, "love-nx", with SDL and LuaJIT) render with **NVIDIA's desktop OpenGL 4.5 core profile through EGL**, not NVN. The host implements GL itself on Metal (`dm/gfx/gl/hle_gl.m`), as it does Vulkan for Hades; NVIDIA's GL driver (`subsdk0`) is not loaded. Balatro's graphics module is LÖVE's own OpenGL backend, so its choices follow what the context reports.
