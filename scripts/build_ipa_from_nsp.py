@@ -1836,30 +1836,53 @@ def trinity_refresh_matched(patched):
 
 
 def stage_upgrade_split(game, app, dlc_roms):
-    """Switch 2 Edition upgrade packs (Breath of the Wild 04007EF00011E001) ship program 0's Switch 1 RomFS separately from program 1's .nrr stub and mount the upgrade add-on (aoc/3.img,
-    System/AoCUpgradeVersion.txt) only when content:/System/Version.txt is absent. Single-program NUPs that flatten program 0 into program 1's RomFS.img while leaving the upgrade add-on in
-    aoc/ break that check. Reconstruct the native split without touching RomFS.img: clone RomFS.img to romfs_programs/0.img (APFS copy-on-write) and build a .nrr-only RomFS.upgrade_stub.img."""
+    """Reconstruct the native two-program layout for single-program Switch 2 Edition NUPs that flatten program 0's Switch 1 RomFS into program 1's RomFS.img while leaving the upgrade
+    add-on separate in aoc/. Without modifying RomFS.img, clone it to romfs_programs/0.img (APFS copy-on-write) and build a minimal RomFS.upgrade_stub.img so program 1 mounts
+    conorig: (program 0) and aocup: (the upgrade add-on). Returns (stub, keep_base_shaders), or (None, False) when nothing needs splitting:
+    - System/Version.txt + .nrr/*.nrr (Breath of the Wild 04007EF00011E001): .nrr-only stub; split_shaders uses the stub so Switch 1's unused NVN1 shaders are skipped.
+    - System/AddressTable + System/RegionLangMask.txt (Super Mario Bros. Wonder 040015100B514001): System/RegionLangMask.txt-only stub; split_shaders keeps the flattened image
+      because the Switch 2 profile's Effect, Lib and Layout shader tables include archives from program 0."""
     if not (app & 0xfff) or not dlc_roms:
-        return None
+        return None, False
     source = rfs.source(game)
     if not rfs.is_image(source):
-        return None
+        return None, False
     prog0 = game / pack_nup.PROGRAMS / '0.img'
     staged_mark = prog0.with_name('0.img.staged')
     if prog0.exists() and not staged_mark.is_file():
-        return None
-    if not (source / 'System/Version.txt').is_file():
-        return None
-    if (source / 'System/AoCUpgradeVersion.txt').is_file() or (source / 'Model/TexH.sbyml').is_file():
-        return None
-    nrr_dir = source / '.nrr'
-    if not nrr_dir.is_dir():
-        return None
-    nrrs = sorted(p for p in nrr_dir.iterdir() if p.is_file() and p.name.endswith('.nrr'))
-    if not nrrs:
-        return None
-    if not any((rfs.Path(d) / 'System/AoCUpgradeVersion.txt').is_file() for d in dlc_roms):
-        return None
+        return None, False
+
+    stub_tag = stub_files = label = None
+    keep_base_shaders = False
+    if ((source / 'System/Version.txt').is_file()
+            and not (source / 'System/AoCUpgradeVersion.txt').is_file()
+            and not (source / 'Model/TexH.sbyml').is_file()
+            and (source / '.nrr').is_dir()):
+        nrrs = sorted(p for p in (source / '.nrr').iterdir() if p.is_file() and p.name.endswith('.nrr'))
+        if nrrs and any((rfs.Path(d) / 'System/AoCUpgradeVersion.txt').is_file() for d in dlc_roms):
+            stub_tag = 'upgrade-stub-v1'
+            stub_files = [(f'.nrr/{p.name}', p.read_bytes()) for p in nrrs]
+            label = '.nrr-only'
+    elif ((source / 'System/AddressTable').is_dir()
+            and (source / 'System/RegionLangMask.txt').is_file()
+            and not (source / 'System/AocUpgradeVersion.txt').is_file()):
+        def has_separate_upgrade_tables(d):
+            root = rfs.Path(d)
+            if not (root / 'System/AocUpgradeVersion.txt').is_file():
+                return False
+            return any(
+                p.is_file() and not (source / sub / p.name).is_file()
+                for sub in ('System/AddressTable', 'System/HeapSize')
+                if (root / sub).is_dir()
+                for p in (root / sub).iterdir()
+            )
+        if any(has_separate_upgrade_tables(d) for d in dlc_roms):
+            stub_tag = 'upgrade-stub-v2'
+            stub_files = [('System/RegionLangMask.txt', (source / 'System/RegionLangMask.txt').read_bytes())]
+            keep_base_shaders = True
+            label = 'System/RegionLangMask.txt-only'
+    if stub_files is None:
+        return None, False
 
     source_id = romfs_image.file_identity(source)
     prog0.parent.mkdir(parents=True, exist_ok=True)
@@ -1872,20 +1895,20 @@ def stage_upgrade_split(game, app, dlc_roms):
 
     stub = game / 'RomFS.upgrade_stub.img'
     stub_key = stub.with_suffix('.key')
-    nrr_data = [(p.name, p.read_bytes()) for p in nrrs]
-    key_in = fingerprint('upgrade-stub-v1', source_id, [(n, hashlib.sha256(b).hexdigest()) for n, b in nrr_data])
+    key_in = fingerprint(stub_tag, source_id, [(rel, hashlib.sha256(b).hexdigest()) for rel, b in stub_files])
     if not (stub.is_file() and reused(stub_key, fingerprint(key_in, romfs_image.file_identity(stub))) is not None):
         with tempfile.TemporaryDirectory(prefix='upgrade-stub-', dir=game) as tmp:
             root = Path(tmp) / 'romfs'
-            (root / '.nrr').mkdir(parents=True)
-            for name, data in nrr_data:
-                (root / '.nrr' / name).write_bytes(data)
+            for rel, data in stub_files:
+                dst = root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(data)
             part = Path(tmp) / stub.name
             romfs_image.pack(root, part)
             os.replace(part, stub)
         stub_key.write_text(f'{fingerprint(key_in, romfs_image.file_identity(stub))}\n')
-    say(f'Switch 2 Edition upgrade pack: staged flattened base RomFS as {pack_nup.PROGRAMS}/0.img and .nrr-only program {app & 0xfff} stub ({stub.name})')
-    return rfs.Path(stub)
+    say(f'Switch 2 Edition upgrade pack: staged flattened base RomFS as {pack_nup.PROGRAMS}/0.img and {label} program {app & 0xfff} stub ({stub.name})')
+    return rfs.Path(stub), keep_base_shaders
 
 
 def packed_romfs(repo, game, app, *, trinity_overlay=None, source=None):
@@ -4699,8 +4722,9 @@ def _main(args, cleanup):
     PROG.add(glslc + vkcap + glcap + uedec + (gfx == 'nvn') + 2 * nvn_gl)
     aoc = stage_external_dlc(work, aoc_dir) if aoc_dir is not None else extract_aoc(nx, keys, repo, work, app, fam, logs)
     dlc_roms = sorted(p for p in aoc.iterdir() if not p.name.startswith('._') and (p.is_dir() or p.suffix.lower() == '.img')) if aoc else []
-    upgrade_stub = stage_upgrade_split(game, app, dlc_roms)
+    upgrade_stub, keep_base_shaders = stage_upgrade_split(game, app, dlc_roms)
     game_romfs = upgrade_stub or rfs.source(game)
+    split_romfs = rfs.source(game) if keep_base_shaders else game_romfs   # Wonder's flattened image stays what the shader split reads (Effect, Lib and Layout archives from program 0)
     if provisional and upgrade_stub is not None:
         g = reconcile_provisional_marker(g, game_romfs)
     base = next((dirs[v] for v in versions if picks[v][1] is None), dirs[versions[0]])   # the folder the base game was extracted to alone
@@ -4812,7 +4836,7 @@ def _main(args, cleanup):
             return g
         derive_dlc = (lambda: derive_shader_tables('the optional shader content differs from the registered tables (DLC or gameplay captures)')) if not write_tables else None
         derive_compute = (lambda: derive_shader_tables('the reader decoded additional compute kernels from this registered build')) if not write_tables else None
-        pkey = split_shaders(py, repo, [game_romfs if v == pkg_ver else rfs.source(dirs[v]) for v in sv], [dirs[v] / 'ExeFS/main' for v in sv], sh / 'pkg', env, logs, g, own, oodle, dlc_roms, derive_dlc, derive_compute, glslc_play=play, write_tables=write_tables)
+        pkey = split_shaders(py, repo, [split_romfs if v == pkg_ver else rfs.source(dirs[v]) for v in sv], [dirs[v] / 'ExeFS/main' for v in sv], sh / 'pkg', env, logs, g, own, oodle, dlc_roms, derive_dlc, derive_compute, glslc_play=play, write_tables=write_tables)
         if observed_glslc is not None: check_glslc_coverage(observed_glslc, g)
         seen = seen_keys(g, sh, seen_logs(work, app), seen_lists(work, app)) if seen_shaders else None
         ios = build_shaders(py, repo, sh, xlate, env, logs, g, pkey, mac, seen, None if mac else ios_wants_pulling(g, ios_gpus(gpu_opt, g, default_gpu_opt), prepare_xcode, env))
