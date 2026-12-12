@@ -283,24 +283,37 @@ static int sv_grow(uint8_t **p, int *n, int want, size_t each) {
 }
 static Result sv_update(sv_rnd *r, const uint8_t *in, size_t in_len, uint8_t *out, size_t out_len) {
     if (!in || in_len < HDR) { LOG("[RED] audren:u: RequestUpdate without an update (%zu bytes)", in_len); return RES_FAIL; }
+    uint32_t rev = rd32(in);
+    unsigned rev_num = ((rev & 0xffffff) == 0x564552) ? ((rev >> 24) - '0') : 0;
     uint32_t beh = rd32(in + 4), mp = rd32(in + 8), vo = rd32(in + 0xc), cr = rd32(in + 0x10), fx = rd32(in + 0x14), mx = rd32(in + 0x18), sk = rd32(in + 0x1c),
              perf = rd32(in + 0x20), spl = rd32(in + 0x24), total = rd32(in + 0x3c);
     uint64_t sum = (uint64_t)HDR + beh + mp + vo + cr + fx + mx + sk + perf + spl;
-    if (sum != total || total > in_len || mp % MP_IN || vo % V_IN || cr % CR_IN || fx % FX_IN || mx % MIX_IN || sk % SINK_IN) {
+    const uint8_t *q = in + HDR, *mps = q + beh, *crs = mps + mp, *vos = crs + cr, *fxs = vos + vo, *mxs = fxs + fx + spl, *sks = mxs + mx;
+    // REV7+ MixInParameterDirtyOnlyUpdate: 0x20-byte header {0xcafebabe, dirty_count} followed by dirty_count * MIX_IN entries (SDK 8.2.0, Pikmin 3 Deluxe)
+    int mix_dirty = (rev_num >= 7 && sum == total && total <= in_len && mx >= 0x20 && rd32(mxs) == 0xcafebabeu);
+    int mix_ok = mix_dirty ? ((mx - 0x20) % MIX_IN == 0 && rd32(mxs + 4) == (mx - 0x20) / MIX_IN) : (mx % MIX_IN == 0);
+    if (sum != total || total > in_len || mp % MP_IN || vo % V_IN || cr % CR_IN || fx % FX_IN || !mix_ok || sk % SINK_IN) {
         LOG("[RED] audren:u: update header does not add up (total %#x of %#zx; memory pools %#x voices %#x resources %#x effects %#x mixes %#x sinks %#x)", total, in_len, mp, vo, cr, fx, mx, sk);
         return RES_FAIL;
     }
     int nmp = (int)(mp / MP_IN), nvo = (int)(vo / V_IN), nfx = (int)(fx / FX_IN), nsk = (int)(sk / SINK_IN);
-    uint32_t rev = rd32(in);
-    unsigned rev_num = ((rev & 0xffffff) == 0x564552) ? ((rev >> 24) - '0') : 0;
     size_t rinfo = rev_num >= 5 ? 0x10 : 0;   // REV5+: RenderInfo (elapsedFrameCount + voiceDrop) follows behaviour
     size_t need = HDR + (size_t)nmp * MP_OUT + (size_t)nvo * V_OUT + (size_t)nfx * FX_OUT + (size_t)nsk * SINK_OUT + PERF_IO + BEH_OUT + rinfo;
     if (!out || out_len < need) { LOG("[RED] audren:u: the answer needs %#zx bytes, the client's buffer has %#zx", need, out_len); return RES_FAIL; }
     if (out_len != need) { static int once; if (!once++) LOG("[RED] audren:u: the answer is %#zx bytes, the client's buffer %#zx (SDK 1.3.1 aborts unless they are equal)", need, out_len); }
-    const uint8_t *q = in + HDR, *mps = q + beh, *crs = mps + mp, *vos = crs + cr, *fxs = vos + vo, *mxs = fxs + fx + spl, *sks = mxs + mx;
     pthread_mutex_lock(&r->mu);
     int ok = sv_grow(&r->cr, &r->ncr, (int)(cr / CR_IN), CR_IN) && sv_grow(&r->fx, &r->nfx, nfx, FX_IN) && sv_grow(&r->sink, &r->nsink, nsk, SINK_IN);
-    int nmx = (int)(mx / MIX_IN);
+    int nmx = r->nmix;
+    if (mix_dirty) {
+        uint32_t dn = rd32(mxs + 4);
+        for (uint32_t i = 0; i < dn; i++) {
+            uint32_t mid = rd32(mxs + 0x20 + (size_t)i * MIX_IN + 0x10);
+            if (mid < 256 && (int)mid + 1 > nmx) nmx = (int)mid + 1;
+        }
+    } else {
+        int c = (int)(mx / MIX_IN);
+        if (c > nmx) nmx = c;
+    }
     if (ok && nmx > r->nmix) {
         float *mb = realloc(r->mb, sizeof(float) * (size_t)nmx * MIXBUF * (size_t)r->samples);
         ok = mb != NULL; if (mb) r->mb = mb;
@@ -311,7 +324,17 @@ static Result sv_update(sv_rnd *r, const uint8_t *in, size_t in_len, uint8_t *ou
         ok = v != NULL; if (v) { memset(v + r->nvoice, 0, sizeof *v * (size_t)(nvo - r->nvoice)); r->voice = v; r->nvoice = nvo; }
     }
     if (!ok) { pthread_mutex_unlock(&r->mu); LOG("[RED] audren:u: out of memory for the renderer's state"); return RES_FAIL; }
-    memcpy(r->cr, crs, cr); memcpy(r->fx, fxs, fx); memcpy(r->mix, mxs, mx); memcpy(r->sink, sks, sk);
+    memcpy(r->cr, crs, cr); memcpy(r->fx, fxs, fx); memcpy(r->sink, sks, sk);
+    if (mix_dirty) {
+        uint32_t dn = rd32(mxs + 4);
+        for (uint32_t i = 0; i < dn; i++) {
+            const uint8_t *e = mxs + 0x20 + (size_t)i * MIX_IN;
+            uint32_t mid = rd32(e + 0x10);
+            if ((int)mid < r->nmix) memcpy(r->mix + (size_t)mid * MIX_IN, e, MIX_IN);
+        }
+    } else if (mx) {
+        memcpy(r->mix, mxs, mx);
+    }
     for (int i = 0; i < nvo; i++) {
         const uint8_t *p = vos + (size_t)i * V_IN; sv_voice *v = &r->voice[i];
         if (!p[9]) { v->inuse = 0; continue; }

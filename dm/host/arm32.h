@@ -20,14 +20,14 @@
 #define ARM32_MOD_END          0x08000000u   // 124 MiB for modules
 #define ARM32_TLS_START        0x0A000000u   // guest TLS / ThreadLocalRegion pool (16 MiB)
 #define ARM32_TLS_SIZE         0x01000000u
-#define ARM32_AUX_START        0x0B000000u   // small guest scratch/argv/env allocations (16 MiB)
-#define ARM32_AUX_SIZE         0x01000000u
+#define ARM32_AUX_START        0x0B000000u   // guest scratch/argv/env/movie input allocations (80 MiB: 0x0B000000..0x10000000)
+#define ARM32_AUX_SIZE         0x05000000u
 #define ARM32_STACK_START      0x10000000u   // Horizon stack region (256 MiB)
 #define ARM32_STACK_SIZE       0x10000000u
 #define ARM32_ALIAS_START      0x20000000u   // Horizon alias region (256 MiB)
 #define ARM32_ALIAS_SIZE       0x10000000u
-#define ARM32_HEAP_START       0x30000000u   // Horizon heap region (3.125 GiB: 0x30000000..0xF8000000)
-#define ARM32_HEAP_SIZE        0xC8000000u
+#define ARM32_HEAP_START       0x30000000u   // Horizon heap region (3.218 GiB: 0x30000000..0xFE000000, fits Switch app_pool 0xCD500000)
+#define ARM32_HEAP_SIZE        0xCE000000u
 
 // Header at offset 0 of a .tr.idx file
 #define ARM32_TR_MAGIC         0x32335241u   // "AR32"
@@ -112,7 +112,9 @@ void arm32_register_module(arm32_mod_desc_t *desc);
 arm32_ctx_t *arm32_thread_ctx(void);
 void arm32_thread_init(uint32_t stack_top32);
 uint32_t arm32_alloc_aux(size_t size, size_t align);
+uint32_t arm32_dup_str(const char *s);
 uint32_t arm32_call(uint32_t fn_addr32, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3);
+uint32_t arm32_call6(uint32_t fn_addr32, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3, uint32_t s0, uint32_t s1);
 uint32_t arm32_call_ctx(arm32_ctx_t *ctx, uint32_t fn_addr32);
 uint32_t arm32_hle_register(const char *name);
 int arm32_hle_is_forced(const char *name);
@@ -125,7 +127,9 @@ __attribute__((weak)) void arm32_register_module(arm32_mod_desc_t *desc) { (void
 __attribute__((weak)) arm32_ctx_t *arm32_thread_ctx(void) { return NULL; }
 __attribute__((weak)) void arm32_thread_init(uint32_t stack_top32) { (void)stack_top32; }
 __attribute__((weak)) uint32_t arm32_alloc_aux(size_t size, size_t align) { (void)size; (void)align; return 0; }
+__attribute__((weak)) uint32_t arm32_dup_str(const char *s) { (void)s; return 0; }
 __attribute__((weak)) uint32_t arm32_call(uint32_t fn_addr32, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) { (void)fn_addr32; (void)r0; (void)r1; (void)r2; (void)r3; return 0; }
+__attribute__((weak)) uint32_t arm32_call6(uint32_t fn_addr32, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3, uint32_t s0, uint32_t s1) { (void)fn_addr32; (void)r0; (void)r1; (void)r2; (void)r3; (void)s0; (void)s1; return 0; }
 __attribute__((weak)) uint32_t arm32_call_ctx(arm32_ctx_t *ctx, uint32_t fn_addr32) { (void)ctx; (void)fn_addr32; return 0; }
 __attribute__((weak)) uint32_t arm32_hle_register(const char *name) { (void)name; return 0; }
 __attribute__((weak)) int arm32_hle_is_forced(const char *name) { (void)name; return 0; }
@@ -133,7 +137,7 @@ __attribute__((weak)) int arm32_hle_implements(const char *name) { (void)name; r
 #endif
 
 static inline void *arm32_ptr(uint32_t addr32) {
-    return addr32 ? (void *)(g_guest32_base + (uint64_t)addr32) : NULL;
+    return (addr32 && g_guest32_base) ? (void *)(g_guest32_base + (uint64_t)addr32) : NULL;
 }
 static inline uint32_t arm32_addr(const void *host_ptr) {
     if (!host_ptr) return 0;

@@ -128,6 +128,14 @@ static void *event_notify(void *p) {
     return NULL;
 }
 
+// On 32-bit ARM, guest AudioOutBuffer/AudioInBuffer structs hold a 32-bit guest address in b->ptr,
+// while host-internal DeviceSink / OutputStream blocks hold a 64-bit host pointer.
+static inline uint8_t *aout_buf_data(const aout_buf *b) {
+    uintptr_t p = (uintptr_t)b->ptr;
+    if (g_is_arm32 && p && p < 0x100000000ull) return (uint8_t *)arm32_ptr((uint32_t)p);
+    return (uint8_t *)b->ptr;
+}
+
 // Copy PCM to the active consumer and return buffers once the host no longer needs their memory.
 static void pull_pcm(aout *a, uint8_t *dst, uint64_t n, int stage_tail) {
     int released = 0;
@@ -149,15 +157,16 @@ static void pull_pcm(aout *a, uint8_t *dst, uint64_t n, int stage_tail) {
             if (qh == qt && atomic_load_explicit(&a->state, memory_order_acquire) == STATE_STARTED) { atomic_fetch_add(&a->under_n, 1); atomic_fetch_add(&a->under_b, n); }
             memset(dst, 0, n); break; }
         aout_buf *b = a->q[qh & (QMAX - 1)];
+        uint8_t *bdata = aout_buf_data(b);
         uint64_t k = b->size - a->pos; if (k > n) k = n;
-        memcpy(dst, (uint8_t *)b->ptr + a->pos, k);
+        memcpy(dst, bdata + a->pos, k);
         dst += k; n -= k; a->pos += k;
         uint64_t tail = b->size - a->pos;
         // Large requests can leave part of a block queued. Copy that tail before returning the guest buffer
         // so its producer has until the next callback to refill it, even when it only submits two blocks.
         if (!n && stage_tail && tail && tail <= sizeof a->staged &&
             tail <= STAGED_FRAMES * sizeof(int16_t) * (unsigned)a->ch) {
-            memcpy(a->staged, (uint8_t *)b->ptr + a->pos, (size_t)tail);
+            memcpy(a->staged, bdata + a->pos, (size_t)tail);
             a->staged_pos = 0; a->staged_size = (size_t)tail;
             a->pos = b->size;
         }
@@ -945,7 +954,7 @@ static void audio_dump(aout *a, const aout_buf *b) {
         }
     }
     if (!a->dump || !b || !b->ptr || !b->size) return;
-    if (!a->sink_pcm) { fwrite(b->ptr, 1, (size_t)b->size, a->dump); return; }
+    if (!a->sink_pcm) { fwrite(aout_buf_data(b), 1, (size_t)b->size, a->dump); return; }
     enum { BLOCK = 128 };
     const unsigned ch = a->dump_ch == 6 ? 6 : 2, off = ch == 6 ? 0 : 6;
     const int16_t *src = b->ptr;
@@ -1066,7 +1075,7 @@ static int ain_service(ain *a) {
             if (want > 512) want = 512;
             int got = dm_audio_input_read(a->stream, mono, (int)want);
             if (got <= 0) break;
-            int16_t *dst = (int16_t *)((uint8_t *)b->ptr + b->offset + a->filled);
+            int16_t *dst = (int16_t *)(aout_buf_data(b) + b->offset + a->filled);
             if (a->ch == 1) {
                 memcpy(dst, mono, (size_t)got * sizeof *dst);
             } else {

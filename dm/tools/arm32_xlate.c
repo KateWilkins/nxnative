@@ -236,7 +236,9 @@ static void emit_load_guest_pc(emit_t *e, int rd, uint32_t off, int tmp) {
 // Read ARM32 reg r (0..15) into dst (if r<15 and dst==r, no-op; if r==15, loads cur_off + pc_bias)
 static int read_reg(emit_t *e, int r, int scratch, int pc_bias) {
     if (r < 15) return r;
-    emit_load_guest_pc(e, scratch, e->cur_off + (uint32_t)pc_bias, scratch == REG_X15 ? REG_X16 : REG_X15);
+    // Use REG_X26 as tmp (never REG_X15/REG_X16, which hold live operands such as the shifter
+    // operand in REG_X16 for PC-relative ALU ops at text offsets >= 16 MiB, e.g. Pikmin 3 Deluxe PLT).
+    emit_load_guest_pc(e, scratch, e->cur_off + (uint32_t)pc_bias, REG_X26);
     return scratch;
 }
 
@@ -743,7 +745,6 @@ static int translate_vfp(emit_t *e, uint32_t w) {
                 } else {
                     emit(e, a64_ldr_uimm(2, rt, REG_CTX, ARM32_CTX_FPSCR_OFF));
                     emit(e, a64_ldr_uimm(2, REG_X15, REG_CTX, ARM32_CTX_FPSCR_NZCV_OFF));
-                    emit(e, a64_bfm(0, rt, REG_X15, 0, 31)); // merge? Actually fpscr_nzcv is bits 31:28
                     emit(e, a64_ubfm(0, REG_X15, REG_X15, 28, 31));
                     emit(e, a64_bfm(0, rt, REG_X15, 4, 3)); // insert bits 3:0 into rt[31:28]
                 }
@@ -771,10 +772,11 @@ static int translate_vfp(emit_t *e, uint32_t w) {
             else   emit(e, a64_ins_w(q, slane, rt));
             return 1;
         }
-        // VDUP.32/16/8 Dd/Qd, Rt: coproc=11, L=0, (opc1 & 4)==4
-        if (dp && L == 0 && (opc1 & 4) == 4) {
-            int Q = (int)((opc1 >> 1) & 1);
-            int B = (int)(opc1 & 1);
+        // VDUP.32/16/8 Dd/Qd, Rt: cond 1110 1 B Q 0 Vd Rt 1011 D 0 E 1 0000
+        // (coproc=11, L=0, opc1={1,B,Q}, opc2={0,E})
+        if (dp && L == 0 && (opc1 & 4) == 4 && (opc2 & 2) == 0) {
+            int B = (int)((opc1 >> 1) & 1);
+            int Q = (int)(opc1 & 1);
             int E = (int)(opc2 & 1);
             int dn = (N << 4) | vn4;
             uint32_t imm5;
@@ -1073,20 +1075,22 @@ static int translate_uncond_simd(emit_t *e, uint32_t w) {
                 NEON_FINISH(d);
                 return 1;
             }
-            // Integer VADD / VSUB (opc == 8, bit4 == 0)
+            // Integer VADD / VSUB (opc == 8, bit4 == 0); A64 has no 1D vector form so use 2D (Q=1) into scratch v18 when size==3
             if (opc == 8 && bit4 == 0) {
                 int a, b, d = Q ? qd : 18;
+                uint32_t qb = (size == 3) ? (1u << 30) : qbit;
                 NEON_PREP_NM(a, b);
-                emit(e, (U ? 0x2E208400u : 0x0E208400u) | qbit | (size << 22) | ((uint32_t)b << 16) | ((uint32_t)a << 5) | (uint32_t)d);
+                emit(e, (U ? 0x2E208400u : 0x0E208400u) | qb | (size << 22) | ((uint32_t)b << 16) | ((uint32_t)a << 5) | (uint32_t)d);
                 NEON_FINISH(d);
                 return 1;
             }
             // VQADD (opc == 0, bit4 == 1) / VQSUB (opc == 2, bit4 == 1)
             if ((opc == 0 || opc == 2) && bit4 == 1) {
                 int a, b, d = Q ? qd : 18;
+                uint32_t qb = (size == 3) ? (1u << 30) : qbit;
                 NEON_PREP_NM(a, b);
                 uint32_t base = (opc == 0) ? 0x0E200C00u : 0x0E202C00u;
-                emit(e, base | qbit | ((uint32_t)U << 29) | (size << 22) | ((uint32_t)b << 16) | ((uint32_t)a << 5) | (uint32_t)d);
+                emit(e, base | qb | ((uint32_t)U << 29) | (size << 22) | ((uint32_t)b << 16) | ((uint32_t)a << 5) | (uint32_t)d);
                 NEON_FINISH(d);
                 return 1;
             }
@@ -1181,30 +1185,32 @@ static int translate_uncond_simd(emit_t *e, uint32_t w) {
             // VSHL (register): opc == 4, bit4 == 0 (note ARM32 VSHL uses Vm as shift amount, Vn as data — OPPOSITE of A64!)
             if (opc == 4 && bit4 == 0) {
                 int a, b, d = Q ? qd : 18;
+                uint32_t qb = (size == 3) ? (1u << 30) : qbit;
                 NEON_PREP_NM(a, b);
                 // ARM32: VSHL Vd, Vm, Vn (data=Vm=b, shift=Vn=a)! A64 SSHL/USHL: Vd, Vn(data), Vm(shift)
-                emit(e, (U ? 0x2E204400u : 0x0E204400u) | qbit | (size << 22) | ((uint32_t)a << 16) | ((uint32_t)b << 5) | (uint32_t)d);
+                emit(e, (U ? 0x2E204400u : 0x0E204400u) | qb | (size << 22) | ((uint32_t)a << 16) | ((uint32_t)b << 5) | (uint32_t)d);
                 NEON_FINISH(d); return 1;
             }
         }
 
-        // 2 registers + shift immediate (bit23 == 1, bit4 == 1, imm6 != 0)
-        if (bit23 == 1 && bit4 == 1 && ((w >> 19) & 7u) != 0) {
+        // 2 registers + shift immediate (bit23 == 1, bit4 == 1, immh != 0)
+        if (bit23 == 1 && bit4 == 1 && ((((w >> 7) & 1u) != 0) || (((w >> 19) & 7u) != 0))) {
             uint32_t imm6 = (w >> 16) & 0x3Fu;
             uint32_t L = (w >> 7) & 1u;
             uint32_t op_s = (w >> 8) & 0xFu;
             uint32_t immh = (L << 3) | (imm6 >> 3);
             uint32_t immb = imm6 & 7u;
+            uint32_t sqbit = (immh >= 8) ? (1u << 30) : qbit; // A64 has no 1D vector shift; use 2D (Q=1) into scratch v18
             // VSHR (op_s == 0): U=0 signed (SSHR), U=1 unsigned (USHR)
             if (op_s == 0 && immh != 0) {
                 int b, d = Q ? qd : 18; NEON_PREP_M(b);
-                emit(e, (U ? 0x2F000400u : 0x0F000400u) | qbit | (immh << 19) | (immb << 16) | ((uint32_t)b << 5) | (uint32_t)d);
+                emit(e, (U ? 0x2F000400u : 0x0F000400u) | sqbit | (immh << 19) | (immb << 16) | ((uint32_t)b << 5) | (uint32_t)d);
                 NEON_FINISH(d); return 1;
             }
             // VSHL imm (op_s == 5, U == 0)
             if (op_s == 5 && U == 0 && immh != 0) {
                 int b, d = Q ? qd : 18; NEON_PREP_M(b);
-                emit(e, 0x0F005400u | qbit | (immh << 19) | (immb << 16) | ((uint32_t)b << 5) | (uint32_t)d);
+                emit(e, 0x0F005400u | sqbit | (immh << 19) | (immb << 16) | ((uint32_t)b << 5) | (uint32_t)d);
                 NEON_FINISH(d); return 1;
             }
             // VSHRN (op_s == 8, U == 0, L == 0, Q == 0)
@@ -1803,7 +1809,11 @@ static void translate_insn(emit_t *e, uint32_t w) {
                     else         emit(e, a64_stlr(sz, rm, REG_X15));
                     ok = 1;
                 } else if (b11_8 == 0xFu || b11_8 == 0xEu) {
-                    int ord = (b11_8 == 0xEu);
+                    // Emit acquire/release exclusives (LDAXR/STLXR) for plain LDREX/STREX too:
+                    // ARM32 games tuned for Cortex-A57 (e.g. sead::mc::JobQueue spinlocks) omit
+                    // the acquire DMB after STREX, which Apple Silicon's deeper OOO window can
+                    // speculate past and read stale critical-section state.
+                    int ord = 1;
                     if (sz_code == 1) { // LDREXD / STREXD / LDAEXD / STLEXD
                         if (is_load) {
                             emit(e, a64_ldxr(3, ord, REG_X16, REG_X15));
@@ -1913,6 +1923,12 @@ static void translate_insn(emit_t *e, uint32_t w) {
             } else if ((op == 0 || op == 2) && op2 == 0) { // MRS Rd, APSR
                 emit(e, a64_mrs_nzcv(rd));
                 emit(e, a64_log_reg(0, 1 /*orr*/, 0, rd, rd, REG_QGE, 0, 0));
+                ok = 1;
+            } else if (op2 == 4 && op < 3 && cond == 0xEu && ((w >> 8) & 0xDu) == 0) {
+                // ARMv8 A32 CRC32{C}{B,H,W} Rd, Rn, Rm -> AArch64 CRC32{C}{B,H,W} Wd, Wn, Wm
+                int rn = (int)((w >> 16) & 0xF);
+                uint32_t c_bit = (w >> 9) & 1u;
+                emit(e, 0x1AC04000u | (c_bit << 12) | (op << 10) | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)rd);
                 ok = 1;
             } else if ((op == 1 || op == 3) && op2 == 0) { // MSR APSR, Rm
                 uint32_t mask = (w >> 16) & 0xFu;

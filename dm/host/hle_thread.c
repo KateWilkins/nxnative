@@ -664,6 +664,19 @@ uint32_t svc_thread_main_init(void) {
     LOG("main guest thread QoS %#x (priority %d)", t->qos, t->prio);
     return t->handle;
 }
+// Register a host-spawned pthread (e.g. dm_guest_thread_spawn on 32-bit ARM) as a host-owned guest thread
+// so re-entrant SDK calls (nn::os::SignalEvent, locks, etc.) can invoke Horizon SVCs on it cleanly.
+void dm_thread_register_host(int prio) {
+    thr_t *t = calloc(1, sizeof *t); if (!t) die("host thread calloc");
+    pthread_cond_init(&t->cv, NULL); pthread_cond_init(&t->pcv, NULL);
+    t->started = t->entered = t->host_owned = 1;
+    t->prio = prio; t->core = 0; t->mask = 1;
+    t->pt = pthread_self(); t->mport = pthread_mach_thread_np(t->pt); t->host_work = &dm_host_work;
+    t->born_ns = now_ns();
+    g_lock(); t->handle = h_new(O_THREAD, t); t->id = g_next_id++; t->all = g_all; g_all = t; g_unlock();
+    pthread_setspecific(g_keythr, t);
+    guest_thread_init(); guest_thread_set_handle(t->handle);
+}
 
 static uint64_t g_main_yield_n, g_main_yield_ns;   // Written only by the guest main thread; the diagnostic line reads it on the same thread
 void dm_main_yield_stats(uint64_t *n, uint64_t *ns) { *n = g_main_yield_n; *ns = g_main_yield_ns; }

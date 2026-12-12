@@ -269,6 +269,55 @@ int main(int argc, char **argv) {
         printf("PASS test 4 (ldrex/strex + mrrc cntvct)\n");
     }
 
+    // Test 5: CRC32/CRC32C, VDUP.32/8 (Q vs B bits), 64-bit NEON D-reg ops (Q=0 -> 2D scratch), VMRS Rt, FPSCR
+    {
+        arm32_ctx_t ctx = {0};
+        ctx.r[13] = 0x10080000u;
+        uint64_t init_d0 = 0x0000000012345678ULL;
+        uint64_t init_d1 = 0xDEADBEEFCAFEBABEULL; // must remain untouched by Q=0 ops on d0!
+        uint64_t init_d2 = 0x0000000100000001ULL;
+        memcpy(&ctx.v[0], &init_d0, 8);
+        memcpy(&ctx.v[8], &init_d1, 8);
+        memcpy(&ctx.v[16], &init_d2, 8);
+        const uint32_t prog[] = {
+            0xE3A00000u, // mov r0, #0
+            0xE3A01041u, // mov r1, #0x41 ('A')
+            0xE1000041u, // crc32b  r0, r0, r1
+            0xE3A02000u, // mov r2, #0
+            0xE1022241u, // crc32cb r2, r2, r1
+            // VDUP.32 q4 (d8,d9), r3 (0x12345678): EE A8 3B 10 (Q=1 bit21=1, B=0 bit22=0, E=0 bit5=0, Vd=8)
+            0xE3053678u, // movw r3, #0x5678
+            0xE3413234u, // movt r3, #0x1234 -> r3 = 0x12345678
+            0xEEA83B10u, // vdup.32 q4, r3
+            // VDUP.8 d6, r1 (0x41): EE C6 1B 10 (B=1 bit22=1, Q=0 bit21=0, Vd=6)
+            0xEEC61B10u, // vdup.8 d6, r1
+            // 64-bit NEON D-reg (Q=0): vshl.i64 d0, d0, #32; vshr.u64 d0, d0, #16; vadd.i64 d0, d0, d2
+            0xF2A00590u, // vshl.i64 d0, d0, #32  -> 0x1234567800000000
+            0xF3B00090u, // vshr.u64 d0, d0, #16  -> 0x0000123456780000
+            0xF2300802u, // vadd.i64 d0, d0, d2   -> 0x0000123556780001
+            // VMRS r4, FPSCR -> EE F1 4A 10
+            0xEEF14A10u, // vmrs r4, fpscr
+            0xE12FFF1Eu, // bx lr
+        };
+        run_arm32_prog(prog, sizeof(prog)/4, &ctx, 0x00400000u);
+        uint32_t want_crc = __builtin_arm_crc32b(0u, 0x41u);
+        uint32_t want_crcc = __builtin_arm_crc32cb(0u, 0x41u);
+        assert(ctx.r[0] == want_crc);
+        assert(ctx.r[2] == want_crcc);
+        uint32_t q4[4];
+        memcpy(q4, &ctx.v[4 * 16], 16);
+        assert(q4[0] == 0x12345678u && q4[1] == 0x12345678u && q4[2] == 0x12345678u && q4[3] == 0x12345678u);
+        uint64_t d6;
+        memcpy(&d6, &ctx.v[3 * 16], 8);
+        assert(d6 == 0x4141414141414141ULL);
+        uint64_t out_d0, out_d1;
+        memcpy(&out_d0, &ctx.v[0], 8);
+        memcpy(&out_d1, &ctx.v[8], 8);
+        assert(out_d0 == 0x0000123556780001ULL);
+        assert(out_d1 == init_d1);
+        printf("PASS test 5 (crc32b/cb, vdup.32/8 Q/B bits, 64-bit NEON D-reg ops, vmrs fpscr)\n");
+    }
+
     printf("ALL ARM32 TRANSLATOR HARDWARE TESTS PASSED!\n");
     return 0;
 }
