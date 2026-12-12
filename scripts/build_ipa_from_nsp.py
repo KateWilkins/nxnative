@@ -935,6 +935,7 @@ def check_aarch64(exefs, what, hint=''):   # main.npdm's 64-bit instruction flag
 
 
 def check_versions_aarch64(dirs, logs, g, name):   # every extracted version of a game that has a profile; names the version and the registered ones that can be packed instead
+    if getattr(g, 'get', lambda *_: '')('arch', '') == '32': return   # 32-bit ARM profile (AOT translated via arm32_xlate)
     for ver, d in dirs.items():
         xlog = logs / f'extract_{ver}.log'
         dv = re.search(r'display version ([^\r\n]+)', xlog.read_text(errors='replace')) if xlog.is_file() else None
@@ -2228,24 +2229,70 @@ def provisional_modules(g, exe_dir, nros):
     return set_keys(g, {'modules': (' '.join(mods), f'the NROs the game loads at run time import from {why}, which main does not')} if add else {}, 'After the NRO collection', edit=row)
 
 
+def ensure_arm32_xlate(repo, dst_dir, logs):
+    """Compile dm/tools/arm32_xlate.c on demand into dst_dir/arm32_xlate and reuse when inputs match."""
+    src = repo / 'dm/tools/arm32_xlate.c'
+    hdr = repo / 'dm/host/arm32.h'
+    exe = dst_dir / 'arm32_xlate'
+    kf = dst_dir / 'arm32_xlate.key'
+    key = fingerprint(('files', [src, hdr]))
+    if exe.is_file() and reused(kf, key) is not None:
+        return exe
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    tmp = dst_dir / 'arm32_xlate.partial'
+    run(['clang', '-O2', '-Wall', '-Wextra', '-Wno-unused-function', f'-I{repo / "dm/host"}', str(src), '-o', str(tmp)], logs / 'build_arm32_xlate.log')
+    tmp.replace(exe)
+    kf.write_text(f'{key}\n')
+    return exe
+
+
 def rewrite(py, repo, exe_dir, out, env, logs, g, provisional=False, *, romfs=None, dlc_roms=()):
-    """patch_nso.py on every code module (each writes its own <module>.* files, all the same build_src.sha256 line), each with its log, as many at once as the Mac has cores.
+    """patch_nso.py (or arm32_xlate for 32-bit ARM titles) on every code module, each with its log, as many at once as the Mac has cores.
     The modules are the profile's and the NROs the game registers (collect_nros; nro.tsv beside them lists those); a provisional profile first gets the subsdks those NROs import from, and its build row every module it lists (provisional_modules).
-    Reused when the modules, patch_nso.py (with jump_solver.py, nso.py, nso_code.py, nso_asm.py and the selected profile's function rules / the patch files of their builds), its switches and capstone are as at the
-    last successful rewrite (Monster Hunter Rise's main alone takes 5.5 min). Returns the profile"""
+    Reused when the modules, rewriter/translator and inputs are unchanged. Returns the profile"""
     import capstone
     try: workers = int(env['DM_REWRITE_J']) if env.get('DM_REWRITE_J') else None
     except ValueError: raise BuildError('DM_REWRITE_J must be a positive integer') from None
     if workers is not None and workers < 1: raise BuildError('DM_REWRITE_J must be a positive integer')
     PROG.stage('rewrite', step='checking the inputs')
+    is_arm32 = 'pg' in globals() and not pg.aarch64(exe_dir / 'main.npdm')
     nro_dir = out.with_name('nro_' + out.name.removeprefix('patched_'))
-    nros = collect_nros(py, repo, romfs if romfs is not None else rfs.source(exe_dir.parent), nro_dir, env, logs, dlc_roms=dlc_roms)
-    if provisional: g = provisional_modules(g, exe_dir, nros)
+    nros = {} if is_arm32 else collect_nros(py, repo, romfs if romfs is not None else rfs.source(exe_dir.parent), nro_dir, env, logs, dlc_roms=dlc_roms)
+    if provisional and not is_arm32: g = provisional_modules(g, exe_dir, nros)
     mods = g.modules_in(exe_dir)   # a version may lack a module of the profile another version has (game.py build_modules)
     manifest = nro_dir / 'nro.tsv'
     src = {m: exe_dir / m for m in mods} | nros
     names = list(src)
     kf = out.with_name(out.name + '.key')
+    if is_arm32:
+        key = fingerprint(('files', [repo / 'dm/tools/arm32_xlate.c', repo / 'dm/host/arm32.h'] + list(src.values())), names, 'arm32')
+        if rewrite_outputs_complete(out, names, False, arm32=True) and reused(kf, key) is not None:
+            PROG.end(f'{", ".join(mods)} (arm32), reused (inputs unchanged)')
+            return g
+        xlate = ensure_arm32_xlate(repo, out.parent, logs)
+        tmp = out.with_name(out.name + '.partial'); rmtree(tmp); tmp.mkdir(parents=True); logs.mkdir(parents=True, exist_ok=True)
+        PROG.set(step=', '.join(mods) + ' (arm32)', done=0, total=len(names), unit='modules')
+        cores = max(2, os.cpu_count() or 4)
+        try:
+            proc_group.run_parallel(
+                names, cores,
+                lambda m: [str(xlate), str(src[m]), str(tmp / m)],
+                lambda m: logs / f'rewrite_{m}.log',
+                env=env, tool='arm32_xlate',
+                on_done=lambda done: PROG.set(done=done),
+            )
+        except proc_group.ParallelError as e:
+            PROG.end(ok=False)
+            with open(e.log, errors='replace') as lf: tail = ''.join(collections.deque(lf, maxlen=40)).rstrip('\n')
+            PROG.say(f'---- last lines of {e.log} ----\n' + tail)
+            raise BuildError(f'arm32_xlate exit code {e.returncode} on {e.item} (full output: {e.log})') from None
+        missing = missing_rewrite_outputs(tmp, names, False, arm32=True)
+        if missing:
+            PROG.end(ok=False)
+            raise BuildError(f'arm32_xlate finished without expected outputs: {", ".join(missing)}')
+        rmtree(kf); swap_in(tmp, out); kf.write_text(f'{key}\n')
+        PROG.end(', '.join(mods) + ' (arm32)')
+        return g
     # the repository profile's build rows decide which builds the rewriter treats as the game's own (SDK-wide function patches skip those), so they are inputs too
     try: own = [l for l in (repo / 'dm/games' / Path(env.get('DM_GAME') or '-').name / 'game.tsv').read_text(encoding='utf-8').splitlines() if l.startswith('build\t')]
     except OSError: own = []
