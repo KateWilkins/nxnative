@@ -66,6 +66,7 @@ No `pad_layout` key (the iPhone pad starts in the 3D layout).
 
 General host changes first needed here; each applies to every game:
 
+- **Local wireless (`nn::ldn::SetWirelessControllerRestriction`) under `DM_NETWORK=lan`:** [Local wireless (`nn::ldn`) over `DM_NETWORK=lan`](../../../docs/reference/services.md#local-wireless-nnldn-over-dm_networklan) (null service dereference reported and two-iPad local LAN play tested in [PR #4022](https://github.com/seedds/nxnative/pull/4022); live retest on `main` pending).
 - **Packed Mac app on SMB reports missing data:** [A signed Mac app on SMB reports missing game data](../../../docs/reference/packing.md#a-signed-mac-app-on-smb-reports-missing-game-data).
 - **Black screen after a shader cache reset on SMB (live SMB retest pending):** [A shader compile cache reset mid-build publishes an incomplete library](../../../docs/reference/packing.md#a-shader-compile-cache-reset-mid-build-publishes-an-incomplete-library).
 - **Resolved: the LCD backlight calls without an applet proxy:** [oe calls answered without an applet proxy](../../../docs/reference/services.md#oe-calls-answered-without-an-applet-proxy).

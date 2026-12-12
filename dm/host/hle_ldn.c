@@ -128,6 +128,7 @@ typedef struct {
     pthread_cond_t cond;
     int state;
     int disconnect_reason;
+    int controller_restriction;
     void *state_ev;
     ldn_netinfo info;
     uint8_t node_changes[8];
@@ -834,6 +835,7 @@ static Result ldn_init(ldn_ctx *ctx) {
     if (ctx->state != LDN_NONE) { pthread_mutex_unlock(&ctx->mu); return LDN_RES_INVALID_STATE; }
     ctx->state = LDN_INIT;
     ctx->disconnect_reason = 0;
+    ctx->controller_restriction = 0;
     ctx->accept_filter_count = 0;
     memset(&ctx->info, 0, sizeof ctx->info);
     memset(ctx->node_changes, 0, sizeof ctx->node_changes);
@@ -850,6 +852,7 @@ static void ldn_fini(ldn_ctx *ctx) {
     ldn_stop_sta_locked(ctx);
     ctx->state = LDN_NONE;
     ctx->state_ev = NULL;
+    ctx->controller_restriction = 0;
     ctx->accept_filter_count = 0;
     memset(&ctx->info, 0, sizeof ctx->info);
     memset(ctx->node_changes, 0, sizeof ctx->node_changes);
@@ -1479,6 +1482,16 @@ static Result ldn_reject(ldn_ctx *ctx, uint32_t ipv4_h) {
     return RES_OK;
 }
 
+static Result ldn_set_wireless_controller_restriction(ldn_ctx *ctx, int restriction) {
+    if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
+    if (restriction != 0 && restriction != 1) return LDN_RES_INVALID_ARG;
+    dm_host_mutex_lock(&ctx->mu);
+    if (ctx->state != LDN_INIT) { pthread_mutex_unlock(&ctx->mu); return LDN_RES_INVALID_STATE; }
+    ctx->controller_restriction = restriction;
+    pthread_mutex_unlock(&ctx->mu);
+    return RES_OK;
+}
+
 // ---------- nn::ldn HLE_FORCE takeovers ----------
 HLE_FORCE("_ZN2nn3ldn10InitializeEv", "local wireless: offline cut; ldn_mitm LAN protocol under DM_NETWORK=lan", Result, h_ldn_Init, void) {
     return ldn_init(&g_ldn);
@@ -1585,4 +1598,9 @@ HLE_FORCE("_ZN2nn3ldn6RejectENS0_11Ipv4AddressE", "local wireless: disconnects s
 }
 HLE_FORCE("_ZN2nn3ldn16GetNetworkConfigEPNS0_13NetworkConfigE", "local wireless: network config of active room", Result, h_ldn_NetCfg, void *o) {
     return ldn_get_netcfg(&g_ldn, o);
+}
+HLE_FORCE("_ZN2nn3ldn32SetWirelessControllerRestrictionENS0_29WirelessControllerRestrictionE",
+          "local wireless: records wireless controller restriction policy (no host controller limit)",
+          Result, h_ldn_WirelessControllerRestriction, int restriction) {
+    return ldn_set_wireless_controller_restriction(&g_ldn, restriction);
 }

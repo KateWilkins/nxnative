@@ -128,6 +128,7 @@ static void check_offline_hooks(void) {
         "_ZN2nn3ldn22SetStationAcceptPolicyENS0_12AcceptPolicyE",
         "_ZN2nn3ldn6RejectENS0_11Ipv4AddressE",
         "_ZN2nn3ldn16GetNetworkConfigEPNS0_13NetworkConfigE",
+        "_ZN2nn3ldn32SetWirelessControllerRestrictionENS0_29WirelessControllerRestrictionE",
     };
     for (size_t i = 0; i < sizeof names / sizeof *names; i++) (void)hook(names[i]);
 
@@ -144,6 +145,7 @@ static void check_offline_hooks(void) {
         CHECK(h_ldn_Ip(&ip, &mask) == RES_FAIL && ip == 0 && mask == 0, "GetIpv4Address fails and zeros outputs outside DM_NETWORK=lan");
         CHECK(h_ldn_NetInfo(&ni) == RES_FAIL && h_ldn_NetInfoUpd(&ni, NULL, 0) == RES_FAIL, "GetNetworkInfo fails outside DM_NETWORK=lan");
         CHECK(h_ldn_DiscReason() == 0, "GetDisconnectReason is 0 outside DM_NETWORK=lan");
+        CHECK(h_ldn_WirelessControllerRestriction(0) == RES_FAIL, "SetWirelessControllerRestriction fails outside DM_NETWORK=lan");
         h_ldn_Fini();
     }
     CHECK(g_unexpected == 0, "offline LDN checks never touch ipconfig");
@@ -206,12 +208,22 @@ static void check_loopback_room(void) {
     init_loopback_ctx(&ap, 0, 0x7f000001u);
     ap.state_ev = g_ev_ap;
 
+    CHECK(ldn_set_wireless_controller_restriction(&ap, 0) == LDN_RES_INVALID_STATE, "SetWirelessControllerRestriction rejected in LDN_NONE");
     CHECK(ldn_init(&ap) == RES_OK && ldn_get_state(&ap) == LDN_INIT, "AP Initialize enters LDN_INIT");
     CHECK(ldn_init(&ap) == LDN_RES_INVALID_STATE, "duplicate Initialize rejected");
+    CHECK(ldn_set_wireless_controller_restriction(&ap, 1) == RES_OK && ap.controller_restriction == 1,
+          "SetWirelessControllerRestriction accepts 1 in LDN_INIT");
+    CHECK(ldn_set_wireless_controller_restriction(&ap, 0) == RES_OK && ap.controller_restriction == 0,
+          "SetWirelessControllerRestriction accepts 0 in LDN_INIT");
+    CHECK(ldn_set_wireless_controller_restriction(&ap, -1) == LDN_RES_INVALID_ARG &&
+          ldn_set_wireless_controller_restriction(&ap, 2) == LDN_RES_INVALID_ARG,
+          "SetWirelessControllerRestriction rejects invalid restriction values");
     CHECK(ldn_set_adv(&ap, "bad", 3) == LDN_RES_INVALID_STATE, "SetAdvertiseData rejected in LDN_INIT");
     int ap_sig_before = atomic_load(&g_ap_signals);
     CHECK(ldn_open_ap(&ap) == RES_OK && ldn_get_state(&ap) == LDN_AP && atomic_load(&g_ap_signals) > ap_sig_before,
           "OpenAccessPoint enters LDN_AP and signals state event");
+    CHECK(ldn_set_wireless_controller_restriction(&ap, 1) == LDN_RES_INVALID_STATE,
+          "SetWirelessControllerRestriction rejected in LDN_AP");
 
     // Horizon allows SetAdvertiseData and SetStationAcceptPolicy in LDN_AP and preserves them across CreateNetwork.
     const uint8_t adv1[] = {0xde, 0xad, 0xbe, 0xef, 0x42};
@@ -255,6 +267,8 @@ static void check_loopback_room(void) {
     int sta1_sig_before = atomic_load(&g_sta1_signals);
     CHECK(ldn_init(&sta1) == RES_OK && ldn_open_sta(&sta1) == RES_OK && atomic_load(&g_sta1_signals) > sta1_sig_before,
           "Station 1 enters LDN_STA and signals state event");
+    CHECK(ldn_set_wireless_controller_restriction(&sta1, 1) == LDN_RES_INVALID_STATE,
+          "SetWirelessControllerRestriction rejected in LDN_STA");
 
     ldn_filter miss = {0};
     miss.id.intent.lcid = 0xdeadbeefull;
