@@ -11,7 +11,12 @@ struct ModeOrnament: View {
     var idPrefix = ""
     @Namespace private var hoverSpace
 
-    static let iconColumn: CGFloat = 64
+    // The tray's padding plus a button's height: the collapsed tray is a pill exactly one button wide, and its corners are concentric with the
+    // buttons' (outer radius = button radius + padding), so the glass, the highlight and the tray all curve together.
+    static let pad: CGFloat = 6
+    static let button: CGFloat = 52
+    static let iconColumn: CGFloat = button + 2 * pad
+    static let radius: CGFloat = button / 2 + pad
 
     var body: some View {
         let group = HoverEffectGroup(hoverSpace)
@@ -27,10 +32,10 @@ struct ModeOrnament: View {
             }
         }
         .fixedSize()
-        .padding(6)
-        .glassBackgroundEffect(in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .padding(Self.pad)
+        .glassBackgroundEffect(in: RoundedRectangle(cornerRadius: Self.radius, style: .continuous))
         .hoverEffect(in: group) { effect, isActive, proxy in
-            effect.clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous)
+            effect.clipShape(RoundedRectangle(cornerRadius: Self.radius, style: .continuous)
                 .size(width: isActive ? proxy.size.width : Self.iconColumn, height: proxy.size.height, anchor: .trailing))
         }
         .hoverEffectGroup(group)
@@ -57,13 +62,21 @@ private struct ModeButton: View {
                     .hoverEffect(in: group) { effect, isActive, _ in effect.opacity(isActive ? 1 : 0) }
                 Image(systemName: systemImage)
                     .font(.title2)
-                    .frame(width: 32, height: 32)
+                    .frame(width: ModeOrnament.button, height: ModeOrnament.button)   // centred in the circle the collapsed tray shows
             }
             .padding(.leading, 16)
-            .padding(.trailing, 4)
             .frame(maxWidth: .infinity, alignment: .trailing)
-            .frame(height: 52)
-            .background(selected ? AnyShapeStyle(.tint) : AnyShapeStyle(.clear), in: Capsule())
+            .frame(height: ModeOrnament.button)
+            // The selection fill follows the tray: a circle round the icon while collapsed, the full capsule once the group is active. Filling the
+            // whole capsule and leaving it to the tray's clip cut it off square at the clip's edge, with no padding, so it ran out to the glass's rim.
+            .background {
+                if selected {
+                    Capsule().fill(.tint)
+                        .hoverEffect(in: group) { effect, isActive, proxy in
+                            effect.clipShape(Capsule().size(width: isActive ? proxy.size.width : ModeOrnament.button, height: proxy.size.height, anchor: .trailing))
+                        }
+                }
+            }
             .contentShape(.hoverEffect, Capsule())
         }
         .buttonStyle(.plain)
