@@ -1324,6 +1324,35 @@ static Result ldn_connect(ldn_ctx *ctx, const ldn_netinfo *ni, const ldn_usercfg
     return connected ? RES_OK : LDN_RES_CONNECT_FAILED;
 }
 
+static Result ldn_connect_private(ldn_ctx *ctx, const ldn_netcfg *cfg, const ldn_seccfg *sec,
+                                  const ldn_secprm *secprm, const ldn_usercfg *user, int version) {
+    if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
+    if (!cfg || !sec || !secprm || !user) return LDN_RES_INVALID_ARG;
+    if (ldn_get_state(ctx) != LDN_STA) return LDN_RES_INVALID_STATE;
+    ldn_filter f;
+    memset(&f, 0, sizeof f);
+    f.id.intent = cfg->intent;
+    f.id.session = secprm->session;
+    f.network_type = 2;
+    f.flag = LDN_FILTER_LCID | LDN_FILTER_SCENE | LDN_FILTER_SESSION | LDN_FILTER_NETTYPE;
+    ldn_netinfo target;
+    int n = 0;
+    Result r = ldn_scan(ctx, &target, &n, 1, &f, 1);
+    if (r != RES_OK) return r == LDN_RES_INVALID_STATE ? LDN_RES_INVALID_STATE : LDN_RES_CONNECT_FAILED;
+    if (n < 1) {
+        if (!ctx->test_loopback) {
+            LOG("ldn: private connect: no room matching lcid %016llx scene %u",
+                (unsigned long long)ldn_resolve_lcid(ctx, cfg->intent.lcid), cfg->intent.scene_id);
+        }
+        return LDN_RES_CONNECT_FAILED;
+    }
+    if (!ctx->test_loopback) {
+        LOG("ldn: private connect: matched room for lcid %016llx scene %u, joining",
+            (unsigned long long)ldn_resolve_lcid(ctx, cfg->intent.lcid), cfg->intent.scene_id);
+    }
+    return ldn_connect(ctx, &target, user, version);
+}
+
 static Result ldn_disconnect(ldn_ctx *ctx) {
     if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
     dm_host_mutex_lock(&ctx->mu);
@@ -1556,10 +1585,10 @@ HLE_FORCE("_ZN2nn3ldn7ConnectERKNS0_11NetworkInfoERKNS0_14SecurityConfigERKNS0_1
     return ldn_connect(&g_ldn, ni, user, version);
 }
 HLE_FORCE("_ZN2nn3ldn14ConnectPrivateERKNS0_13NetworkConfigERKNS0_14SecurityConfigERKNS0_17SecurityParameterERKNS0_10UserConfigEiNS0_13ConnectOptionE",
-          "local wireless private connect (unsupported by ldn_mitm LAN protocol)",
-          Result, h_ldn_ConnectP, const void *a, const void *b, const void *c, const void *d, int v, int o) {
-    (void)a; (void)b; (void)c; (void)d; (void)v; (void)o;
-    return RES_FAIL;
+          "local wireless: connects to room matching NetworkConfig and SecurityParameter over TCP 11452 under DM_NETWORK=lan, else offline cut",
+          Result, h_ldn_ConnectP, const void *cfg, const void *sec, const void *secprm, const void *user, int version, int opt) {
+    (void)opt;
+    return ldn_connect_private(&g_ldn, cfg, sec, secprm, user, version);
 }
 HLE_FORCE("_ZN2nn3ldn14GetNetworkInfoEPNS0_11NetworkInfoE", "local wireless: current NetworkInfo", Result, h_ldn_NetInfo, void *o) {
     return ldn_get_netinfo(&g_ldn, o, NULL, 0);
