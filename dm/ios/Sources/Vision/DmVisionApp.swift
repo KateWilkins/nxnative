@@ -79,6 +79,14 @@ struct PlayWindow: View {
         return CGSize(width: pictureWidth, height: pictureWidth / a)
     }
 
+    // The tray's depth: flat, back by trayStandoff (visionOS floats an ornament forward); as the curve grows that pull-back shrinks to nothing, so at
+    // the strongest curve the tray is level with the curve's front edge instead of 20 pt behind it, where the mesh clipped and tinted it.
+    private var trayZ: CGFloat {
+        let dz = trayFollow.dz
+        let t = min(max(dz / PlayLayout.sceneDepth, 0), 1)
+        return dz - PlayLayout.trayStandoff * (1 - t)
+    }
+
     private var trayFollow: (dx: CGFloat, dz: CGFloat) {
         guard curvedShowing else { return (0, 0) }
         return PlayLayout.trayFollow(windowWidth: contentSize.width, windowHeight: contentSize.height, aspect: model.pictureAspect,
@@ -145,7 +153,7 @@ struct PlayWindow: View {
                   attachmentAnchor: .scene(UnitPoint(x: contentSize.width > 0 ? trayFollow.dx / contentSize.width : 0, y: 0.5)),
                   contentAlignment: .trailing) {
             ModeOrnament(model: model).padding(.trailing, PlayLayout.trayGap)
-                .offset(z: trayFollow.dz - PlayLayout.trayStandoff)
+                .offset(z: trayZ)
         }
         .preferredSurroundingsEffect(model.dimming.effect)
         .onChange(of: curvedShowing, initial: true) { _, on in Engine.showCurved(on) }
