@@ -16480,6 +16480,24 @@ typedef struct { CC_SHA256_CTX c; int ok; } arch_kb;
 static void akb_u(arch_kb *k, uint64_t v) { CC_SHA256_Update(&k->c, &v, sizeof v); }
 static void akb_s(arch_kb *k, NSString *s) { const char *u = s.UTF8String ?: ""; size_t n = strlen(u); akb_u(k, n); CC_SHA256_Update(&k->c, u, (CC_LONG)n); }
 static void akb_size(arch_kb *k, MTLSize s) { akb_u(k, s.width); akb_u(k, s.height); akb_u(k, s.depth); }
+static os_unfair_lock g_cv_desc_lock = OS_UNFAIR_LOCK_INIT;
+static NSMutableDictionary<MTLFunctionConstantValues *, NSString *> *g_cv_desc_cache;
+static NSString *cv_desc_cached(MTLFunctionConstantValues *cv) {
+    if (!cv) return @"(none)";
+    os_unfair_lock_lock(&g_cv_desc_lock);
+    NSString *s = g_cv_desc_cache[cv];
+    os_unfair_lock_unlock(&g_cv_desc_lock);
+    if (s) return s;
+    NSString *desc = cv.description; NSRange nl = [desc rangeOfString:@"\n"];
+    s = nl.location != NSNotFound ? [desc substringFromIndex:nl.location] : @"?";
+    MTLFunctionConstantValues *ck = [cv copy];
+    os_unfair_lock_lock(&g_cv_desc_lock);
+    if (!g_cv_desc_cache) g_cv_desc_cache = [NSMutableDictionary dictionary];
+    if (g_cv_desc_cache.count >= 512) [g_cv_desc_cache removeAllObjects];
+    if (ck) g_cv_desc_cache[ck] = s;
+    os_unfair_lock_unlock(&g_cv_desc_lock);
+    return s;
+}
 static void akb_fn(arch_kb *k, MTL4FunctionDescriptor *f) {
     if (!f) { akb_u(k, 0); return; }
     if ([f isKindOfClass:MTL4SpecializedFunctionDescriptor.class]) {
@@ -16487,8 +16505,7 @@ static void akb_fn(arch_kb *k, MTL4FunctionDescriptor *f) {
         // by value (macOS 27.2: the same in every process and in whatever order they were set); the description lists every index and named constant with its type and value after
         // the line naming the object's address
         MTL4SpecializedFunctionDescriptor *s = (MTL4SpecializedFunctionDescriptor *)f; MTLFunctionConstantValues *cv = s.constantValues;
-        NSString *desc = cv.description; NSRange nl = [desc rangeOfString:@"\n"];
-        akb_u(k, 2); akb_u(k, cv ? cv.hash : 0); akb_s(k, cv ? (nl.location != NSNotFound ? [desc substringFromIndex:nl.location] : @"?") : @"(none)");
+        akb_u(k, 2); akb_u(k, cv ? cv.hash : 0); akb_s(k, cv_desc_cached(cv));
         akb_s(k, s.specializedName); akb_fn(k, s.functionDescriptor); return;
     }
     if ([f isKindOfClass:MTL4LibraryFunctionDescriptor.class]) {
@@ -16598,6 +16615,90 @@ static int arch_retire(NSString *p) {
     }
     return ok;
 }
+// Per-archive compatibility state for fast MTL4Compiler+lookupArchives queries on indexed hits (#4007):
+// Direct -[MTL4Archive newRenderPipelineStateWithDescriptor:error:] routes MTL4SpecializedFunctionDescriptor through
+// Metal4To3ConversionUtility::createFunction -> newSpecializedFunctionWithDescriptor -> serial XPC to MTLCompilerService
+// on every cold MultiLevelFunctionCache miss (13-29 ms singles on M5 Max, 2.2 ms p50 on M4 Pro).
+// Querying the plain non-serializing MTL4Compiler (g_comp4) with MTL4CompilerTaskOptions.lookupArchives = @[named]
+// bypasses that Metal 4->3 bridge completely (0.06 ms p50 render, 0.02 ms p50 compute, zero XPC), but compiles on a miss.
+// We therefore use it only for indexed hits (g_arch_ix) whose archive file is verified compatible with this GPU + OS build
+// (state == 1): files written in this process or listed in arch_compat.tsv under the current (gpu, os) header start at 1;
+// unverified files (state == 0, e.g. after an OS update) probe once via direct MTL4Archive without compiling, promoting to
+// 1 on hit or -1 on miss.
+@interface ArchCompat : NSObject { @public NSString *key; _Atomic int state; } @end
+@implementation ArchCompat @end
+static char g_arch_compat_tag;
+static os_unfair_lock g_arch_compat_lock = OS_UNFAIR_LOCK_INIT;
+static pthread_mutex_t g_arch_compat_io_lock = PTHREAD_MUTEX_INITIALIZER;
+static NSString *g_arch_compat_dir;
+static NSMutableSet<NSString *> *g_arch_compat_set;
+static int g_arch_compat_dirty;
+static NSString *arch_compat_head(void) { return [NSString stringWithFormat:@"gpu\t%@\n%@", g_dev.architecture.name ?: @"", arch_os_build()]; }
+static NSString *arch_compat_path(void) { return g_arch_dir ? [g_arch_dir stringByAppendingPathComponent:@"arch_compat.tsv"] : nil; }
+static void arch_compat_load(void) {
+    os_unfair_lock_lock(&g_arch_compat_lock);
+    g_arch_compat_dir = g_arch_dir;
+    g_arch_compat_set = [NSMutableSet set];
+    g_arch_compat_dirty = 0;
+    NSString *p = arch_compat_path();
+    NSString *txt = p ? [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil] : nil;
+    NSString *head = arch_compat_head();
+    if (txt && [txt hasPrefix:head]) {
+        for (NSString *line in [[txt substringFromIndex:head.length] componentsSeparatedByString:@"\n"])
+            if (line.length) [g_arch_compat_set addObject:line];
+    }
+    os_unfair_lock_unlock(&g_arch_compat_lock);
+}
+static void arch_compat_note(NSString *name, uint64_t size) {
+    if (!g_arch_dir || !name) return;
+    NSString *k = [NSString stringWithFormat:@"%@\t%llu", name, (unsigned long long)size];
+    os_unfair_lock_lock(&g_arch_compat_lock);
+    if (![g_arch_compat_dir isEqualToString:g_arch_dir]) { g_arch_compat_dir = g_arch_dir; g_arch_compat_set = [NSMutableSet set]; g_arch_compat_dirty = 0; }
+    if (![g_arch_compat_set containsObject:k]) { [g_arch_compat_set addObject:k]; g_arch_compat_dirty = 1; }
+    os_unfair_lock_unlock(&g_arch_compat_lock);
+}
+static void arch_compat_attach(id<MTL4Archive> a, NSString *name, uint64_t size, int trusted) {
+    if (!a) return;
+    NSString *k = name ? [NSString stringWithFormat:@"%@\t%llu", name, (unsigned long long)size] : nil;
+    int ok = trusted != 0;
+    os_unfair_lock_lock(&g_arch_compat_lock);
+    if (g_arch_dir && ![g_arch_compat_dir isEqualToString:g_arch_dir]) { g_arch_compat_dir = g_arch_dir; g_arch_compat_set = [NSMutableSet set]; g_arch_compat_dirty = 0; }
+    if (k) {
+        if (ok) { if (g_arch_dir && ![g_arch_compat_set containsObject:k]) { [g_arch_compat_set addObject:k]; g_arch_compat_dirty = 1; } }
+        else ok = [g_arch_compat_set containsObject:k];
+    }
+    os_unfair_lock_unlock(&g_arch_compat_lock);
+    ArchCompat *c = [ArchCompat new]; c->key = k; atomic_store_explicit(&c->state, ok ? 1 : 0, memory_order_release);
+    objc_setAssociatedObject(a, &g_arch_compat_tag, c, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+static void arch_compat_mark_ok(ArchCompat *c) {
+    if (!c || atomic_exchange_explicit(&c->state, 1, memory_order_acq_rel) == 1 || !c->key || !g_arch_dir) return;
+    os_unfair_lock_lock(&g_arch_compat_lock);
+    if ([g_arch_compat_dir isEqualToString:g_arch_dir] && ![g_arch_compat_set containsObject:c->key]) {
+        [g_arch_compat_set addObject:c->key]; g_arch_compat_dirty = 1;
+    }
+    os_unfair_lock_unlock(&g_arch_compat_lock);
+}
+static void arch_compat_save(void) {
+    if (!g_arch_dir) return;
+    pthread_mutex_lock(&g_arch_compat_io_lock);
+    NSArray<NSString *> *keys = nil; NSString *dir = nil;
+    os_unfair_lock_lock(&g_arch_compat_lock);
+    if (g_arch_compat_dirty && [g_arch_compat_dir isEqualToString:g_arch_dir]) {
+        keys = [g_arch_compat_set.allObjects sortedArrayUsingSelector:@selector(compare:)];
+        dir = g_arch_compat_dir;
+        g_arch_compat_dirty = 0;
+    }
+    os_unfair_lock_unlock(&g_arch_compat_lock);
+    if (dir) {
+        NSString *body = keys.count ? [[keys componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"] : @"";
+        NSString *dst = [dir stringByAppendingPathComponent:@"arch_compat.tsv"];
+        NSString *tmp = [dst stringByAppendingString:@".tmp"];
+        if ([[arch_compat_head() stringByAppendingString:body] writeToFile:tmp atomically:NO encoding:NSUTF8StringEncoding error:nil])
+            rename(tmp.fileSystemRepresentation, dst.fileSystemRepresentation);
+    }
+    pthread_mutex_unlock(&g_arch_compat_io_lock);
+}
 // A pipeline from the archive: the file the index names for its key alone, else each file without a complete index (the bundle first among the p files, which plain skips: a base
 // with a vertex layout and a compute pipeline are never in one). *from_run: it came from a run file this compaction takes, so the compacting prewarm captures it again
 static int arch_compact_takes(id<MTL4Archive> a);
@@ -16610,10 +16711,27 @@ static id arch_lookup(MTL4PipelineDescriptor *d, int plain, int *from_run) {
         if (ps) arch_used(a);
         return ps;
     };
+    id (^ask_comp)(id<MTL4Archive>) = ^id(id<MTL4Archive> a) {
+        if (!g_comp4) return nil;
+        MTL4CompilerTaskOptions *opts = [MTL4CompilerTaskOptions new];
+        opts.lookupArchives = @[a];
+        id ps = compute ? (id)[g_comp4 newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)d compilerTaskOptions:opts error:nil]
+                        : (id)[g_comp4 newRenderPipelineStateWithDescriptor:d compilerTaskOptions:opts error:nil];
+        if (ps) { atomic_fetch_add_explicit(&g_arch_asks, 1, memory_order_relaxed); arch_used(a); }
+        return ps;
+    };
     uint64_t k = g_arch_ix.n ? arch_key(d) : 0;
     id<MTL4Archive> named = k ? (__bridge id<MTL4Archive>)nvn_hm_get(&g_arch_ix, &k) : nil;
     if (named) {
-        id ps = ask(named);
+        ArchCompat *c = objc_getAssociatedObject(named, &g_arch_compat_tag);
+        int st = c ? atomic_load_explicit(&c->state, memory_order_acquire) : 0;
+        if (st < 0) return nil;
+        id ps = (st == 1 && g_comp4) ? ask_comp(named) : nil;
+        if (!ps) ps = ask(named);
+        if (c) {
+            if (ps) { if (st == 0) arch_compat_mark_ok(c); }
+            else if (st == 0) { int z = 0; atomic_compare_exchange_strong_explicit(&c->state, &z, -1, memory_order_acq_rel, memory_order_acquire); }
+        }
         if (ps && from_run) *from_run = arch_compact_takes(named);
         return ps;
     }
@@ -16976,8 +17094,10 @@ static void pso_bundle_open_prewarm(NSMutableArray<id<MTL4Archive>> *arch, ArchP
         id<MTL4Archive> a = arch_open(p, &ae);
         if (!a) { MLOG("[RED] prewarm archive bundled with the app: %s not usable (%s): its bases are built on the device", p.UTF8String, ae ? ae.localizedDescription.UTF8String : "not a pipeline archive"); continue; }
         int complete = 0; NSData *keys = arch_keys_read(arch_keys_path(p), &complete);
-        n++; bytes += [[NSFileManager.defaultManager attributesOfItemAtPath:p error:nil] fileSize];
+        uint64_t fsz = [[NSFileManager.defaultManager attributesOfItemAtPath:p error:nil] fileSize];
+        n++; bytes += fsz;
         if (keys && complete) {
+            arch_compat_attach(a, [@"bundle:" stringByAppendingString:name], fsz, 0);
             const uint64_t *kv = keys.bytes; nidx++;
             for (NSUInteger j = 0; j < keys.length / sizeof(uint64_t); j++) if (!nvn_hm_get(&g_arch_ix, &kv[j])) { nvn_hm_put(&g_arch_ix, &kv[j], (__bridge void *)a); nkeys++; }
         } else [arch insertObject:a atIndex:nplain++];
@@ -17337,8 +17457,9 @@ static id<MTLRenderPipelineState> arch_capture_try(MTL4PipelineDescriptor *d, NS
 }
 static id<MTLRenderPipelineState> arch_capture(MTL4PipelineDescriptor *d, NSError **e, int vd, int *captured) { return arch_capture_try(d, e, vd, captured, fn_wait_ms(), NULL); }
 // The same for a compute pipeline (cps_new). It counts as a base with a vertex layout does: its file is a plain one, never a p<seq> file, so its lookups skip the prebuild's files
-static id<MTLComputePipelineState> arch_capture_cs(MTL4ComputePipelineDescriptor *d, NSError **e, int *captured) {
+static id<MTLComputePipelineState> arch_capture_cs_try(MTL4ComputePipelineDescriptor *d, NSError **e, int *captured, int wait_ms, int *busy) {
     if (captured) *captured = 0;
+    if (busy) *busy = 0;
     if (!arch_capturing()) {
         NSError *pe = nil; id<MTLComputePipelineState> ps = plain_cps(d, &pe);
         if (e && pe) *e = pe;
@@ -17346,7 +17467,8 @@ static id<MTLComputePipelineState> arch_capture_cs(MTL4ComputePipelineDescriptor
         return ps;
     }
     uint64_t fk[3]; int fn = fn_ids(d, fk);
-    if (!fn_claim(fk, fn, fn_wait_ms())) {
+    if (!fn_claim(fk, fn, wait_ms)) {
+        if (busy) { *busy = 1; return nil; }
         fn_gave_up("compute");
         NSError *pe = nil; id<MTLComputePipelineState> ps = plain_cps(d, &pe);
         if (e && pe) *e = pe;
@@ -17368,6 +17490,7 @@ static id<MTLComputePipelineState> arch_capture_cs(MTL4ComputePipelineDescriptor
     if (arch_pkg_on()) arch_pkg_note_fallback(d, 0, 1, ps != nil, ce, pe);
     return ps;
 }
+static id<MTLComputePipelineState> arch_capture_cs(MTL4ComputePipelineDescriptor *d, NSError **e, int *captured) { return arch_capture_cs_try(d, e, captured, fn_wait_ms(), NULL); }
 // Metal opens a pipeline archive through NSData with "mapped if safe", and Foundation takes a file on an external drive as not safe: it reads it into memory, whole and for the whole run (docs/reference/memory.md). newArchiveWithURL has no option for this, so while the host
 // opens its archives (one window in pso4_init, around every open: the bundled archive and the device's folder) the read of a .mtl4a asks for a mapping, as the internal disk gets. The game already runs from that drive; a drive pulled out ends it either way. If a system has no such method, the files are read as before
 typedef id (*ns_read_fn)(id, SEL, NSString *, NSUInteger, NSUInteger, NSError **);
@@ -17386,6 +17509,7 @@ static void pso4_init_once(void) {
         ArchPlan *plan = arch_plan(g_arch_dir);
         if (!arch_admit(plan, g_arch_dir)) { g_arch_dir = nil; return; }   // no compiler also selects the normal render / compute fallback and disables hybrids and prebuild
         NSMutableArray<id<MTL4Archive>> *arch = [NSMutableArray array], *archp = [NSMutableArray array];
+        arch_compat_load();
         arch_open_begin();   // every archive opened from here to arch_open_end is mapped: the bundled one and the device's
         pso_bundle_open(archp, plan);   // first: it holds every pair's base
         pso_bundle_open_prewarm(arch, plan);   // then the prewarm lists' pipelines made at build time (the prebuild tool's bundle form, --prebake), before the device's files
@@ -17456,10 +17580,12 @@ static void pso4_init_once(void) {
                 [g_arch_opened addObject:p];
                 ArchUse *u = [ArchUse new]; u->path = p; u->a = a; u->pf = pf; objc_setAssociatedObject(a, &g_arch_use_tag, u, OBJC_ASSOCIATION_RETAIN_NONATOMIC); [use addObject:u];
                 if (ix) u->keys = [ix[0] length] / sizeof(uint64_t);
-                bytes += [[NSFileManager.defaultManager attributesOfItemAtPath:p error:nil] fileSize];
+                uint64_t fsz = [[NSFileManager.defaultManager attributesOfItemAtPath:p error:nil] fileSize];
+                bytes += fsz;
                 nopen++; np += pf; nidx += ix != nil;
                 if (!pf) { [runf addObject:p]; [run addObject:a]; }
                 if (!ix) { [pf ? archp : arch addObject:a]; continue; }
+                arch_compat_attach(a, n, fsz, 0);
                 NSData *keys = ix[0]; const uint64_t *kv = keys.bytes; NSUInteger nk = keys.length / sizeof(uint64_t);
                 for (NSUInteger j = 0; j < nk; j++) if (!nvn_hm_get(&g_arch_ix, &kv[j])) { nvn_hm_put(&g_arch_ix, &kv[j], (__bridge void *)a); nkeys++; }   // newest first: the first holds it
                 if ([ix[1] intValue]) [ixf addObject:a]; else [pf ? archp : arch addObject:a];   // an incomplete index: its pipelines with no key are looked for in it
@@ -17664,14 +17790,16 @@ static void arch_write_batch(int gate_held) {
         if (!ok) { MLOG("[RED] pipeline archive: writing %s failed%s%s", path.UTF8String, e ? ": " : "", e ? e.localizedDescription.UTF8String : ""); unlink(tmp.fileSystemRepresentation); if (ep->compacting) g_compact_bad = 1; }
         else {
             unsigned long long fsz = [[NSFileManager.defaultManager attributesOfItemAtPath:path error:nil] fileSize];
+            if (keyed) arch_compat_note(path.lastPathComponent, fsz);
             wave_bytes += fsz; wave_ok++; wave_n += n;
             MLOG("pipeline archive: %d new pipeline bases%s%s written to %s (%.1f MB, %.0f ms; compiles held back by the writes so far: %llu, %.0f ms in all)", n - cs - ms,
                  cs ? [NSString stringWithFormat:@" and %d compute pipelines", cs].UTF8String : "", ms ? [NSString stringWithFormat:@" and %d task / mesh pipelines", ms].UTF8String : "",
                  path.lastPathComponent.UTF8String, fsz / 1048576.0, durs[i] / 1e6,
                  (unsigned long long)atomic_load(&g_ser_holds), atomic_load(&g_ser_held_ns) / 1e6);
         }
-        arch_finish_epoch(ep);
     }
+    if (wave_ok) arch_compat_save();
+    for (NSUInteger i = 0; i < nw; i++) arch_finish_epoch(work[i]);
     free(oks); free(durs); free(errs);
     if (nw > 1 && wave_ok)
         MLOG("pipeline archive: wave of %d/%lu files (%d pipelines, %.1f MB) serialized in parallel in %.0f ms",
@@ -17780,6 +17908,7 @@ static void arch_flush(void) { arch_flush_from(nil); }
 // 4-9 s). A write the exit then cuts short is not a compaction that crashed Metal: its marker goes, and none is written from here on (arch_mark). A wait (wait_ms > 0) first lets the
 // harvest queue capture what it holds (arch_harvest_wait), within the same time. Every end the host controls stops the prewarm first (mtl_warm_stop) and waits MTL_QUIT_ARCH_MS
 void mtl_arch_save(int wait_ms, int ending) {
+    arch_compat_save();
     if (!g_arch_cap) return;
     uint64_t t0 = bp_now(); dispatch_time_t until = dispatch_time(DISPATCH_TIME_NOW, (int64_t)wait_ms * NSEC_PER_MSEC);
     long late = wait_ms > 0 && arch_harvest_wait(until);
@@ -17789,6 +17918,7 @@ void mtl_arch_save(int wait_ms, int ending) {
     if (n && wait_ms > 0) MLOG("pipeline archive at exit: writing %d pipelines (up to %d ms)", n, wait_ms);
     late = (wait_ms > 0 && dispatch_group_wait(g_arch_pending, until)) || late;
     if (ending) arch_mark(-1);
+    arch_compat_save();
     if (n || late) MLOG("pipeline archive at exit: %d pipelines not written yet, %s (%d left, %.0f ms)", n,
                         late ? "not all written in time: those left are built again at the next start" : !wait_ms ? "not waited for" : "written", atomic_load(&g_arch_new), (bp_now() - t0) / 1e6);
 }
@@ -18492,13 +18622,14 @@ static MTL4RenderPipelineDescriptor *pre_desc(NSString *vk, NSString *fk, int ze
         a.rgbBlendOperation = a.alphaBlendOperation = MTLBlendOperationUnspecialized; }
     return m;
 }
+static int arch_index_has(MTL4PipelineDescriptor *d, int plain, int *need_compact, uint64_t *key_out);
 // → 1 when another capture has one of its shader functions (fn_claim; never waited for here): the pair is not built, l->k and l->n name its functions (the prebuild puts it back)
 static int pre_pair(NSString *vk, NSString *fk, int zero, PreLater *l) {
     @autoreleasepool {
         if (g_pre_known.count && g_pre_known[[NSString stringWithFormat:@"%@\t%@", vk, fk]]) { g_pre_skipped++; g_pre_known_n++; return 0; }
         MTL4RenderPipelineDescriptor *m = pre_desc(vk, fk, zero);
         if (!m) { g_pre_skipped++; return 0; }
-        if (arch_lookup(m, 0, NULL)) { g_pre_archived++; return 0; }
+        if (arch_index_has(m, 0, NULL, NULL)) { g_pre_archived++; return 0; }
         NSError *e = nil; int busy = 0; id ps = arch_capture_try(m, &e, 0, NULL, 0, &busy);
         if (busy) { l->n = fn_ids(m, l->k); return 1; }
         if (ps) g_pre_built++;
@@ -19229,11 +19360,88 @@ static NSArray<WarmTask *> *warm_parse(NSArray<NSString *> *paths, long *lines) 
     return warm_parse_cap(paths, 0, lines, NULL);
 }
 static void arch_adopt_files(int prebuilt_only);
+// Compile-only prewarm captures whose shader function was under way in another capture (fn_claim): deferred like PreLater so workers
+// keep compiling unrelated pipelines and never fall back to unarchived plain_rps/plain_cps builds whose result would be discarded (#4007).
+@interface WarmLater : NSObject { @public int kind, vd, need_compact, fn; uint64_t fk[3]; MTL4PipelineDescriptor *desc; NSString *err_ctx; } @end
+@implementation WarmLater @end
+static NSMutableArray<WarmLater *> *g_warm_later;
+static _Atomic int g_warm_defer_on;
+static void warm_later_reset(void) {
+    pthread_mutex_lock(&g_fn_mu);
+    [g_warm_later removeAllObjects];
+    pthread_mutex_unlock(&g_fn_mu);
+}
+static void warm_later_put(WarmLater *wl) {
+    pthread_mutex_lock(&g_fn_mu);
+    if (!g_warm_later) g_warm_later = [NSMutableArray array];
+    [g_warm_later addObject:wl];
+    pthread_cond_broadcast(&g_fn_cv);
+    pthread_mutex_unlock(&g_fn_mu);
+}
+static WarmLater *warm_later_take(int wait) {
+    pthread_mutex_lock(&g_fn_mu);
+    for (;;) {
+        NSUInteger n = g_warm_later.count;
+        for (NSUInteger i = 0; i < n; i++) {
+            WarmLater *wl = g_warm_later[i];
+            if (!fn_busy(wl->fk, wl->fn) && g_fn_nbusy + wl->fn <= FN_BUSY_MAX) {
+                if (i + 1 < n) g_warm_later[i] = g_warm_later[n - 1];
+                [g_warm_later removeLastObject];
+                if (!g_warm_later.count) pthread_cond_broadcast(&g_fn_cv);
+                pthread_mutex_unlock(&g_fn_mu);
+                return wl;
+            }
+        }
+        if (!wait || !g_warm_later.count || atomic_load(&g_warm_stop)) break;
+        struct timespec until; clock_gettime(CLOCK_REALTIME, &until); until.tv_sec++;
+        pthread_cond_timedwait(&g_fn_cv, &g_fn_mu, &until);
+    }
+    pthread_mutex_unlock(&g_fn_mu);
+    return nil;
+}
+static void warm_compile_capture(int kind, MTL4PipelineDescriptor *d, int vd, int need_compact, NSString *err_ctx, int allow_defer) {
+    uint64_t ct0 = bp_now(); int cap = 0, busy = 0; NSError *e = nil;
+    int wait_ms = allow_defer ? 0 : fn_wait_ms();
+    id ps = kind == 2 ? (id)arch_capture_cs_try((MTL4ComputePipelineDescriptor *)d, &e, &cap, wait_ms, allow_defer ? &busy : NULL)
+                      : (id)arch_capture_try(d, &e, vd, &cap, wait_ms, allow_defer ? &busy : NULL);
+    if (busy) {
+        WarmLater *wl = [WarmLater new];
+        wl->kind = kind; wl->vd = vd; wl->need_compact = need_compact; wl->desc = d; wl->err_ctx = err_ctx;
+        wl->fn = fn_ids(d, wl->fk);
+        warm_later_put(wl);
+        return;
+    }
+    uint64_t ct1 = bp_now();
+    if (need_compact) {
+        if (kind == 1) { g_compact_ns += ct1 - ct0; if (cap) { g_compacted++; g_compact_bases++; } else g_compact_bad = 1; }
+        else { if (cap) g_compacted++; else g_compact_bad = 1; }
+    }
+    g_warm_done++;
+    if (ps && cap) {
+        if (kind == 1) { g_pb_built++; g_pt_comp_ns += ct1 - ct0; g_pb_base_ns += ct1 - ct0; atomic_fetch_add(&g_warm_compiled, 1); g_warm_rps++; }
+        else if (kind == 2) { atomic_fetch_add(&g_cps_built, 1); atomic_fetch_add(&g_cps_build_ns, ct1 - ct0); atomic_fetch_add(&g_warm_compiled, 1); g_warm_cps++; }
+        else { g_mtk_built++; atomic_fetch_add(&g_warm_compiled, 1); g_warm_mps++; }
+    } else if (ps) {
+        // Plain fallback (not captured into the archive) is discarded in compile-only mode: do not count it as compiled-and-captured.
+        if (kind == 1) g_warm_rps++;
+        else if (kind == 2) g_warm_cps++;
+        else { g_mtk_dev++; g_warm_mps++; }
+    } else {
+        g_pre_warm_failed++;
+        if (kind == 1) MLOG("[RED] background render pipeline creation failed: %s", e.localizedDescription.UTF8String);
+        else if (kind == 2) MLOG("[RED] background compute pipeline creation failed: %s", e.localizedDescription.UTF8String);
+        else MLOG("[RED] task / mesh pipeline prewarm failed: %s: %s", err_ctx ? err_ctx.UTF8String : "-", e ? e.localizedDescription.UTF8String : "invalid depth/stencil formats");
+    }
+}
+static void warm_run_later(WarmLater *wl) {
+    @autoreleasepool { warm_compile_capture(wl->kind, wl->desc, wl->vd, wl->need_compact, wl->err_ctx, 1); }
+}
 static void warm_task(WarmTask *t) {
     @autoreleasepool {
         int zero = atomic_load(&g_depth_zero);
         uint32_t gen = atomic_load(&g_depth_dev_gen);
         int compile_only = g_comp4 && g_arch_cap && (g_pre_tool || atomic_load_explicit(&g_warm_compile_only, memory_order_relaxed));
+        int allow_defer = atomic_load_explicit(&g_warm_defer_on, memory_order_relaxed);
         if (t->kind == 2) {
             NvShader *cs = warm_shader_z(t->key, 5, zero, gen); NSError *e = nil;
             if (compile_only) {
@@ -19242,14 +19450,10 @@ static void warm_task(WarmTask *t) {
                     MTL4ComputePipelineDescriptor *d = [MTL4ComputePipelineDescriptor new]; d.computeFunctionDescriptor = fd;
                     int need_compact = 0; uint64_t ak = 0;
                     if (arch_index_has(d, 1, &need_compact, &ak) && !need_compact) {
-                        atomic_fetch_add(&g_warm_arch_hits, 1); g_warm_cps++;
-                    } else if (warm_claim_key(ak)) {
-                        uint64_t ct0 = bp_now(); int cap = 0;
-                        id ps = arch_capture_cs(d, &e, &cap);
-                        if (need_compact) { if (cap) g_compacted++; else g_compact_bad = 1; }
-                        if (ps) { atomic_fetch_add(&g_cps_built, 1); atomic_fetch_add(&g_cps_build_ns, bp_now() - ct0); atomic_fetch_add(&g_warm_compiled, 1); g_warm_cps++; }
-                        else MLOG("[RED] background compute pipeline creation failed: %s", e.localizedDescription.UTF8String);
-                    } else g_warm_cps++;
+                        atomic_fetch_add(&g_warm_arch_hits, 1); g_warm_cps++; g_warm_done++; return;
+                    }
+                    if (warm_claim_key(ak)) { warm_compile_capture(2, d, 0, need_compact, nil, allow_defer); return; }
+                    g_warm_cps++;
                 }
                 g_warm_done++; return;
             }
@@ -19276,14 +19480,14 @@ static void warm_task(WarmTask *t) {
                         if (m4) {
                             int need_compact = 0; uint64_t ak = 0;
                             if (arch_index_has(m4, 0, &need_compact, &ak) && !need_compact) {
-                                atomic_fetch_add(&g_warm_arch_hits, 1); g_warm_mps++;
-                            } else if (warm_claim_key(ak)) {
-                                int cap = 0; id ps = arch_capture(m4, &error, 0, &cap);
-                                if (need_compact) { if (cap) g_compacted++; else g_compact_bad = 1; }
-                                if (ps) { g_mtk_built++; atomic_fetch_add(&g_warm_compiled, 1); g_warm_mps++; }
-                                else { g_pre_warm_failed++; MLOG("[RED] task / mesh pipeline prewarm failed: task %s mesh %s fragment %s: %s",
-                                                                 ts ? ts->key : "-", vs->key, fs ? fs->key : "-", error ? error.localizedDescription.UTF8String : "invalid depth/stencil formats"); }
-                            } else g_warm_mps++;
+                                atomic_fetch_add(&g_warm_arch_hits, 1); g_warm_mps++; g_warm_done++; return;
+                            }
+                            if (warm_claim_key(ak)) {
+                                NSString *ctx = [NSString stringWithFormat:@"task %s mesh %s fragment %s", ts ? ts->key : "-", vs->key, fs ? fs->key : "-"];
+                                warm_compile_capture(3, m4, 0, need_compact, ctx, allow_defer);
+                                return;
+                            }
+                            g_warm_mps++;
                         }
                     }
                     g_warm_done++; return;
@@ -19328,20 +19532,7 @@ static void warm_task(WarmTask *t) {
                             atomic_fetch_add(&g_warm_arch_hits, 1); g_warm_rps++; g_warm_done++; continue;
                         }
                         if (!warm_claim_key(ak)) { g_warm_rps++; g_warm_done++; continue; }
-                        uint64_t ct0 = bp_now(); int cap = 0; NSError *e = nil;
-                        id ps = arch_capture(b, &e, vd, &cap);
-                        uint64_t ct1 = bp_now();
-                        if (need_compact) {
-                            g_compact_ns += ct1 - ct0;
-                            if (cap) { g_compacted++; g_compact_bases++; } else g_compact_bad = 1;
-                        }
-                        g_warm_done++;
-                        if (ps) {
-                            g_pb_built++; g_pt_comp_ns += ct1 - ct0; g_pb_base_ns += ct1 - ct0;
-                            atomic_fetch_add(&g_warm_compiled, 1); g_warm_rps++;
-                        } else {
-                            g_pre_warm_failed++; MLOG("[RED] background render pipeline creation failed: %s", e.localizedDescription.UTF8String);
-                        }
+                        warm_compile_capture(1, b, vd, need_compact, nil, allow_defer);
                         continue;
                     }
                     // Non-archiveable pipelines (depth-only without fragment function, PSO_WHOLE, PSO_FACE): skip in offline tool; hydrate on live launch so draws do not compile on the submit thread.
@@ -19432,10 +19623,20 @@ static void warm_prepare(NSArray<WarmTask *> *tasks, long lines) {
     int workers = prepare_workers(); long n = (long)tasks.count;
     uint64_t t0 = bp_now(), built0 = g_pb_built, arch0 = g_pb_archived, reused0 = g_pb_reused, spec0 = g_pb_spec;
     arch_batch_begin();
+    warm_later_reset();
+    atomic_store(&g_warm_defer_on, 1);
     __block _Atomic long next = 0;
     dispatch_group_t g = dispatch_group_create();
     for (int w = 0; w < workers; w++) dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        for (;;) { long i = atomic_fetch_add(&next, 1); if (i >= n || atomic_load(&g_warm_stop) || warm_budget_exceeded()) break; warm_task(tasks[(NSUInteger)i]); }
+        for (;;) {
+            if (atomic_load(&g_warm_stop) || warm_budget_exceeded()) break;
+            WarmLater *wl = warm_later_take(0);
+            if (wl) { warm_run_later(wl); continue; }
+            long i = atomic_fetch_add(&next, 1);
+            if (i >= n) break;
+            warm_task(tasks[(NSUInteger)i]);
+        }
+        for (WarmLater *wl; !warm_budget_exceeded() && (wl = warm_later_take(1)) != nil; ) warm_run_later(wl);
     });
     int shown = 0;
     while (dispatch_group_wait(g, dispatch_time(DISPATCH_TIME_NOW, 50 * (int64_t)NSEC_PER_MSEC))) {
@@ -19444,6 +19645,8 @@ static void warm_prepare(NSArray<WarmTask *> *tasks, long lines) {
         if (!shown && el >= 500000000ull && rest >= 3e8) { shown = 1; MLOG("pipeline prepare: %ld of %ld lines done after %.1f s, the progress screen shows", done, lines, el / 1e9); }
         if (shown) front_progress("Preparing shaders", g_warm_done, lines);
     }
+    atomic_store(&g_warm_defer_on, 0);
+    warm_later_reset();
     arch_batch_end();
     if (shown) front_progress(NULL, lines, lines);
     char again[64] = "";   // only a compacting start captures bases again
@@ -19530,14 +19733,17 @@ static void arch_adopt_files(int prebuilt_only) {
         }
         id<MTL4Archive> a = opened[i]; NSArray *ix = ixs[i] != NSNull.null ? ixs[i] : nil;
         [g_arch_opened addObject:p];
-        open_bytes += [[NSFileManager.defaultManager attributesOfItemAtPath:p error:nil] fileSize];
+        uint64_t fsz = [[NSFileManager.defaultManager attributesOfItemAtPath:p error:nil] fileSize];
+        open_bytes += fsz;
         nopen++; nidx += ix != nil;
         if (!ix) { [pf ? archp : arch insertObject:a atIndex:0]; continue; }
+        arch_compat_attach(a, n, fsz, 1);
         NSData *keys = ix[0]; const uint64_t *kv = keys.bytes; NSUInteger nk = keys.length / sizeof(uint64_t);
         for (NSUInteger j = 0; j < nk; j++) if (!nvn_hm_put(&g_arch_ix, &kv[j], (__bridge void *)a)) nkeys++;
         if ([ix[1] intValue]) [ixf addObject:a]; else [pf ? archp : arch insertObject:a atIndex:0];
     }
     if (!nopen) return;
+    arch_compat_save();
     g_arch_ixf = ixf; g_arch4 = arch; g_arch4p = archp;
     os_unfair_lock_lock(&g_pbase_lock);
     nvn_hm_clear(&g_pbase_miss, hm_rel);
@@ -19612,14 +19818,26 @@ static long pre_warm_lists(NSArray<NSString *> *paths, int threads) {
     warm_load_begin(); long lines = 0; NSArray<WarmTask *> *tasks = warm_parse(paths, &lines);
     MLOG("pipeline prebuild: %ld prewarm lines of %s in %lu tasks, %d workers", lines, [paths componentsJoinedByString:@" and "].UTF8String, (unsigned long)tasks.count, threads);
     uint64_t t0 = bp_now(), built0 = g_pb_built, arch0 = g_pb_archived; __block _Atomic long next = 0; long n = (long)tasks.count;
+    warm_later_reset();
+    atomic_store(&g_warm_defer_on, 1);
     dispatch_group_t g = dispatch_group_create();
     for (int w = 0; w < threads; w++) dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        for (;;) { long i = atomic_fetch_add(&next, 1); if (i >= n) break; warm_task(tasks[(NSUInteger)i]); }
+        for (;;) {
+            if (atomic_load(&g_warm_stop)) break;
+            WarmLater *wl = warm_later_take(0);
+            if (wl) { warm_run_later(wl); continue; }
+            long i = atomic_fetch_add(&next, 1);
+            if (i >= n) break;
+            warm_task(tasks[(NSUInteger)i]);
+        }
+        for (WarmLater *wl; (wl = warm_later_take(1)) != nil; ) warm_run_later(wl);
     });
     while (dispatch_group_wait(g, dispatch_time(DISPATCH_TIME_NOW, 10 * (int64_t)NSEC_PER_SEC))) {
         MLOG("pipeline prebuild: %ld of %ld prewarm lines, %llu bases compiled, %llu already archived, %d failed, %.0f s", (long)g_warm_done, lines, (unsigned long long)(g_pb_built - built0),
              (unsigned long long)((g_pb_archived - arch0) + atomic_load(&g_warm_arch_hits)), (int)atomic_load(&g_pre_warm_failed), (bp_now() - t0) / 1e9);
     }
+    atomic_store(&g_warm_defer_on, 0);
+    warm_later_reset();
     arch_flush_wait();   // with the C and M rows' captures, which the harvest queue makes after g: nothing is left for mtl_arch_save at exit
     g_warm_dict = nil; g_warm_loads = nil;
     os_unfair_lock_lock(&g_warm_seen_lock); nvn_hm_clear(&g_warm_seen, NULL); os_unfair_lock_unlock(&g_warm_seen_lock);
@@ -29547,19 +29765,41 @@ static int bcp_match(const tex_t *a, int ka, const tex_t *b, int kb) {   // a (s
     }
     return 1;
 }
+// Where each texture ID sits in a registration index by storage address (g_bcp_idx, g_ua_reg): the address and the ID's index in that address's cell, so a registration finds
+// its ID, or that it is absent, without walking the cell. An ID is in one cell at a time (the callers of bcp_idx / ua_reg_idx take it out of the old one first), and only those
+// two functions change the cells, keeping their table up to date. KTGL (Age of Calamity) registers a texture into the next ID of a ring before every bind, up to 28,000 times a
+// frame in battle, so a few textures gather thousands of IDs: walking the cell for each registration took about 78% of the game's main thread in a battle (ua_reg_idx) and
+// another 15% (bcp_idx), at 17-23 fps with frames of 100-400 ms on an M3 Pro.
+typedef struct { const void *mem; uint32_t idx; } id_pos;
+typedef struct { id_pos *p; uint32_t n; } id_pos_tab;
+static uint32_t id_pos_get(const id_pos_tab *tab, int id_, const void *mem) {   // caller holds the index's lock: the index the table gives for id_ at mem, or ~0u (check it against the cell)
+    if (id_ < 0 || (uint32_t)id_ >= tab->n || tab->p[id_].mem != mem) return ~0u;
+    return tab->p[id_].idx;
+}
+static void id_pos_set(id_pos_tab *tab, int id_, const void *mem, uint32_t idx) {   // caller holds the index's lock
+    if (id_ < 0) return;
+    if ((uint32_t)id_ >= tab->n) {
+        uint32_t n = MAX(tab->n * 2, MAX((uint32_t)id_ + 1, 1024u));
+        tab->p = realloc_or_die(tab->p, n * sizeof *tab->p, "registration positions by ID");
+        memset(tab->p + tab->n, 0, (n - tab->n) * sizeof *tab->p);
+        tab->n = n;
+    }
+    tab->p[id_] = (id_pos){mem, idx};
+}
 // Storage address → the registrations there that can be a side (bcp_kind): each one's ID and a copy of its texture, kept by mtl_reg_tex as an ID changes texture, and by treg_gone
 // and a registration made again as its pool's storage goes and comes back. It replaced a walk of every registration for each copy into a candidate, which image stores would have
 // taken after every dispatch writing an 8- or 16-byte image. Under its own leaf lock, so that a lookup needs no g_rmu: tex_mtl_ (a side made, bcp_up_fill) runs under g_rmu as often as not
 typedef struct { int id; tex_t t; } bcp_ent;
 typedef struct { uint32_t n, cap; bcp_ent e[]; } bcp_cell;
 static nvn_hmap g_bcp_idx = {.klen = sizeof(void *)};
+static id_pos_tab g_bcp_pos;   // under g_bcp_lk
 static os_unfair_lock g_bcp_lk = OS_UNFAIR_LOCK_INIT;
 static void bcp_idx(int id_, const tex_t *t, int add) {   // caller holds g_rmu (the registration's lock), and takes g_bcp_lk here
     if (!bcp_kind(t)) return;
     const void *k = t->mem;
     os_unfair_lock_lock(&g_bcp_lk);
     bcp_cell *c = nvn_hm_get(&g_bcp_idx, &k);
-    uint32_t i = 0; if (c) while (i < c->n && c->e[i].id != id_) i++;
+    uint32_t i = 0; if (c) { i = id_pos_get(&g_bcp_pos, id_, k); if (i >= c->n || c->e[i].id != id_) i = c->n; }
     if (add) {
         if (!c || i == c->n) {
             if (!c || c->n == c->cap) {
@@ -29570,7 +29810,13 @@ static void bcp_idx(int id_, const tex_t *t, int add) {   // caller holds g_rmu 
             i = c->n++;
         }
         c->e[i] = (bcp_ent){id_, *t};
-    } else if (c && i < c->n) { c->e[i] = c->e[--c->n]; if (!c->n) { nvn_hm_del(&g_bcp_idx, &k); free(c); } }
+        id_pos_set(&g_bcp_pos, id_, k, i);
+    } else if (c && i < c->n) {
+        id_pos_set(&g_bcp_pos, id_, NULL, 0);
+        c->e[i] = c->e[--c->n];
+        if (i < c->n) id_pos_set(&g_bcp_pos, c->e[i].id, k, i);   // the last entry moved into the hole
+        if (!c->n) { nvn_hm_del(&g_bcp_idx, &k); free(c); }
+    }
     os_unfair_lock_unlock(&g_bcp_lk);
 }
 // The other side of t's pair as registered (*o): 1 when t has one. Takes g_bcp_lk only, so any thread may ask, holding g_rmu or not
@@ -29789,6 +30035,7 @@ typedef struct { uint32_t n, cap; ua_reg_ent e[]; } ua_reg_cell;
 static nvn_hmap g_ua_reg = {.klen = sizeof(const void *)};   // under leaf lock g_ua_reg_lk (never taken before g_rmu): t->mem → live registered uncompressed 2D textures
 static os_unfair_lock g_ua_reg_lk = OS_UNFAIR_LOCK_INIT;
 static _Atomic uint64_t g_ua_reg_gen;                        // bumped when g_ua_reg changes
+static id_pos_tab g_ua_pos;                                  // under g_ua_reg_lk: each ID's place in g_ua_reg (id_pos)
 // Registration changes since the replay thread last looked (under g_ua_reg_lk): ua_hot_refresh brings g_ua_hot up to date from these alone. A game that registers textures
 // over written storage all the time (Mario Kart World: about 46 changes a frame, 1,800 writer entries) otherwise pays a walk of every writer entry for each draw that follows a change.
 enum { UA_REG_EV = 128 };
@@ -29842,12 +30089,17 @@ static void ua_reg_changed_locked(const void *mem, int id_) {   // caller holds 
     else g_ua_reg_ev[g_nua_reg_ev++] = (ua_reg_ev){mem, id_};
     atomic_fetch_add_explicit(&g_ua_reg_gen, 1, memory_order_release);
 }
+static uint32_t ua_reg_find(const ua_reg_cell *c, const void *mem, int id_) {   // caller holds g_ua_reg_lk: id_'s index in c (the cell at mem), or c->n when it is not there
+    if (!c) return 0;
+    uint32_t i = id_pos_get(&g_ua_pos, id_, mem);
+    return i < c->n && c->e[i].id == id_ ? i : c->n;
+}
 static void ua_reg_idx(int id_, const tex_t *t, int add) {   // caller holds g_rmu; takes leaf lock g_ua_reg_lk
     int bpp = ua_kind(t); if (!bpp) return;
     const void *k = t->mem;
     os_unfair_lock_lock(&g_ua_reg_lk);
     ua_reg_cell *c = nvn_hm_get(&g_ua_reg, &k);
-    uint32_t i = 0; if (c) while (i < c->n && c->e[i].id != id_) i++;
+    uint32_t i = ua_reg_find(c, k, id_);
     if (add) {
         if (!c || i == c->n) {
             if (!c || c->n == c->cap) {
@@ -29859,9 +30111,12 @@ static void ua_reg_idx(int id_, const tex_t *t, int add) {   // caller holds g_r
             i = c->n++;
         }
         c->e[i] = (ua_reg_ent){.id = id_, .bpp = bpp, .d = t->d};
+        id_pos_set(&g_ua_pos, id_, k, i);
         if (ua_bit_test(k)) ua_reg_changed_locked(k, id_);
     } else if (c && i < c->n) {
+        id_pos_set(&g_ua_pos, id_, NULL, 0);
         c->e[i] = c->e[--c->n];
+        if (i < c->n) id_pos_set(&g_ua_pos, c->e[i].id, k, i);   // the last entry moved into the hole
         if (!c->n) { nvn_hm_del(&g_ua_reg, &k); free(c); }
         if (ua_bit_test(k)) ua_reg_changed_locked(k, id_);
     }
@@ -29905,7 +30160,7 @@ static void ua_hot_catch_up_locked(void) {
             const ua_reg_ev *v = &g_ua_reg_ev[i];
             ua_hot_clear(v->id);
             const ua_reg_cell *c = nvn_hm_get(&g_ua_reg, &v->mem);
-            uint32_t k = 0; if (c) while (k < c->n && c->e[k].id != v->id) k++;
+            uint32_t k = ua_reg_find(c, v->mem, v->id);
             if (!c || k == c->n) continue;
             ua_entry *w = nvn_hm_get(&g_ua_wr, &v->mem);
             if (!w || !ua_compat_desc(&w->t.d, w->bpp, &c->e[k].d, c->e[k].bpp)) continue;
