@@ -1,6 +1,8 @@
 # nxnative
 
-Play your own Nintendo Switch and Switch 2 games natively on Apple silicon Macs, iPhone and iPad. One script packs your game into a Mac app or an unsigned IPA that you sideload.
+A fork of [nxnative](https://github.com/seedds/nxnative) that adds Apple Vision Pro (visionOS) support. visionOS issues belong here; everything else is tracked upstream.
+
+Play your own Nintendo Switch and Switch 2 games natively on Apple silicon Macs, iPhone, iPad and Apple Vision Pro. One script packs your game into a Mac app or an unsigned IPA that you sideload.
 
 It is not an emulator: the game's own code runs directly on the Apple chip, with Switch graphics rebuilt on Metal. Nothing from any game is in this repository, and the project is not affiliated with Nintendo or any game publisher.
 
@@ -103,7 +105,7 @@ The shaders are built with Xcode 27.2's Metal compiler. Select it before step 1:
 
 ```
 xcodebuild -downloadComponent MetalToolchain
-git clone https://github.com/seedds/nxnative.git && cd nxnative
+git clone https://github.com/KateWilkins/nxnative.git && cd nxnative
 brew install xcodegen zstd glslang
 python3 -m pip install lz4 "capstone>=5,<6" fonttools nsz zbic "backports.zstd; python_version < '3.14'"
 ```
@@ -125,6 +127,18 @@ python3 scripts/build_ipa_from_nsp.py ~/Games/MarioWonder -k ~/keys/prod.keys
 For a Mac app, add `--platform mac-app` and open the resulting `.app` in Finder. For a Vision Pro window, add `--platform visionos` ([Vision Pro](docs/playing.md#vision-pro)). By default, the script saves the IPA or Mac app in the game's folder. See [The packing script in detail](docs/development.md#the-packing-script-in-detail) for all options.
 
 The first build takes 30–60 minutes and needs about twice the game's size plus 10 GB of free disk space. Rebuilding is much faster.
+
+### visionOS
+
+Build for Apple Vision Pro from Xcode with `--prepare-xcode`:
+
+```
+python3 scripts/build_ipa_from_nsp.py ~/Games/MarioWonder -k ~/keys/prod.keys --platform visionos --prepare-xcode --keep-extracted [--bundle-id …] [--team-id …]
+```
+
+This generates `<title ID>_build/xcode/DmIOS.xcodeproj` in the game's folder and adds it to the shared workspace, by default `NxNative.xcworkspace` beside the game's folder (`--xcode-workspace` names another). Open the workspace in Xcode, select the game's scheme, named **Game name (title ID)**, choose your team and the Vision Pro as the run destination, and press **Run** to build and install the `DmVision` target on the headset. See [Build and run on a device with Xcode](docs/development.md#build-and-run-on-a-device-with-xcode).
+
+On visionOS, the game runs in a glass window with a Play/Pause and Settings tray. Settings offers a curved screen with adjustable curvature and room dimming. PlayStation VR2 Sense controllers, an fps counter in the picture's top-left corner and cloud saves through an iCloud Drive folder are supported. See [Vision Pro](docs/playing.md#vision-pro).
 
 ### Install
 
