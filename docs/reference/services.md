@@ -118,8 +118,16 @@ Most service calls can be found before they crash, before the first boot or the 
 
 - **Symptom:** `friends::GetFriendList` or `err::ShowNetworkServiceError` enters the SDK's service path despite the host's offline replacements.
 - **Cause:** the account-ID list overloads (with and without `Uid`) and the error overload taking `nn::Result` were not registered. The existing hooks cover `Friend` objects and an `ErrorCode` pair, which have different exported names and argument layouts.
-- **Fix:** both account-ID list overloads follow the host's offline policy. They return `RES_FAIL`, set the count to zero, and leave the ID array untouched. The Result overload logs the module and description and sends the usual applet enter and leave notifications.
+- **Fix:** both account-ID list overloads are taken over alongside the `Friend` overloads in `hle_offline.c` (originally returning `RES_FAIL`, now `RES_OK` with zero entries; see [`friends::GetFriendList` succeeds empty offline](#friendsgetfriendlist-succeeds-empty-offline)). They set the count to zero and leave the ID array untouched. The Result overload logs the module and description and sends the usual applet enter and leave notifications.
 - **Found on:** Super Kirby Clash 1.0.1, SDK 7.4.0, in [PikaMan80's patch for issue #987](https://github.com/seedds/nxnative/issues/987).
+
+### `friends::GetFriendList` succeeds empty offline
+
+- **Symptom:** `CRASH sig=5` (`AbortObserver called`) during start-up right after save commits, under `nn::diag::detail::AbortImpl` called right after `nn::friends::GetFriendList` (`main+0x3439674`).
+- **Cause:** Horizon's `nn::friends::GetFriendList` reads the local friend cache offline and returns `ResultSuccess` with `*outCount = 0` when the user has no friends. The host's offline takeovers (`hle_friends.c`, `hle_offline.c`) returned `RES_FAIL`, and the game wraps `GetFriendList` in `NN_ABORT_UNLESS_RESULT_SUCCESS`.
+- **Fix:** all four `nn::friends::GetFriendList` overloads (`Friend` and `NetworkServiceAccountId`, with and without `Uid`) return `RES_OK`, set `*count = 0`, and leave the output array untouched (`hle_friends.c`, `hle_offline.c`). Bound to the SDK symbols with no title or build gate.
+- **Check:** `make -C dm/host/tests GAME=010015100B514000 build/t_friends build/t_server_environment`, then running both binaries, resolves all four registered overloads and checks `RES_OK`, zero count, null-output handling, and untouched client storage.
+- **Found on:** [Double Dragon & Kunio-kun: Retro Brawler Bundle](../../dm/games/0100C0E00F0AC000/README.md) (1.0.0, SDK 6.4.2).
 
 ### SDK 6's `account::OpenPreselectedUser` returns a Result
 
@@ -877,12 +885,12 @@ Most service calls can be found before they crash, before the first boot or the 
 
 ### Wired Switch HID controllers get 8BitDo's button map
 
-- **Symptom:** on the Mac, a wired Switch HID controller that GameController does not list or never publishes — such as a HORI Taiko Drum for Nintendo Switch (USB, `0f0d:00f0`, "Taiko Controller") or a PDP Wired Fight Pad Pro for Nintendo Switch (USB, `0e6f:0185`, "Wired Fight Pad Pro for Nintendo Switch") — is read as a raw HID pad, and the log says `buttons use 8BitDo's numbering`. Its buttons reach the game in the wrong places: A and R do nothing, Y acts as A, L as X, ZL / ZR as L / R, and minus / plus as ZL / ZR.
+- **Symptom:** on the Mac, a wired Switch HID controller that GameController does not list or never publishes — such as a HORI Taiko Drum for Nintendo Switch (USB, `0f0d:00f0`, "Taiko Controller"), a PDP Wired Fight Pad Pro for Nintendo Switch (USB, `0e6f:0185`, "Wired Fight Pad Pro for Nintendo Switch") or a PowerA Core (Plus) Wired Controller (USB, `20d6:a711`, "Core (Plus) Wired Controller") — is read as a raw HID pad, and the log says `buttons use 8BitDo's numbering`. Its buttons reach the game in the wrong places: A and R do nothing, Y acts as A, L as X, ZL / ZR as L / R, and minus / plus as ZL / ZR.
 - **Cause:** GameController does not publish the controller within the two-second wait, so it reaches the raw HID fallback. The fallback uses 8BitDo's D-input numbering by default, whereas these wired Switch controllers use HID usages 1 Y, 2 B, 3 A, 4 X, 5 / 6 L / R, 7 / 8 ZL / ZR, 9 minus, 10 plus, 11 / 12 stick clicks, 13 Home and 14 Capture (distinct from Nintendo report `0x3F`'s 1 B, 2 A, 3 Y, 4 X).
-- **Fix:** `pad_hid_layout_for` selects the shared `PAD_HID_SWITCH_WIRED` layout (`pad_hid_switch_wired_map`) for verified wired Switch USB IDs `0f0d:00f0` and `0e6f:0185`. The PS4-mode HORI Fighting Stick Alpha (`0f0d:011c`) also declares 14 button usages, and PDP uses `0e6f` for non-Switch pads, so descriptor counts or vendor IDs alone cannot identify the layout. Nintendo's report `0x3F` and the Xbox 360 layout take precedence. `DM_HID_MAP` still replaces button entries. [Fighting Stick descriptor capture](https://www.dreamcast-talk.com/forum/viewtopic.php?p=193790#p193790)
-- **Check:** `t_pad_hid` checks all 14 Switch wired usages, `0f0d:00f0` and `0e6f:0185` layout selection (including non-matching PIDs and report `0x3F` precedence), and usages 1–6 for `0e6f:0185`. `t_pad_hid_mac` exercises discovery and value callbacks for the drum and a fixture based on the PS4-mode Fighting Stick descriptor. For the drum, the reporter identified it in an IOKit probe and played Taiko no Tatsujin: Rhythm Festival (`01006B0016AD6000`, 6.2.0) with `DM_HID_MAP=Y=1,B=2,A=3,X=4,L=5,R=6,ZL=7,ZR=8,MINUS=9,PLUS=10,LS=11,RS=12`, which supplies the same map. For the PDP pad ([issue #3290](https://github.com/seedds/nxnative/issues/3290)), the reporter measured usages 1 Y, 2 B, 3 A, 4 X, 5 L, 6 R directly; usages 7–12 match the reporter's earlier `DM_PAD_MAP` workaround and `SDL_GameControllerDB`.
+- **Fix:** `pad_hid_layout_for` selects the shared `PAD_HID_SWITCH_WIRED` layout (`pad_hid_switch_wired_map`) for verified wired Switch USB IDs `0f0d:00f0`, `0e6f:0185` and `20d6:a711`. The PS4-mode HORI Fighting Stick Alpha (`0f0d:011c`) also declares 14 button usages, and PDP (`0e6f`) and PowerA (`20d6`) ship non-Switch pads under the same vendor IDs, so descriptor counts or vendor IDs alone cannot identify the layout. Nintendo's report `0x3F` and the Xbox 360 layout take precedence. `DM_HID_MAP` still replaces button entries. [Fighting Stick descriptor capture](https://www.dreamcast-talk.com/forum/viewtopic.php?p=193790#p193790)
+- **Check:** `t_pad_hid` checks all 14 Switch wired usages, `0f0d:00f0`, `0e6f:0185` and `20d6:a711` layout selection (including non-matching PIDs and report `0x3F` precedence), usages 1–6 for `0e6f:0185`, and usages 1–12 for `20d6:a711`. `t_pad_hid_mac` exercises discovery and value callbacks for the drum and a fixture based on the PS4-mode Fighting Stick descriptor. For the drum, the reporter identified it in an IOKit probe and played Taiko no Tatsujin: Rhythm Festival (`01006B0016AD6000`, 6.2.0) with `DM_HID_MAP=Y=1,B=2,A=3,X=4,L=5,R=6,ZL=7,ZR=8,MINUS=9,PLUS=10,LS=11,RS=12`, which supplies the same map. For the PDP pad ([issue #3290](https://github.com/seedds/nxnative/issues/3290)), the reporter measured usages 1 Y, 2 B, 3 A, 4 X, 5 L, 6 R directly; usages 7–12 match the reporter's earlier `DM_PAD_MAP` workaround and `SDL_GameControllerDB`. For the PowerA pad ([PR #4029](https://github.com/seedds/nxnative/pull/4029)), the reporter played The Legend of Zelda: Ocarina of Time (v131072) on an Apple M5 Pro Mac (macOS 27.0) with the revised host and no `DM_HID_MAP`; the log reported `Switch wired HID layout (1 Y, 2 B, 3 A, 4 X)` and every button landed in its place.
 - **Open:** live gameplay runs with the revised host on the physical HORI Taiko Drum and the physical PDP Wired Fight Pad Pro (confirming unmeasured usages 7–12 on `0e6f:0185`) are pending.
-- **Found on:** Taiko no Tatsujin: Rhythm Festival (`01006B0016AD6000`, no profile in this repository) with a USB HORI Taiko Drum on an Apple M3 Pro Mac ([PR #3061](https://github.com/seedds/nxnative/pull/3061)); [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md) (v131072) with a PDP Wired Fight Pad Pro (`0e6f:0185`) on a MacBook Pro (Apple M1 Max, macOS 27.2.1, [issue #3290](https://github.com/seedds/nxnative/issues/3290)).
+- **Found on:** Taiko no Tatsujin: Rhythm Festival (`01006B0016AD6000`, no profile in this repository) with a USB HORI Taiko Drum on an Apple M3 Pro Mac ([PR #3061](https://github.com/seedds/nxnative/pull/3061)); [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md) (v131072) with a PDP Wired Fight Pad Pro (`0e6f:0185`) on a MacBook Pro (Apple M1 Max, macOS 27.2.1, [issue #3290](https://github.com/seedds/nxnative/issues/3290)), and with a PowerA Core (Plus) Wired Controller (`20d6:a711`) on an Apple M5 Pro MacBook Pro (macOS 27.0, [PR #4029](https://github.com/seedds/nxnative/pull/4029)).
 
 ### A keyboard receiver that declares a gamepad takes player 1
 
@@ -1672,6 +1680,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Check:** `t_net_loopback` verifies default values, byte and `int` round-trips, out-of-range and invalid-size `EINVAL`, and unknown-option `ENOPROTOOPT`.
 - **Found on:** Grounded (`01006F301AE9C000`, v1.13 / `v851968`, Unreal Engine 4; PR #3888, not yet in the games table).
 
+### `SO_NO_OFFLOAD` and `SO_NO_DDP` are accepted
+
+- **Symptom:** a mission never starts: the loading screen ("Initializing mission") stays for ever with its tips cycling, the game draws at its frame rate, memory stays flat, and the `Network` thread takes a whole core from the menus on (`threads up to frame …: top: 0x1020 'Network' … 999 ms/s`). No red line, no crash. `DM_HLECOUNT` shows `nn::socket::Socket` and `Bind` twice, `SetSockOpt` once and no other socket call.
+- **Cause:** CryNetwork's socket manager (`CSocketIOManagerSelect::Init`, Crysis 3 Remastered `main+0x1026560`) makes two UDP wake-up sockets, binds them (127.0.0.1 from port 0x401 up, then any address) and sets `SOL_SOCKET` option 0x4000 on both; when a call fails it returns false and the engine runs on a null manager, whose `CreateDatagramSocket` returns no socket (`main+0x101ca90`: `str xzr, [x8]; ret`) and whose poll returns at once (the spinning thread). Every game start then fails in `CNetNub::Init` → `CNetwork::CreateNub("<local>:64087")` → `CActionGame::Init` (`GameWarning("Failed initializing game")`), and the front end keeps its loading screen. Horizon's sockets are FreeBSD's, where 0x4000 is `SO_NO_OFFLOAD` and 0x8000 `SO_NO_DDP`: plain `so_options` bits any socket takes. The offline service answered `ENOPROTOOPT` (42), and network mode's `net_option` answered `ENOPROTOOPT` (92), so `DM_NETWORK=lan` did not help.
+- **Fix:** both transports accept the two options and keep them per socket, and `GetSockOpt` reads the option's bit back as FreeBSD does (`hle_net.c` `dm_sk_setopt` / `dm_sk_getopt`, `hle_net_backend.c` `dm_net_sockopt`; macOS has neither option, so nothing goes to the host socket).
+- **Check:** `t_net_loopback` (offline) and `t_net` (network mode) set, read back and clear them. Found with `DM_PROBE` on the engine's warning function (`main+0x690bd0`, the format string in x0), which is a live engine log in a release build that writes none.
+- **Found on:** Crysis 3 Remastered (`0100CD3010AE2000`, 1.3.0, Saber's CryEngine port, SDK 10.8; provisional profile): with the fix `map Tutorial nb` loads the level and the game plays at 30 fps. Crysis 2 Remastered (`0100582010AE0000`) has the same manager.
+
 ### LAN rooms across nxnative devices
 
 - **Symptom:** a game can exchange UDP packets with itself and still see an empty LAN lobby on another device.
@@ -1985,6 +2001,27 @@ Other games with a built-in IPv4 LAN mode can reuse this backend when their Swit
 - **Cause:** the unhooked SDK function sends its parameter through an application-manager proxy the host never opens. The game stays in the same program and supplies the chapter's command line through that parameter.
 - **Fix:** `RestartProgram` uses the existing graceful program handoff with the current program index. The Mac writes the parameter and replaces the host process. On iOS a single-program app records the parameter and asks the player to reopen it. The next launch consumes the record and lets the game pop the parameter. The existing multi-program record also carries restart parameters.
 - **Found on:** [DELTARUNE](../../dm/games/0400303021AAC000/README.md). The Mac restart delivered all 75 bytes to Chapter 1. The iOS handoff remains unverified on a device.
+
+### ARM32 movie callback mutex ownership
+
+- **Symptom:** Intermittent `invalid handle 0 (wanted type 1)` and Break result `0xe401` in CancelSynchronization during movies.
+- **Cause:** The movie helper had a valid handle in its thread-local region but zero in its inline ThreadType. SDK mutex acquisition stored zero as the owner, allowing a waiter to unlink and clear its handle during notification.
+- **Fix:** Initialize the inline ThreadType handle at +0xf0 from the thread-local handle. SDK 9.3.1 and 16.2.4 both load that field before the exclusive mutex operation.
+- **Found on:** [Ni no Kuni Wrath of the White Witch](../../dm/games/0100E5600D446000/README.md#found-on-this-game).
+
+### Offline page footer buttons
+
+- **Symptom:** A does nothing after scrolling to the end of an offline license page.
+- **Cause:** The web view always sent a space key for A and ignored L and R even when the page registered handlers through `nx.footer.setAssign`.
+- **Fix:** Dispatch registered A, L and R callbacks on button presses. Keep the existing space key and focused element behavior for A when it has no callback.
+- **Found on:** [Ni no Kuni Wrath of the White Witch](../../dm/games/0100E5600D446000/README.md#found-on-this-game).
+
+### Synchronous offline pages on ARM32
+
+- **Symptom:** A bus error in SDK CreateSystemEvent under ShowOfflineHtmlPage.
+- **Cause:** The synchronous path passed a host static buffer to the 32-bit SDK, which wrote through a truncated pointer.
+- **Fix:** Only asynchronous sessions expose an exit event. Synchronous calls already wait on the host condition variable.
+- **Found on:** [Ni no Kuni Wrath of the White Witch](../../dm/games/0100E5600D446000/README.md#found-on-this-game).
 
 ### Offline HTML startup overflows a small guest stack
 
@@ -2372,6 +2409,7 @@ Other games with a built-in IPv4 LAN mode can reuse this backend when their Swit
 - **Fix:** hooked as "no chat" (`hle_misc.c`): a zero Uid, `GetRoomInfo` fails (with `RES_FAIL`, the chat library's real result not being known), the sharing and virtual camera calls succeed and keep nothing, the camera streaming calls succeed and stream nothing, the next-image requests fail, no audio levels.
 - **The virtual camera's window:** a picture a game renders itself for GameChat to send as the player's camera. Star Fox's virtual-camera path (`main+0xba5405c`–`0xba540a0`) passes `GetVirtualCameraNativeWindowHandle`'s answer to window creation without checking for `0` (a `0` handle sends its window thread into `nn::vi::CreateLayer` and onto the main display), and the host otherwise presents every `NVNwindow` onto the screen. The handle is now the host's off-screen native window (`dm_native_window_offscreen` in `hle_misc.c`): an NVN window on it rotates active textures without pacing, replaces any prior sync ownership cleanly (`nvn_sync_set_acq_fence`), drops its presents without counting them as game frames (`hle_nvn.c`), and finalizes cleanly. `t_pctl` checks the handle and `t_nvn` checks the window. On Star Fox's Avatar Settings screen with no GameChat session (`GetChattingUid` zero), that path is not entered (checked live on the Mac).
 - **Found on:** [Star Fox](../../dm/games/0400E88025B1A000/README.md): 33 `nn::chat` imports.
+- **The local camera's zoom and the members' audio streams:** `CRASH sig=11 addr=0 pc=sdk+0x639208` in `nn::chat::AttachToLocalCameraZoomMagnificationChangedEvent` (SDK 20), at boot from `main+0x237060`. Hooked the same way: the zoom event is bound manual-clear and never signaled, the zoom getter returns what the game last set (1.0 at start), the camera play support applet is not shown, `ReadAudioStream` reads nothing, and stopping a member's audio recording (`void`) or releasing the audio work buffer (`void`) is a no-op. `t_pctl` checks them. Found on Super Mario Party Jamboree – Nintendo Switch 2 Edition (`0400965017338001`, 2.3.0 and 2.4.0; only 2.4.0 imports `ShowCameraPlaySupport`).
 
 ### The camera through the graphics system
 
@@ -2393,6 +2431,13 @@ Other games with a built-in IPv4 LAN mode can reuse this backend when their Swit
 - **Cause:** the SDK asks the `am` session at vtable +0x238, and the host never opens that session (`oe::Initialize` is taken over).
 - **Fix:** hooked: no limit; the host's language is `DM_LANG` alone (`hle_oe.c`).
 - **Found on:** [Hyrule Warriors: Age of Imprisonment](../../dm/games/04003F40232DE000/README.md).
+
+### Whether TensorRT is supported
+
+- **Symptom:** `CRASH sig=11 addr=0 pc=sdk+0x51882c` (SDK 20), a null call in `nn::oe::IsTensorRtSupported` early in the boot.
+- **Cause:** as for the language selection above, the SDK asks the `am` session the host never opens.
+- **Fix:** hooked: not supported (`hle_oe.c`). The host has no TensorRT runtime, so a game takes its path without it. `t_oe` checks the answer.
+- **Found on:** Super Mario Party Jamboree – Nintendo Switch 2 Edition (`0400965017338001`, 2.3.0 and 2.4.0, SDK 20).
 
 ### Application GPU scheduling time
 

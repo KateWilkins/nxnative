@@ -91,6 +91,10 @@ void arm32_thread_init(uint32_t stack_top32) {
         static _Atomic uint32_t g_aux_tid = 0x1F000u;
         *(uint32_t *)(tlr + 0x110) = atomic_fetch_add(&g_aux_tid, 1u);
     }
+    // Host-created helpers keep the inline ThreadType instead of entering the SDK thread startup.
+    // ARM32 SDK mutexes read its handle at +0xf0 (SDK 9.3.1 and 16.2.4). A zero owner lets
+    // another thread enter while a movie callback is signalling a MultiWait holder.
+    *(uint32_t *)(tlr + 0x200 + 0xf0) = *(uint32_t *)(tlr + 0x110);
     pthread_setspecific(g_keytlr, tlr);
 
     c->r[13] = stack_top32;
@@ -151,7 +155,10 @@ static const char *arm32_pc_desc(uint32_t pc, uint32_t *out_off) {
     return "?";
 }
 
-void arm32_bad_target(arm32_ctx_t *ctx) {
+void *arm32_resolve_slow(arm32_ctx_t *ctx) {
+    uint32_t pc = ctx->r[15];
+    void *target = arm32_thumb_target(g_arm32_mod_dir[pc >> 16], pc);
+    if (target) return target;
     uint32_t off = 0, lroff = 0;
     const char *m = arm32_pc_desc(ctx->r[15], &off);
     const char *lm = arm32_pc_desc(ctx->r[14], &lroff);
@@ -505,6 +512,10 @@ static void arm32_marshal_call(arm32_ctx_t *ctx, void *fn, const char *sig) {
     } while (0)
 
     char ret_t = sig[0];
+    uint32_t sret_g32 = 0;
+    // AAPCS32: composite return types > 4 bytes (e.g. 8-byte LanguageCode, TimeSpan, PosixTime, CalendarTime)
+    // are returned in memory through a hidden pointer passed in r0, shifting explicit parameters by one register.
+    if (ret_t == 'R') sret_g32 = NEXT_U32();
     const char *p = sig + 2; // skip "R:"
     for (; *p; p++) {
         switch (*p) {
@@ -571,6 +582,10 @@ static void arm32_marshal_call(arm32_ctx_t *ctx, void *fn, const char *sig) {
     case 'v': break;
     case 'i': ctx->r[0] = (uint32_t)r64; break;
     case 'l': ctx->r[0] = (uint32_t)r64; ctx->r[1] = (uint32_t)(r64 >> 32); break;
+    case 'R':
+        if (sret_g32) *(uint64_t *)arm32_ptr(sret_g32) = r64;
+        ctx->r[0] = sret_g32;
+        break;
     case 'P': ctx->r[0] = host_to_g32(r64); break;
     case 'S': ctx->r[0] = arm32_dup_str((const char *)(uintptr_t)r64); break;
     default: break;
@@ -840,7 +855,16 @@ static void custom_nn_pl_GetSharedFontAddress(arm32_ctx_t *ctx, void *fn) {
 #include "arm32_bridges_gen.h"
 
 // Hand-written overrides & OpenGL/EGL/macro-expanded bridges (checked BEFORE g_gen_bridges)
+static void custom_pop_notification(arm32_ctx_t *ctx, void *fn) {
+    (void)fn;
+    extern uint32_t arm32_pop_notification(void);
+    dm_thread_native_wait(1);
+    ctx->r[0] = arm32_pop_notification();
+    dm_thread_native_wait(0);
+}
+
 static const arm32_bridge_ent g_bridges[] = {
+    { "_ZN2nn2oe22PopNotificationMessageEv", NULL, NULL, custom_pop_notification, 1 },
     // ---- EGL ----
     { "eglGetProcAddress",    NULL, NULL,     custom_eglGetProcAddress, 0 },
     { "nvnBootstrapLoader",   NULL, NULL,     custom_nvnBootstrapLoader, 1 },

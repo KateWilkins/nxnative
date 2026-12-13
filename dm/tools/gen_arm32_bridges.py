@@ -41,7 +41,29 @@ NVN_U64_TYPES = (
 )
 
 
-def classify_ret(ret_c):
+# C++ HLE hooks whose AArch64 implementation returns an 8-byte aggregate struct in x0 (uint64_t/int64_t),
+# which AAPCS32 returns in memory via a hidden sret pointer in r0 (LanguageCode, TimeSpan, PosixTime,
+# CalendarTime, std::chrono::time_point). Verified against ARM32 nnSdk disassembly.
+SRET_U64_FUNCS = frozenset((
+    '_ZN2nn2oe18GetDesiredLanguageEv',
+    '_ZN2nn8settings12LanguageCode4MakeENS0_8LanguageE',
+    '_ZN2nn2oe25GetProgramTotalActiveTimeEv',
+    '_ZN2nn5codec36GetHardwareOpusDecoderProcessingTimeEPKNS0_23HardwareOpusDecoderTypeE',
+    '_ZN2nn5codec47GetHardwareOpusMultiStreamDecoderProcessingTimeEPKNS0_34HardwareOpusMultiStreamDecoderTypeE',
+    '_ZN2nn4time19ToCalendarTimeInUtcERKNS0_9PosixTimeE',
+    '_ZN2nn4time18ToPosixTimeFromUtcERKNS0_12CalendarTimeE',
+    '_ZN2nn4time19StandardSteadyClock3nowEv',
+    '_ZN2nn4time23StandardUserSystemClock3nowEv',
+    '_ZN2nn4time26StandardNetworkSystemClock3nowEv',
+    '_ZN2nn4time25AdjustableUserSystemClock3nowEv',
+    '_ZN2nn4time28AdjustableNetworkSystemClock3nowEv',
+    '_ZN2nn4time48CalculateStandardUserSystemClockDifferenceByUserERKNS0_13ClockSnapshotES3_',
+))
+
+
+def classify_ret(ret_c, mangled=''):
+    if mangled in SRET_U64_FUNCS:
+        return 'R'
     t = ' '.join(ret_c.replace('*', ' * ').split())
     if t == 'void':
         return 'v'
@@ -147,6 +169,73 @@ def split_mangled_head_tail(m):
     return m, ''
 
 
+def parse_mangled_params(tail):
+    """Split an Itanium C++ mangled parameter list into individual parameter type strings."""
+    out, i, n = [], 0, len(tail)
+
+    def read_type():
+        nonlocal i
+        start = i
+        while i < n and tail[i] in 'PRKVO':
+            i += 1
+        if i >= n:
+            return tail[start:i]
+        c = tail[i]
+        if c == 'N':
+            i += 1
+            depth = 1
+            while i < n and depth > 0:
+                ch = tail[i]
+                if ch in 'NI':
+                    depth += 1
+                    i += 1
+                elif ch == 'E':
+                    depth -= 1
+                    i += 1
+                elif ch.isdigit():
+                    j = i
+                    while j < n and tail[j].isdigit():
+                        j += 1
+                    i = j + int(tail[i:j])
+                elif ch == 'S':
+                    i += 1
+                    while i < n and tail[i] != '_':
+                        i += 1
+                    if i < n:
+                        i += 1
+                else:
+                    i += 1
+        elif c == 'S':
+            i += 1
+            if i < n and tail[i] in 'tabdio':
+                i += 1
+            else:
+                while i < n and tail[i] != '_':
+                    i += 1
+                if i < n:
+                    i += 1
+        elif c == 'D':
+            i += 2
+        elif c == 'F':
+            i += 1
+            while i < n and tail[i] != 'E':
+                read_type()
+            if i < n:
+                i += 1
+        elif c.isdigit():
+            j = i
+            while j < n and tail[j].isdigit():
+                j += 1
+            i = j + int(tail[i:j])
+        else:
+            i += 1
+        return tail[start:i]
+
+    while i < n:
+        out.append(read_type())
+    return out
+
+
 def arm32_mangled_variants(m, params, arg_chs):
     """Return list of (arm32_mangled, arm32_arg_chs) corresponding to AArch64 mangled name m."""
     head, tail = split_mangled_head_tail(m)
@@ -189,12 +278,18 @@ def arm32_mangled_variants(m, params, arg_chs):
                 i += 1
         return ''.join(out)
 
-    # For 'j' variant (size_t on ARM32): any uint64_t C param corresponding to 'm' is 32-bit 'i' on ARM32
+    # For 'j' variant (size_t on ARM32): only uint64_t C params whose mangled type is actually 'm' / 'Pm'
+    # shrink to 32-bit 'i' / 'Z' on ARM32; true 64-bit types (e.g. nn::ncm::SystemDataId) stay 'l'.
+    mparams = parse_mangled_params(tail)
+    this_off = 1 if len(params) == len(mparams) + 1 else 0
+    has_pm = 'Pm' in mparams
     chs_j = list(arg_chs)
     for idx, p in enumerate(params):
-        if 'uint64_t' in p and '*' not in p and chs_j[idx] == 'l':
+        mi = idx - this_off
+        mp = mparams[mi] if 0 <= mi < len(mparams) else ''
+        if mp == 'm' and 'uint64_t' in p and '*' not in p and chs_j[idx] == 'l':
             chs_j[idx] = 'i'
-        elif 'uint64_t' in p and '*' in p and 'const' not in p and chs_j[idx] == 'P':
+        elif (mp == 'Pm' or (mp.startswith('S') and has_pm)) and 'uint64_t' in p and '*' in p and 'const' not in p and chs_j[idx] == 'P':
             chs_j[idx] = 'Z'
 
     res = []
@@ -272,7 +367,7 @@ def main():
                 params = parse_params(params_c)
                 if len(params) > 12:
                     continue
-                ret_ch = classify_ret(ret_c)
+                ret_ch = classify_ret(ret_c, mangled)
                 arg_chs = [classify_param(p, mangled, i) for i, p in enumerate(params)]
                 if any(a is None for a in arg_chs):
                     continue
@@ -285,7 +380,7 @@ def main():
                 params = parse_params(params_c)
                 if len(params) > 12:
                     continue
-                ret_ch = classify_ret(ret_c)
+                ret_ch = classify_ret(ret_c, mangled)
                 arg_chs = [classify_param(p, mangled, i) for i, p in enumerate(params)]
                 if any(a is None for a in arg_chs):
                     continue
