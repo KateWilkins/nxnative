@@ -3370,6 +3370,7 @@ int nvn_vsync_hz(void) { return fps_high() && atomic_load(&g_fs_k) == 1 && atomi
 // so g_dm_present_link and fullscreen front_screen_match are undisturbed. Answered on the Mac only when the current screen mode is variable-refresh and >= 120 Hz (unless DM_VRR=force),
 // docked too (Switch 2 VRR is handheld only); never on iOS (untested); suppressed whenever a frame step, 120 fps mode, present cap or elapsed-time pacer owns the frame rate.
 static _Atomic int g_vrr_fps;   // rate set by vi::SetLayerExtendedSwapInterval (1..120), 0 = none (cleared or VRR capability off)
+static _Atomic int g_ext_itv;   // 60 Hz vsync interval from vi::SetLayerExtendedSwapInterval(layer, a, b) when b > 60 (e.g. (4, 120) -> 2 = 30 fps); 0 = none
 #if TARGET_OS_OSX
 static int vrr_env(void) {   // 0 = off (default), 1 = auto (true >= 120 Hz VRR display), 2 = force (any display / headless)
     const char *e = getenv("DM_VRR");
@@ -3415,6 +3416,16 @@ void nvn_vrr_set(int fps) {   // hle_vi.c: the extended swap interval's rate, 0 
     }
     (void)nvn_vrr_fps();   // push state change to nvn_mtl.m immediately
 }
+void nvn_ext_swap_itv_set(int itv) {   // hle_vi.c: 60 Hz vsync interval from a >60 Hz extended swap interval base clock (0 = none)
+    if (itv < 0) itv = 0;
+    int was = atomic_exchange(&g_ext_itv, itv);
+    if (was != itv) {
+        static _Atomic unsigned changes;
+        unsigned n = atomic_fetch_add(&changes, 1) + 1;
+        if (n <= 40 || n % 200 == 0) LOG("[nvn] extended swap interval (60 Hz): %d → %d (change %u)%s", was, itv, n, itv ? "" : ": the NVN present interval paces again");
+    }
+}
+static int game_itv(const win_t *o) { int e = atomic_load_explicit(&g_ext_itv, memory_order_relaxed); return e > 0 ? e : (o->interval > 0 ? o->interval : 1); }
 int nvn_game_fps(void) { int c = fps_present_cap(); if (c) return c == 30 && (atomic_load(&g_fs_k) == fstep_hz() / 60 || atomic_load(&g_fs_fine)) && fstep_on() ? 60 : c; if (nvn_vrr_fps()) return 60; uint64_t s = atomic_load(&g_itv2_since); return g_hz > 0 && !g_display_mode && s && now_ns() >= s + 1000000000ull ? 30 : 60; }
 static void present_cfg(const win_t *o) {
     if (g_hz >= 0) return;
@@ -3430,7 +3441,7 @@ static void present_cfg(const win_t *o) {
     LOG("[nvn] present tick %d Hz, interval mode %s (%s; present interval set by the game %d; %s)", g_hz, g_display_mode ? "display (one frame per tick, a cut)" : "game (original semantics)",
         m ? "DM_PRESENT_INTERVAL" : "game profile present_interval", o->interval, scr > 0 ? "window" : "no window");
 }
-static int present_itv(const win_t *o) { if (nvn_vrr_fps()) return 1; int c = fps_present_cap(), k = atomic_load(&g_fs_k); return c ? (k && fstep_on() ? k : fstep_hz() / c) : g_display_mode ? 1 : o->interval > 0 ? o->interval : 1; }   // vsyncs per frame that presentation follows
+static int present_itv(const win_t *o) { if (nvn_vrr_fps()) return 1; int c = fps_present_cap(), k = atomic_load(&g_fs_k); return c ? (k && fstep_on() ? k : fstep_hz() / c) : g_display_mode ? 1 : game_itv(o); }   // vsyncs per frame that presentation follows
 // Present interval 0 swaps without waiting for a vsync on Horizon: the window's acquire waits only for a texture the display has let go of, the display shows the newest frame at each
 // vsync, and the game paces itself (or runs as fast as it can; the Switch's unlocked-frame-rate mods set interval 0 to go past 60). The acquire took it as 1 and waited a display
 // tick each frame. Ori and the Blind Forest: Definitive Edition sets Unity's vSyncCount to 0 only for its shader prewarm behind the first loading screen and back to 1 after it: the
@@ -3438,7 +3449,7 @@ static int present_itv(const win_t *o) { if (nvn_vrr_fps()) return 1; int c = fp
 // wait, so the loading screen took about 5 minutes. Presentation keeps one frame per display tick (the display link drops the older frames waiting, nvn_mtl.m: there Ori made
 // 446 frames in 315 ticks, 146 dropped), and the acquire's ticket wait still holds a texture until the frame it showed is taken or dropped. A host frame cap (fps_target, the
 // frame step), display mode or an active VRR rate decides the pacing itself and keeps it
-static int present_unpaced(const win_t *o) { present_cfg(o); return o->interval == 0 && !g_display_mode && !fps_present_cap() && !nvn_vrr_fps(); }
+static int present_unpaced(const win_t *o) { present_cfg(o); return o->interval == 0 && !atomic_load_explicit(&g_ext_itv, memory_order_relaxed) && !g_display_mode && !fps_present_cap() && !nvn_vrr_fps(); }
 // The present interval the game reads back (nvnWindowGetPresentInterval): the one it set, except in display mode, where the window presents at the interval above (1, or the cap's)
 // whatever the game set, and answering the game's own let it pace for that interval itself. Luigi's Mansion 3 (30 fps on the Switch, interval 2) reads the newest frame-history entry
 // and the interval before each present (main+0xb7a4b8): while that frame is not shown it sleeps 16.67 ms per vsync of the interval, and once shown it waits until (interval - 1)
@@ -3491,7 +3502,7 @@ static uint64_t present_period(const win_t *o) {
         if (was != 1) { atomic_store(&g_game_itv, 1); atomic_store(&g_itv2_since, 0); }   // VRR: the interval the game left set does not count (no 30 Hz link)
         return 1000000000ull / (uint64_t)v;
     }
-    int want = o->interval > 0 ? o->interval : 1;
+    int want = game_itv(o);
     if (want != was) {
         atomic_store(&g_game_itv, want);
         if (want < 2 || want % 2) atomic_store(&g_itv2_since, 0);   // an odd interval needs the 60 Hz link: 3 vsyncs on a 30 Hz link were 2 ticks, 15 fps for 20
@@ -4540,6 +4551,17 @@ static int vpool_overwrites(const struct vpool *v, const map_req *r) {   // does
     for (uint64_t o = 0; o < r->size; o += 0x1000) { const vpte *e = vpt_get(v, (uint64_t)r->voff + o); if (e && e->live) return 1; }
     return 0;
 }
+static int vpool_changes_mapping(const struct vpool *v, const map_req *r) {   // does a remap replace any currently mapped page with a different physical page? Caller holds g_vp_mu
+    if (!r->phys || r->voff < 0 || (uint64_t)r->voff + r->size > v->size) return 0;
+    const pool_t *ph = (const pool_t *)r->phys;
+    if (!ph->mem || r->poff < 0 || (uint64_t)r->poff + r->size > ph->size) return 0;
+    const uint8_t *src = ph->mem + r->poff;
+    for (uint64_t o = 0; o < r->size; o += 0x1000) {
+        const vpte *e = vpt_get(v, (uint64_t)r->voff + o);
+        if (e && e->phys && e->phys != src + o) return 1;
+    }
+    return 0;
+}
 // In one call, keep adjacent shadow requests together when both addresses
 // advance through the same physical pool. Each request must fit on its own.
 static int vshadow_batch(const struct vpool *v, const map_req *r, int n, map_req *span) {
@@ -4611,10 +4633,10 @@ NVN(nvnMemoryPoolMapVirtual, NVNboolean, NVNmemoryPool *p, int n, const NVNmappi
                            (void *)o, (unsigned long long)o->size, (const void *)r[0].phys);
         }
     }
-    struct vpool *v = o->vmode == 2 ? vpool_of(o) : NULL; int ok = 1;
+    struct vpool *v = o->vmode == 2 ? vpool_of(o) : NULL; int ok = 1, over = 0;
     if (g_nvun) vunmap_run(0);   // pages kept by earlier unmaps whose work has completed
     if (v) {   // new pages over ones mapped before: the GPU may still use the old ones through a buffer made over them, so the submitted work finishes first (see vunmap_defer)
-        int over = 0; for (int i = 0; i < n && !over; i++) over = vpool_overwrites(v, &r[i]);
+        for (int i = 0; i < n && !over; i++) over = vpool_overwrites(v, &r[i]);
         if (over) {
             pthread_mutex_unlock(&g_vp_mu); mtl_finish(); uint64_t w = atomic_fetch_add(&g_vp_waits, 1) + 1; pthread_mutex_lock(&g_vp_mu); v = o->vmode == 2 ? vpool_of(o) : NULL;
             if (g_nvun) vunmap_run(0);
@@ -4622,21 +4644,54 @@ NVN(nvnMemoryPoolMapVirtual, NVNboolean, NVNmemoryPool *p, int n, const NVNmappi
                                              (unsigned long long)w, (unsigned long long)atomic_load(&g_vp_kept), (unsigned long long)atomic_load(&g_vp_released), g_nvun, (unsigned long long)atomic_load(&g_vp_unmap_lost));
         }
     }
+    struct vrun drop_stack[32], *drops = drop_stack;
+    int ndrop = 0, drop_cap = 32;
+    const void *vbase = v ? v->base : NULL;
+    #define DROP_ADD(lo_, hi_) do { \
+        uint64_t dlo_ = (lo_), dhi_ = (hi_); \
+        if (dhi_ > dlo_) { \
+            if (ndrop && dlo_ <= drops[ndrop - 1].hi && dhi_ >= drops[ndrop - 1].lo) { \
+                if (dlo_ < drops[ndrop - 1].lo) drops[ndrop - 1].lo = dlo_; \
+                if (dhi_ > drops[ndrop - 1].hi) drops[ndrop - 1].hi = dhi_; \
+            } else { \
+                if (ndrop == drop_cap) { \
+                    int nc_ = drop_cap * 2; \
+                    struct vrun *nb_ = drops == drop_stack ? malloc((size_t)nc_ * sizeof *nb_) : realloc(drops, (size_t)nc_ * sizeof *nb_); \
+                    if (!nb_) die("sparse pool unmap drop list allocation failed"); \
+                    if (drops == drop_stack) memcpy(nb_, drop_stack, (size_t)ndrop * sizeof *nb_); \
+                    drops = nb_; drop_cap = nc_; \
+                } \
+                drops[ndrop++] = (struct vrun){dlo_, dhi_}; \
+            } \
+        } \
+    } while (0)
     for (int i = 0; v && i < n && ok;) {
         map_req span;
         int count = vshadow_batch(v, r + i, n - i, &span);
         if (count > 1) {
             const pool_t *ph = (const pool_t *)span.phys;
+            int chg = over && vpool_changes_mapping(v, &span);
             if (vshadow_map(v, &span, ph->mem + span.poff)) {
+                if (chg) DROP_ADD((uint64_t)span.voff, (uint64_t)span.voff + span.size);
                 i += count;
                 continue;
             }
         }
         int end = i + count;
-        for (; i < end && ok; i++) ok = vpool_map(v, &r[i]);
+        for (; i < end && ok; i++) {
+            int chg = !r[i].phys || (over && vpool_changes_mapping(v, &r[i]));
+            ok = vpool_map(v, &r[i]);
+            if (ok && chg && r[i].voff >= 0 && r[i].size) DROP_ADD((uint64_t)r[i].voff, (uint64_t)r[i].voff + r[i].size);
+        }
     }
+    #undef DROP_ADD
     pthread_mutex_unlock(&g_vp_mu);
-    if (v) return (NVNboolean)ok;
+    if (v) {
+        for (int d = 0; d < ndrop; d++) mtl_alias_drop_range(o, vbase, drops[d].lo, drops[d].hi - drops[d].lo);
+        if (drops != drop_stack) free(drops);
+        return (NVNboolean)ok;
+    }
+    if (drops != drop_stack) free(drops);
     for (int i = 0; i < n; i++) {
         const pool_t *ph = (const pool_t *)r[i].phys;
         if (!ph) continue;   // Unmapping (null physical pool): the host keeps the storage as is
