@@ -1,7 +1,9 @@
-// visionOS player: two windows and one model.
+// visionOS player: one window and one model.
 // Play (Window "play") shows the game, flat in its UIKit Metal view or curved on a RealityKit mesh inside the same window (CurvedScreen.swift).
-// A leading ornament holds Play/Pause and Settings (ModeOrnament.swift). Settings (Window "settings") opens in front of Play; the game keeps running
-// behind it, and only the Play button pauses (PlayerModel). There is no immersive space: dimming is the windows' preferredSurroundingsEffect.
+// A leading ornament holds Play/Pause and Settings (ModeOrnament.swift). Settings is a sheet inside the Play window, so Play is always the app's only
+// window: closing it backgrounds the scene, and reopening resumes the game where it was (a separate Settings window made closing Play destroy its scene).
+// The game keeps running behind the sheet, and only the Play button pauses (PlayerModel). There is no immersive space: dimming is the window's
+// preferredSurroundingsEffect.
 import SwiftUI
 import UIKit
 
@@ -20,14 +22,6 @@ struct DmVisionApp: App {
         }
         // Default (glass) style: the glass is what gives a window its floor shadow; .plain had none.
         .defaultSize(width: 1280, height: 720)
-
-        Window("Settings", id: SceneID.settings) {
-            SettingsView(model: model)
-        }
-        .windowResizability(.contentSize)
-        .defaultLaunchBehavior(.suppressed)
-        .restorationBehavior(.disabled)
-        .defaultWindowPlacement { _, _ in WindowPlacement(.utilityPanel) }
     }
 }
 
@@ -43,7 +37,6 @@ extension Dimming {
 
 struct PlayWindow: View {
     @Bindable var model: PlayerModel
-    @Environment(\.dismissWindow) private var dismissWindow
     @Environment(\.scenePhase) private var scenePhase
     @State private var shaper = WindowShaper()
     @Environment(\.physicalMetrics) private var metrics
@@ -66,9 +59,24 @@ struct PlayWindow: View {
         let pictureWidth = w > 0 && h > 0 ? min(w, h * a) : w
         let insetX = max(0, (w - pictureWidth) / 2), insetY = max(0, (h - pictureWidth / a) / 2)
         let follow = curvedShowing ? trayFollow : (dx: 0, dz: 0)
+        return (insetX + follow.dx + 16, insetY + 16, overlayZ)
+    }
+
+    // How far in front of the glass the overlays stand (the counter, the progress screen): flat, 1 pt (GameHostView) plus fpsStandoff; curved, the mesh's lift plus the
+    // curve's edge depth (trayFollow.dz, the most forward part of the mesh) plus fpsStandoff, so a flat overlay is in front of the whole curve. Never past sceneDepth.
+    private var overlayZ: CGFloat {
         let glassLift = CGFloat(metrics.convert(Double(CurvedScreen.glassLift), from: .meters))
         let base = curvedShowing ? glassLift : 1
-        return (insetX + follow.dx + 16, insetY + 16, min(base + follow.dz + Self.fpsStandoff, PlayLayout.sceneDepth))
+        return min(base + trayFollow.dz + Self.fpsStandoff, PlayLayout.sceneDepth)
+    }
+
+    // The picture's size in points: it fits the window like the curved mesh (CurvedScreenEntity.update). Zero until the window has a size.
+    private var pictureSize: CGSize {
+        let a = model.pictureAspect > 0.2 ? CGFloat(model.pictureAspect) : 16 / 9
+        let w = contentSize.width, h = contentSize.height
+        guard w > 0, h > 0 else { return .zero }
+        let pictureWidth = min(w, h * a)
+        return CGSize(width: pictureWidth, height: pictureWidth / a)
     }
 
     private var trayFollow: (dx: CGFloat, dz: CGFloat) {
@@ -80,9 +88,21 @@ struct PlayWindow: View {
     var body: some View {
         ZStack {
             // A point in front of the window glass: on it, the two z-fight.
-            GameHostView { shaper.scene = $0 }.offset(z: 1)
+            GameHostView { shaper.attach($0, aspect: model.pictureAspect) }.offset(z: 1)
             if curvedShowing {
                 CurvedScreen(model: model)
+            }
+            // The shader / pipeline prepare's progress (dm.vision.progress): a dim panel over the picture, after the curved screen like the counter. The UIKit view it
+            // replaces was added to the host view and the curved mesh stood in front of it. One point behind the counter, so the two never share a depth.
+            if let progress = model.progress {
+                let size = pictureSize
+                ProgressPanel(progress: progress)
+                    .frame(maxWidth: size.width > 0 ? size.width : CGFloat.infinity, maxHeight: size.height > 0 ? size.height : CGFloat.infinity)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                    .frame(depth: PlayLayout.sceneDepth, alignment: .back)
+                    .offset(z: overlayZ - 1)
+                    .allowsHitTesting(false)
+                    .accessibilityIdentifier("play.progress")
             }
             // The frame-rate counter (DM_SHOW_FPS), after the curved screen, pinned to the picture's top-left corner (fpsPlacement).
             if model.fpsShown {
@@ -134,8 +154,7 @@ struct PlayWindow: View {
         .onChange(of: scenePhase) { _, phase in
             Engine.log("play window: \(phase)")
             Engine.focus(phase)
-            // Not playWindowGone here: Play can pass through the background while still open (opening Settings did, and Settings then closed
-            // itself as soon as it appeared). Only the window's own disappearance counts.
+            // Closing Play backgrounds its scene rather than removing it, so this also logs a plain close and the later reopen.
         }
         .onReceive(NotificationCenter.default.publisher(for: EngineNote.play)) { _ in
             model.gameStarted()
@@ -146,39 +165,92 @@ struct PlayWindow: View {
             let h = (note.userInfo?["h"] as? NSNumber)?.doubleValue ?? 0
             model.notePicture(width: w, height: h)
         }
+        .onReceive(NotificationCenter.default.publisher(for: EngineNote.progress)) { note in
+            if let title = note.userInfo?["title"] as? String {
+                let done = (note.userInfo?["done"] as? NSNumber)?.intValue ?? 0
+                let total = (note.userInfo?["total"] as? NSNumber)?.intValue ?? 0
+                model.noteProgress(ShaderProgress(title: title, done: done, total: total))
+            } else {
+                model.noteProgress(nil)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: EngineNote.scene)) { note in
+            if let scene = note.userInfo?["scene"] as? UIWindowScene { shaper.attach(scene, aspect: model.pictureAspect) }
+            else { Engine.log("window shape: the host view appeared with no window scene; the aspect is locked when one is known") }
+        }
         .onReceive(NotificationCenter.default.publisher(for: EngineNote.hdr)) { _ in model.frameFormatChanged() }
         .onReceive(NotificationCenter.default.publisher(for: EngineNote.fps)) { _ in let counter = Engine.fpsState(); model.noteFPS(shown: counter.shown, fps: counter.fps) }
         .onReceive(NotificationCenter.default.publisher(for: EngineNote.fpsShown)) { _ in let counter = Engine.fpsState(); model.noteFPS(shown: counter.shown, fps: counter.fps) }
+        // Settings: a sheet in this window (SettingsView), shown by the tray's Settings button (model.mode).
+        .sheet(isPresented: Binding(get: { model.mode == .settings }, set: { if !$0 { model.settingsClosed() } })) {
+            SettingsView(model: model)
+        }
         .onAppear {
-            model.playWindowGone(false)
             // The counter's setting may have been posted before this window listened.
             let counter = Engine.fpsState()
             model.noteFPS(shown: counter.shown, fps: counter.fps)
         }
-        .onDisappear {
-            // The game window closed: Settings has nothing left to sit in front of. It also closes itself (playGone), which does not depend on this
-            // dying scene's dismissWindow still working: closing the Play window with Settings open left Settings behind, unclosable.
-            model.playWindowGone(true)
-            dismissWindow(id: SceneID.settings)
-            model.settingsClosed()
+    }
+}
+
+// The shader / pipeline prepare's progress screen over the picture: a dim panel, the title, a bar and "done of total" (as the UIKit view it replaces).
+struct ProgressPanel: View {
+    let progress: ShaderProgress
+
+    var body: some View {
+        ZStack {
+            Color(white: 0.06, opacity: 0.94)
+            VStack(spacing: 14) {
+                Text(progress.title)
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(.white)
+                ProgressView(value: progress.fraction)
+                    .tint(.white)
+                    .frame(width: 280)
+                Text("\(progress.done.formatted()) of \(progress.total.formatted())")
+                    .font(.system(size: 13).monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.72))
+            }
         }
     }
 }
 
 // Keeps the Play window at the picture's shape and lets it resize only uniformly, so the picture never letterboxes.
+// It needs the window scene. The scene is handed over by attach (the host controller's viewDidAppear note, and the representable's update), and shaping runs when
+// the scene arrives and again on the play and picture events. Every outcome, including a skip, is logged, so a headset run shows what happened.
 @MainActor
 final class WindowShaper {
-    weak var scene: UIWindowScene?
+    private(set) weak var scene: UIWindowScene?
     private var shapedAspect: Double = 0
 
+    // The scene is known (again). A new scene starts from scratch; the current picture aspect is applied at once.
+    func attach(_ scene: UIWindowScene, aspect: Double) {
+        guard scene !== self.scene else { return }
+        self.scene = scene
+        shapedAspect = 0
+        Engine.log("window shape: window scene known")
+        shape(aspect: aspect)
+    }
+
     func shape(aspect: Double) {
-        guard let scene, aspect > 0.2, abs(aspect - shapedAspect) > 0.001 else { return }
+        guard aspect > 0.2 else {
+            Engine.log(String(format: "window shape: skipped, picture aspect %.3f is not usable", aspect))
+            return
+        }
+        guard let scene else {
+            Engine.log(String(format: "window shape: skipped for aspect %.3f, the window scene is not known yet; it is shaped when the scene arrives", aspect))
+            return
+        }
+        guard abs(aspect - shapedAspect) > 0.001 else { return }   // already asked for this shape
         shapedAspect = aspect
         let width = max(scene.effectiveGeometry.coordinateSpace.bounds.width, 400)
-        let prefs = UIWindowScene.GeometryPreferences.Vision(size: CGSize(width: width, height: width / aspect),
+        let size = CGSize(width: width, height: width / aspect)
+        let prefs = UIWindowScene.GeometryPreferences.Vision(size: size,
                                                              minimumSize: CGSize(width: 400, height: 400 / aspect),
                                                              maximumSize: CGSize(width: 4000, height: 4000 / aspect),
                                                              resizingRestrictions: .uniform)
-        scene.requestGeometryUpdate(prefs) { error in Engine.log("window shape: \(error.localizedDescription)") }
+        // requestGeometryUpdate reports only failure (its handler), never success: the line below says what was asked for.
+        Engine.log(String(format: "window shape: uniform %.0fx%.0f aspect %.3f requested", size.width, size.height, aspect))
+        scene.requestGeometryUpdate(prefs) { error in Engine.log("window shape: refused: \(error.localizedDescription)") }
     }
 }

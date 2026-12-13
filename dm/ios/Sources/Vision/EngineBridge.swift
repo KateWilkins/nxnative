@@ -7,7 +7,6 @@ import UIKit
 
 enum SceneID {
     static let play = "play"
-    static let settings = "settings"
 }
 
 // Notifications front_vision.m posts on the main queue.
@@ -16,8 +15,9 @@ enum EngineNote {
     static let picture = Notification.Name("dm.vision.picture")    // userInfo w, h: the presented picture's shape
     static let hdr = Notification.Name("dm.vision.hdr")            // userInfo mode: the layer's format changed
     static let pads = Notification.Name("dm.vision.pads")          // a controller came or went
-    static let playClosed = Notification.Name("dm.vision.playClosed")   // the Play window's scene disconnected; the session is ending
     static let fps = Notification.Name("dm.vision.fps")            // userInfo fps: the frame-rate counter's rate changed (counted from the presents)
+    static let progress = Notification.Name("dm.vision.progress")  // userInfo title, done, total: the shader / pipeline prepare's progress; no title: it ended
+    static let scene = Notification.Name("dm.vision.scene")        // userInfo scene (absent if none): the host view appeared in a window scene
     static let fpsShown = Notification.Name("dm.vision.fpsShown")  // userInfo on: the frame-rate counter (DM_SHOW_FPS) was turned on or off
 }
 
@@ -76,6 +76,9 @@ enum Engine {
     }
 
     static func log(_ line: String) { vision_log(line) }
+
+    // Settings' Reset: flush the cloud save and exit, so the next open starts at the select screen (front_vision.m vision_reset).
+    static func reset() { vision_reset() }
 }
 
 // The game's UIKit view controller (front_vision.m DmVisionVC): the launcher first, then the Metal view the guest presents to.

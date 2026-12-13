@@ -1,5 +1,5 @@
-// The visionOS player's state, owned once by the App and shared by its two windows (DmVisionApp.swift).
-// Mode is derived from the Settings window: its appearance means Settings, its disappearance (Done, the window's close button, or any other route) means Play.
+// The visionOS player's state, owned once by the App (DmVisionApp.swift).
+// Mode is the Settings sheet: the tray's Settings button and the sheet's appearance mean Settings; its disappearance (Done, or any other route) means Play.
 // The Play button toggles the pause: the guest is paused exactly once on the way in and resumed exactly once on the way out, through GuestControl (EngineBridge.swift
 // in the app, a counting fake in the tests). Settings does not pause: the game runs behind it, and opening or closing it never changes a pause the person chose.
 // Nothing here calls the engine directly, so the transitions run in unit tests without a game.
@@ -28,18 +28,26 @@ enum Dimming: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+// The shader / pipeline prepare before the first frame (front_vision.m front_progress, dm.vision.progress): what it is doing and how far it has got.
+struct ShaderProgress: Equatable, Sendable {
+    var title: String
+    var done: Int
+    var total: Int
+    var fraction: Double { total > 0 ? min(max(Double(done) / Double(total), 0), 1) : 0 }
+}
+
 @MainActor
 protocol GuestControl: AnyObject {
     // On: the guest clock and its sound park (front_vision.m vision_pause, DM_CLOCK_VISION_UI). Off: they run again.
     func setPaused(_ on: Bool)
-    // The Settings window is open or closed (front_vision.m vision_settings_open): the game keeps its focus while Play sits inactive behind it.
+    // The Settings sheet is open or closed (front_vision.m vision_settings_open): the game keeps its focus while Play sits inactive behind it.
     func setSettingsOpen(_ on: Bool)
 }
 
 @MainActor
 @Observable
 final class PlayerModel {
-    // Settings while the Settings window is on screen, Play otherwise.
+    // Settings while the Settings sheet is on screen, Play otherwise.
     private(set) var mode: PlayerMode = .play
     // True once the game view exists and the guest is starting (front_vision.m startGame posts dm.vision.play). The ornament shows only then.
     private(set) var gameRunning = false
@@ -57,6 +65,12 @@ final class PlayerModel {
     // (front_vision.m vision_fps_state, dm.vision.fps / dm.vision.fpsShown).
     private(set) var fpsShown = false
     private(set) var fps: Int?
+    // The prepare's progress while it runs, nil otherwise (dm.vision.progress). The Play window draws it in front of the picture, flat or curved.
+    private(set) var progress: ShaderProgress?
+
+    func noteProgress(_ value: ShaderProgress?) {
+        if value != progress { progress = value }
+    }
 
     func noteFPS(shown: Bool, fps: Int?) {
         if shown != fpsShown { fpsShown = shown }
@@ -74,6 +88,7 @@ final class PlayerModel {
         }
     }
 
+    static let defaultCurved = true
     static let defaultCurveAmount = 0.5
     static let defaultDimming = Dimming.semiDark
 
@@ -84,7 +99,7 @@ final class PlayerModel {
         self.guest = guest
         self.defaults = defaults
         dimming = defaults.string(forKey: Keys.dimming).flatMap(Dimming.init(rawValue:)) ?? Self.defaultDimming
-        curved = defaults.bool(forKey: Keys.curved)
+        curved = defaults.object(forKey: Keys.curved) == nil ? Self.defaultCurved : defaults.bool(forKey: Keys.curved)
         curveAmount = defaults.object(forKey: Keys.curveAmount) == nil ? Self.defaultCurveAmount : Self.clamp(defaults.double(forKey: Keys.curveAmount))
     }
 
@@ -101,21 +116,17 @@ final class PlayerModel {
         syncPause()
     }
 
-    // The Settings window appeared. Idempotent: a second call tells the guest nothing new.
+    // The Settings sheet appeared (or the tray's Settings button asked for it). Idempotent: a second call tells the guest nothing new.
     func settingsOpened() {
         mode = .settings
         syncSettings()
     }
 
-    // The Settings window went away, by Done, by its close button, or because the app is closing. Idempotent.
+    // The Settings sheet went away, by Done or any other route. Idempotent.
     func settingsClosed() {
         mode = .play
         syncSettings()
     }
-
-    // The Play window was closed or went to the background (true), or is back (false). The Settings window watches it and closes itself.
-    private(set) var playGone = false
-    func playWindowGone(_ gone: Bool) { if gone != playGone { playGone = gone } }
 
     func notePicture(width: Double, height: Double) {
         guard width > 1, height > 1 else { return }

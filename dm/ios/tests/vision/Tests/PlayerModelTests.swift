@@ -69,7 +69,7 @@ final class PlayerModelTests: XCTestCase {
         XCTAssertEqual(guest.settings, Array(repeating: [true, false], count: 5).flatMap { $0 })
     }
 
-    // Done calls settingsClosed, and the window's onDisappear calls it again: still one close.
+    // Done calls settingsClosed, and the sheet's onDisappear calls it again: still one close.
     func testDuplicateCallsDoNotDoubleCount() {
         let (model, guest) = running()
         model.settingsOpened()
@@ -144,8 +144,9 @@ final class PlayerModelTests: XCTestCase {
     func testDefaults() {
         let model = PlayerModel(guest: CountingGuest(), defaults: defaults)
         XCTAssertEqual(model.dimming, PlayerModel.defaultDimming)
-        XCTAssertFalse(model.curved)
-        XCTAssertEqual(model.curveAmount, PlayerModel.defaultCurveAmount)
+        XCTAssertTrue(model.curved)
+        XCTAssertEqual(model.curveAmount, PlayerModel.defaultCurveAmount, accuracy: 1e-9)
+        XCTAssertEqual(model.curveAmount, 0.5, accuracy: 1e-9)
     }
 
     func testCurveSettingsDoNotTouchThePause() {

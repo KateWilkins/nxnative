@@ -37,17 +37,17 @@ final class VisionShellUITests: XCTestCase {
         ready()
 
         settingsButton.tap()
-        XCTAssertTrue(runButton.waitForExistence(timeout: 10), "Settings window opened")
+        XCTAssertTrue(runButton.waitForExistence(timeout: 10), "Settings sheet opened")
         waitState("running · pauses 0 · resumes 0")   // Settings does not pause
         XCTAssertTrue(app.buttons["mode.settings"].isSelected, "Settings is highlighted while open")
         XCTAssertFalse(app.buttons["mode.play"].isSelected)
 
         playButton.tap()   // pause with Settings still open
         waitState("paused · pauses 1 · resumes 0")
-        XCTAssertTrue(runButton.exists, "Play leaves the Settings window open")
+        XCTAssertTrue(runButton.exists, "Play leaves the Settings sheet open")
 
         runButton.tap()   // Done: closing Settings does not resume a chosen pause
-        XCTAssertTrue(runButton.waitForNonExistence(timeout: 10), "Done closed the Settings window")
+        XCTAssertTrue(runButton.waitForNonExistence(timeout: 10), "Done closed the Settings sheet")
         waitState("paused · pauses 1 · resumes 0")
         XCTAssertTrue(app.buttons["mode.play"].isSelected)
 
@@ -55,9 +55,9 @@ final class VisionShellUITests: XCTestCase {
         XCTAssertTrue(runButton.waitForExistence(timeout: 10), "Settings opened a second time")
         waitState("paused · pauses 1 · resumes 0")
 
-        settingsButton.tap()   // Settings while Settings is open: still one window
+        settingsButton.tap()   // Settings while Settings is open: still one sheet
         sleep(1)
-        XCTAssertEqual(app.buttons.matching(identifier: "settings.run").count, 1, "one Settings window")
+        XCTAssertEqual(app.buttons.matching(identifier: "settings.run").count, 1, "one Settings sheet")
 
         playButton.tap()   // Play resumes
         waitState("running · pauses 1 · resumes 1")
@@ -146,7 +146,7 @@ final class VisionShellUITests: XCTestCase {
             let depth = curve.exists ? Int(curve.label.split(separator: " ").last ?? "") : nil
             return (depth, tray.frame)
         }
-        let flat = read(["--reset-settings"])
+        let flat = read(["--reset-settings", "-vision.curved", "NO"])   // curved is the default now, so flat is asked for
         XCTAssertNil(flat.depth, "flat: no curve in the window")
         for amount in ["0.0", "0.3", "1.0"] {
             let curved = read(["-vision.curved", "YES", "-vision.curveAmount", amount])

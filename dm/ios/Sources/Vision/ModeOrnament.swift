@@ -6,7 +6,6 @@ import SwiftUI
 
 struct ModeOrnament: View {
     @Bindable var model: PlayerModel
-    @Environment(\.openWindow) private var openWindow
     // Accessibility identifiers are idPrefix + "mode.play" / "mode.settings". The simulator harness puts a second copy in the window with its own prefix.
     var idPrefix = ""
     @Namespace private var hoverSpace
@@ -28,7 +27,7 @@ struct ModeOrnament: View {
             }
             ModeButton(title: "Settings", systemImage: "gearshape.fill", selected: model.mode == .settings, group: group, id: idPrefix + "mode.settings") {
                 Engine.log("ornament: Settings")
-                openWindow(id: SceneID.settings)   // a single Window: opening it again brings the open one forward
+                model.settingsOpened()   // shows the Settings sheet in the Play window; already open, this changes nothing
             }
         }
         .fixedSize()

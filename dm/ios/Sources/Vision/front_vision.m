@@ -77,7 +77,7 @@ static _Atomic int g_hdr_want;
 static int g_hdr_mode;
 static char g_scene_id[128];
 static int g_audio_ready;
-static int g_session_off, g_audio_user, g_settings_open, g_inactive;   // main thread only
+static int g_session_off, g_audio_user, g_settings_open, g_inactive, g_backgrounded;   // main thread only
 static _Atomic int g_audio_bg, g_audio_intr;   // also read on the input threads (vision_input_resume)
 static ctrl_prompt g_cp;
 static pad_slots g_slots;
@@ -278,6 +278,9 @@ static void launcher_done(void) { [g_host startGame]; }
 }
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
+    // The Play window's shaper (DmVisionApp.swift WindowShaper) needs the scene to lock the aspect ratio; this is the first moment the host is surely in a window.
+    UIWindowScene *hostScene = self.view.window.windowScene;
+    vision_note(@"dm.vision.scene", hostScene ? @{@"scene": hostScene} : @{});
     [self displayLinkStart];
     NSString *ident = self.view.window.windowScene.session.persistentIdentifier;
     if (ident.length) vision_set_scene_id(ident.UTF8String);
@@ -390,34 +393,16 @@ void front_picture_shape(int w, int h) {
     });
 }
 
-static UIView *g_prog; static UILabel *g_prog_count, *g_prog_title; static UIProgressView *g_prog_bar;
+// The shader / pipeline progress screen. It is a SwiftUI overlay in the Play window (DmVisionApp.swift PlayWindow), in front of the curved mesh, which hid
+// the UIKit view this used to add to g_host.view. Event-driven: each call from the prepare loop posts dm.vision.progress (userInfo title, done, total) on the
+// main queue; a call with no title ends it (an empty userInfo). front_progress_hook, when a launcher sets one, still draws its own.
 void (*front_progress_hook)(const char *title, long done, long total);
 void front_progress(const char *title, long done, long total) {
     if (!g_layer) return;
     NSString *tt = title ? @(title) : nil;
     void (*hook)(const char *, long, long) = front_progress_hook;
     if (hook) { dispatch_async(dispatch_get_main_queue(), ^{ hook(tt.UTF8String, done, total); }); return; }
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (!tt) { [g_prog removeFromSuperview]; g_prog = nil; return; }
-        UIView *root = g_host.view; if (!root) return;
-        if (!g_prog) {
-            g_prog = [[UIView alloc] initWithFrame:root.bounds];
-            g_prog.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-            g_prog.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.94];
-            UIView *box = [[UIView alloc] initWithFrame:CGRectMake(floor((root.bounds.size.width - 320) / 2), floor((root.bounds.size.height - 96) / 2), 320, 96)];
-            box.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin | UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
-            g_prog_title = [[UILabel alloc] initWithFrame:CGRectMake(0, 4, 320, 30)]; g_prog_title.textAlignment = NSTextAlignmentCenter; g_prog_title.textColor = UIColor.whiteColor;
-            g_prog_title.font = [UIFont systemFontOfSize:20 weight:UIFontWeightSemibold];
-            g_prog_bar = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault]; g_prog_bar.frame = CGRectMake(20, 48, 280, 4);
-            g_prog_count = [[UILabel alloc] initWithFrame:CGRectMake(0, 64, 320, 22)]; g_prog_count.textAlignment = NSTextAlignmentCenter;
-            g_prog_count.textColor = [UIColor colorWithWhite:0.72 alpha:1]; g_prog_count.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightRegular];
-            [box addSubview:g_prog_title]; [box addSubview:g_prog_bar]; [box addSubview:g_prog_count]; [g_prog addSubview:box];
-            [root addSubview:g_prog];
-        }
-        g_prog_title.text = tt; g_prog_bar.progress = total > 0 ? (float)done / (float)total : 0;
-        g_prog_count.text = [NSString stringWithFormat:@"%@ of %@", [NSNumberFormatter localizedStringFromNumber:@(done) numberStyle:NSNumberFormatterDecimalStyle],
-                             [NSNumberFormatter localizedStringFromNumber:@(total) numberStyle:NSNumberFormatterDecimalStyle]];
-    });
+    vision_note(@"dm.vision.progress", tt ? @{@"title": tt, @"done": @(done), @"total": @(total)} : @{});
 }
 void *front_metal_layer(void) { return (__bridge void *)g_layer; }
 void front_run(void (*guest)(void)) { guest(); }
@@ -802,12 +787,8 @@ static void save_sync_background(void) {
         dispatch_async(dispatch_get_main_queue(), end);
     });
 }
-// The Play window's scene is gone (closed). The game is bound to that scene (g_host, g_game, g_layer, the display link, the launch-once flag in
-// viewDidAppear), so a second Play scene in this process would be a black window over a game that presents to the dead one, and the engine
-// stays suspended by the background step (vision_focus 1). With Play as the app's only window the system ends the process; with Settings open
-// it stays alive and the next launch reused it, which hung. So the session ends here, as termination does: Settings is told (dm.vision.playClosed),
-// the cloud save is flushed as the background step does, and the process exits (session_events.c ends the session at exit), so reopening is a
-// fresh start. The scene is told apart by its session id (g_scene_id, the Play scene's): Settings' own scene disconnecting is not this.
+// Ends the session as termination does: the cloud save is flushed as the background step does, and the process exits (session_events.c ends the
+// session at exit), so the next open is a fresh start at the select screen.
 static void vision_session_end(void) {
     [UIApplication.sharedApplication beginBackgroundTaskWithName:@"end session" expirationHandler:^{ exit(0); }];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
@@ -815,6 +796,16 @@ static void vision_session_end(void) {
         exit(0);
     });
 }
+// Settings' Reset (SettingsView): back to the select screen. There is no in-process relaunch, so the session ends and the person opens the app again.
+void vision_reset(void) {
+    LOG("front end: Reset from Settings; ending the session");
+    vision_session_end();
+}
+// Safety net: the Play window's scene was destroyed. In normal use this does not happen: Play is the app's only window (Settings is a sheet inside it),
+// and closing the app's only window backgrounds its scene instead of disconnecting it, so reopening resumes the game. Should the Play scene ever be
+// destroyed, the game stays bound to it (g_host, g_game, g_layer, the display link, the launch-once flag in viewDidAppear), and a new Play scene in
+// this process would be a black window over a game that presents to the dead one. So the session ends here instead. The scene is told apart by its
+// session id (g_scene_id, the Play scene's).
 static void vision_play_scene_watch(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -822,7 +813,6 @@ static void vision_play_scene_watch(void) {
             UIScene *scene = n.object;
             if (!g_scene_id[0] || ![scene.session.persistentIdentifier isEqualToString:@(g_scene_id)]) return;
             LOG("front end: the Play window's scene disconnected; ending the session");
-            vision_note(@"dm.vision.playClosed", nil);
             vision_session_end();
         }];
     });
@@ -842,13 +832,16 @@ void vision_focus(int ev) {
         if (g_settings_open) { LOG("play window inactive with Settings open: the game keeps its focus"); break; }
         vision_blur(); break;
     case 1:
-        g_inactive = 0;
+        g_inactive = 0; g_backgrounded = 1;
         UIApplication.sharedApplication.idleTimerDisabled = NO;
         dm_focus_set(3); g_audio_bg = 1; vision_audio_apply();
         guest_clock_freeze_for(1, 1); save_sync_background(); dm_gfx_suspend(1); vision_release_input();
         break;
     case 2:
-        if (g_inactive && g_settings_open) break;   // the game never lost focus (case 0), so there is nothing to bring back
+        // Inactive behind Settings without going to the background: the game never lost focus (case 0), so there is nothing to bring back.
+        // Back from the background (case 1 suspended it) it always resumes, Settings open or not.
+        if (g_inactive && g_settings_open && !g_backgrounded) break;
+        g_backgrounded = 0;
         dm_gfx_suspend(0); guest_clock_freeze_for(1, 0); vision_audio_session(); g_audio_bg = 0; vision_audio_apply(); dm_focus_set(2); break;
     case 3:
         g_inactive = 0;
