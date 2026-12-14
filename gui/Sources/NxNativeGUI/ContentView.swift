@@ -11,6 +11,7 @@ struct ContentView: View {
     @State private var showBuildLogs = false
     @State private var isDropTargeted = false
     @State private var gameToClean: GameBundle?
+    @State private var gameToTrash: GameBundle?
     @State private var missingSourceGame: (game: GameBundle, path: String)?
     @State private var rebuildBatchReport: RebuildBatchReport?
 
@@ -103,6 +104,28 @@ struct ContentView: View {
         } message: {
             Text(state.launchErrorMessage ?? "")
         }
+        .alert("Unable to Move App to Trash", isPresented: Binding(
+            get: { state.trashError != nil },
+            set: { if !$0 { state.trashError = nil } }
+        )) {
+            Button("Reveal .app in Finder") {
+                if let game = state.trashError?.game {
+                    NSWorkspace.shared.activateFileViewerSelecting([game.appURL])
+                }
+                state.trashError = nil
+            }
+            Button("OK", role: .cancel) { state.trashError = nil }
+        } message: {
+            Text(state.trashError?.message ?? "")
+        }
+        .alert("Unable to Change Icon", isPresented: Binding(
+            get: { state.iconChangeError != nil && state.selectedGameForSheet == nil },
+            set: { if !$0 { state.iconChangeError = nil } }
+        )) {
+            Button("OK", role: .cancel) { state.iconChangeError = nil }
+        } message: {
+            Text(state.iconChangeError?.message ?? "")
+        }
         .alert("Saved source not found", isPresented: Binding(
             get: { missingSourceGame != nil },
             set: { if !$0 { missingSourceGame = nil } }
@@ -143,6 +166,17 @@ struct ContentView: View {
             }
         } message: {
             Text("\(gameToClean.flatMap { state.cleanableBuildFolder(for: $0)?.path } ?? "")\n\nThe app keeps working. The next build or Rebuild makes the folder again, from extraction on, so it takes longer.")
+        }
+        .confirmationDialog("Move \(gameToTrash?.name ?? "") to Trash?", isPresented: Binding(
+            get: { gameToTrash != nil },
+            set: { if !$0 { gameToTrash = nil } }
+        ), titleVisibility: .visible) {
+            Button("Move to Trash", role: .destructive) {
+                if let game = gameToTrash { state.trashGame(game) }
+                gameToTrash = nil
+            }
+        } message: {
+            Text("\(gameToTrash?.appURL.path ?? "")\n\nMoves the .app bundle to the Trash. Your saves, cheats, and settings in Application Support are kept.")
         }
     }
 
@@ -756,13 +790,20 @@ struct ContentView: View {
                     ForEach(filteredGames) { game in
                         let rebuilding = state.isRebuilding(game)
                         let queued = state.isRebuildQueued(game)
+                        let trashing = state.trashingGameIDs.contains(game.id)
+                        let changingIcon = state.changingIconGameIDs.contains(game.id)
                         SimpleGameCard(
                             game: game,
+                            iconRevision: state.iconRevisions[game.id] ?? 0,
                             isRunning: state.runningGameIDs.contains(game.id),
                             isRebuilding: rebuilding,
+                            isChangingIcon: changingIcon,
                             freshness: state.freshness[game.id],
                             canClean: !state.isBuildBusy && state.cleanableBuildFolder(for: game) != nil,
-                            canRebuild: !state.runningGameIDs.contains(game.id) && !rebuilding && !queued,
+                            canRebuild: !state.runningGameIDs.contains(game.id) && !rebuilding && !queued && !trashing && !changingIcon,
+                            canChangeIcon: state.canChangeIcon(game),
+                            canRemoveFromLibrary: state.canRemoveFromLibrary(game),
+                            canTrash: state.canTrash(game),
                             rebuildLabel: rebuilding ? "Rebuilding…"
                                 : queued ? "Rebuild (queued)"
                                 : state.isBuildBusy ? "Queue Rebuild"
@@ -770,9 +811,16 @@ struct ContentView: View {
                             onPlay: { state.launchGame(game) },
                             onStop: { state.stopGame(game) },
                             onConfigure: { state.selectedGameForSheet = game },
+                            onChangeIcon: {
+                                if let imageURL = pickGameIconImage(for: game.name) {
+                                    state.changeIcon(of: game, to: imageURL)
+                                }
+                            },
                             onReveal: { NSWorkspace.shared.activateFileViewerSelecting([game.appURL]) },
                             onClean: { gameToClean = game },
-                            onRebuild: { handleRebuild(game) }
+                            onRebuild: { handleRebuild(game) },
+                            onRemoveFromLibrary: { state.removePinnedApp(game) },
+                            onTrash: { gameToTrash = game }
                         )
                     }
                 }
@@ -957,26 +1005,46 @@ struct ContentView: View {
 
 private struct SimpleGameCard: View {
     let game: GameBundle
+    let iconRevision: Int
     let isRunning: Bool
     let isRebuilding: Bool
+    let isChangingIcon: Bool
     let freshness: AppFreshness?
     let canClean: Bool
     let canRebuild: Bool
+    let canChangeIcon: Bool
+    let canRemoveFromLibrary: Bool
+    let canTrash: Bool
     let rebuildLabel: String
     let onPlay: () -> Void
     let onStop: () -> Void
     let onConfigure: () -> Void
+    let onChangeIcon: () -> Void
     let onReveal: () -> Void
     let onClean: () -> Void
     let onRebuild: () -> Void
+    let onRemoveFromLibrary: () -> Void
+    let onTrash: () -> Void
     @State private var isHovering = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             ZStack(alignment: .topTrailing) {
-                GameArtworkView(iconURL: game.iconURL, size: 96)
-                    .frame(maxWidth: .infinity)
-                    .padding(.top, 12)
+                GameArtworkView(
+                    iconURL: game.iconURL,
+                    iconModificationDate: game.iconModificationDate,
+                    revision: iconRevision,
+                    size: 96
+                )
+                .overlay {
+                    if isChangingIcon {
+                        RoundedRectangle(cornerRadius: 96 * 0.18, style: .continuous)
+                            .fill(.black.opacity(0.45))
+                            .overlay { ProgressView().controlSize(.small).colorScheme(.dark) }
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 12)
 
                 if let freshness, let badge = FreshnessBadge(freshness) {
                     badge
@@ -1028,7 +1096,7 @@ private struct SimpleGameCard: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-                    .disabled(isRebuilding)
+                    .disabled(isRebuilding || isChangingIcon)
                 }
 
                 Button(action: onConfigure) {
@@ -1048,20 +1116,28 @@ private struct SimpleGameCard: View {
         .shadow(color: .black.opacity(isHovering ? 0.12 : 0.05), radius: isHovering ? 6 : 3, y: 2)
         .onHover { isHovering = $0 }
         .onTapGesture(count: 2) {
-            if !isRebuilding { onPlay() }
+            if !isRebuilding && !isChangingIcon { onPlay() }
         }
         .onTapGesture(count: 1) { onConfigure() }
         .contextMenu {
-            Button("Play", action: onPlay).disabled(isRunning || isRebuilding)
+            Button("Play", action: onPlay).disabled(isRunning || isRebuilding || isChangingIcon)
             if isRunning { Button("Stop", role: .destructive, action: onStop) }
             Divider()
             Button("Settings, Cheats & Logs", action: onConfigure)
+            Button(isChangingIcon ? "Changing Icon…" : "Change Icon…", action: onChangeIcon)
+                .disabled(!canChangeIcon)
             Button("Reveal .app in Finder", action: onReveal)
             Divider()
             Button(rebuildLabel, action: onRebuild)
                 .disabled(!canRebuild)
             Button("Clean Build Folder…", action: onClean)
                 .disabled(!canClean)
+            Divider()
+            if canRemoveFromLibrary {
+                Button("Remove from Library", role: .destructive, action: onRemoveFromLibrary)
+            }
+            Button("Move .app to Trash…", role: .destructive, action: onTrash)
+                .disabled(!canTrash)
             if let freshness {
                 Divider()
                 Text(freshness.summary)
@@ -1070,13 +1146,30 @@ private struct SimpleGameCard: View {
     }
 }
 
+@MainActor
+func pickGameIconImage(for gameName: String) -> URL? {
+    let panel = NSOpenPanel()
+    panel.title = "Choose Icon for \(gameName)"
+    panel.message = "Select a PNG, JPEG, WebP, HEIC, TIFF, or ICNS image. Non-square images are cropped to their center square."
+    panel.prompt = "Set Icon"
+    panel.canChooseFiles = true
+    panel.canChooseDirectories = false
+    panel.allowsMultipleSelection = false
+    panel.allowedContentTypes = [.image, .icns]
+    return panel.runModal() == .OK ? panel.url : nil
+}
+
 struct GameArtworkView: View {
     let iconURL: URL?
+    var iconModificationDate: Date? = nil
+    var revision: Int = 0
     let size: CGFloat
 
     var body: some View {
+        let _ = iconModificationDate
+        let _ = revision
         Group {
-            if let iconURL, let image = NSImage(contentsOf: iconURL) {
+            if let iconURL, let data = try? Data(contentsOf: iconURL), let image = NSImage(data: data) {
                 Image(nsImage: image)
                     .resizable()
                     .interpolation(.high)
