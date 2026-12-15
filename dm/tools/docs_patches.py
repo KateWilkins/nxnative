@@ -41,18 +41,12 @@ ENGINE = REPO / 'dm/tools/engine_patches.py'
 HOST = ['dm/host', 'dm/gfx', 'dm/ios']   # tracked files only: dm/host/gen and other build output are git-ignored
 HOST_EXT = ('.c', '.m', '.mm', '.h', '.inc', '.swift')
 # What a build-keyed host table does (the table's name in the source; a row of another table is listed under its own name)
-TABLES = {'k_locks': 'engine frame limit set to fps_target', 'k_ue': "Unreal's allocator on a host malloc zone", 'k_nier_dr': 'frame interval and dynamic-resolution floor'}
+TABLES = {'k_nier_dr': 'frame interval and dynamic-resolution floor'}
 # Profile keys that are not behaviour switches: per-game data or controls, not something the host does differently
 NOT_SWITCHES = {'pad_layout', 'depth_mode', 'mem_used', 'sys_resource', 'shader_versions', 'shader_covers'}
 
 # The host's build-keyed rows: (table, the start of the row's label ('' = any), main build ('' = any), entry); the first that fits classifies a row
 HOST_BINDING = [
-    ('k_locks', 'NLG', '', {'what': "Next Level Games' frame limiter target at a fixed address", 'now': 'build', 'goal': 'engine', 'purpose': 'frame rate',
-     'why': "the studio's engine, which its other games ship", 'blocked': 'one game on that engine here'}),
-    ('k_locks', 'Criterion', '', {'what': "Criterion's 60 fps mode, frame ticks and game step at fixed addresses", 'now': 'build', 'goal': 'engine', 'purpose': 'frame rate',
-     'why': "the studio's engine, which its other games ship", 'blocked': 'one game on that engine here'}),
-    ('k_ue', '', 'feae83dc9e9fb34c77d0a62f1fa9ae9f', {'what': "UE3's GMalloc setup skipped, the host allocator in (hle_uemalloc.c)", 'now': 'build', 'goal': 'game', 'purpose': 'address space',
-     'why': "UE3 inlines the allocator's constructor into the GMalloc setup and has its own vtable layout (25 slots, 32-bit sizes), so the Unreal 4/5 discovery does not apply"}),
     ('k_nier_dr', '', '', {'what': "NieR's frame interval and dynamic-resolution floor at fixed addresses", 'now': 'build', 'goal': 'game', 'purpose': 'frame rate',
      'checked': "both releases' mains, where these rows were found; the global main's sites mapped into ASTRAL CHAIN and Bayonetta 1-3 (2026-11-09)",
      'why': "the game's own display object; the Asian release's function is the global one's 0x13c0 further on, so the rewriter's function match could give the host both releases' "
@@ -75,18 +69,12 @@ SWITCH_BINDING = [
      'why': "the game's own allocator chooses windows by the base address's low bits; the host honors the profile's alignment without an offset patch"}),
     ('mem_39bit', '', {'what': "guest block kept below 2^39 on Mac", 'now': 'game', 'goal': 'game', 'purpose': 'address space',
      'why': "the game tags pointer bits 39 and above (`pointer & 0x7fffffffff`); macOS 27's VM layout cannot fit a 64 GB alias region below 2^39, so affected profiles opt into the largest alias region that fits there"}),
-    ('draw_barriers', '', {'what': 'draw passes ordered by the game\'s own barriers', 'now': 'game', 'goal': 'host', 'purpose': 'frame rate', 'why': f'what NVN specifies: {DEFAULT_SOON}'}),
-    ('mem_map_limit', '', {'what': 'MapPhysicalMemory limited to the application pool', 'now': 'game', 'goal': 'host', 'purpose': 'memory',
-     'why': "Horizon's limit; off by default because Ace Attorney Investigations Collection maps a little more than its profile's 1 GB pool, which is the thing to fix"}),
-    ('alloc_big_align', '', {'what': "StandardAllocator blocks of 64 KB and more aligned to 64 KB", 'now': 'game', 'goal': 'host', 'purpose': 'memory',
-     'why': "the cause is a memory pool's GPU address, big-page aligned on hardware and the CPU address here: pool GPU addresses aligned as hardware does, or this alignment for every game"}),
-    ('vconv_range', '', {'what': 'CPU vertex conversion over the vertices a draw reads', 'now': 'game', 'goal': 'host', 'purpose': 'power',
-     'why': f'the same vertices as the whole range, for less work; DM_NVN_VCONV_CHECK checks it: {DEFAULT_SOON}'}),
     ('tex_dirty_upload', '', {'what': 'CPU-written textures uploaded without a flush', 'now': 'game', 'goal': 'host', 'purpose': 'rendering',
      'why': 'unified memory semantics for pools the CPU writes without a flush; off by default because page write-protection faults heavily on unaffected games'}),
-    ('feedback_snap', '', {'what': 'draws that sample their own colour attachment read a snapshot', 'now': 'game', 'goal': 'host', 'purpose': 'rendering',
-     'why': 'the replay could find such draws itself, at the cost of a pass split each'}),
-    ('present_snap', '', {'what': 'present snapshots', 'now': 'game', 'goal': 'host', 'purpose': 'rendering', 'why': f'a setting the game was tested with: {DEFAULT_SOON}'}),
+    ('present_snap', '', {'what': 'present snapshots', 'now': 'game', 'goal': 'host', 'purpose': 'rendering',
+     'why': 'keeps a 2-image swapchain from idling between frames on iPhone 17 Pro Max (Breath of the Wild 30 → 60 fps), at the cost of extra memory and display latency',
+     'checked': 'Breath of the Wild measured on iPhone 17 Pro Max (74 ms vs 46–60 ms without) and audited against nvn_mtl.m late latch, drain, and 30 fps windowed 60 Hz link paths (2026-12-15)',
+     'kept': '97 of 98 profiles run cleanly with DM_PRESENT_SNAP=0; enabling snapshots host-wide adds up to 1 frame of latency, 2 extra swapchain textures + GPU copies, and disables late latch, standing-frame drain, DM_PRESENT_SCREEN, and 60 Hz windowed links at 30 fps (2026-12-15)'}),
     ('pso_mtl4', '', {'what': 'MTL4Compiler pipelines on iOS', 'now': 'game', 'goal': 'host', 'purpose': 'rendering', 'why': f'a setting the game was tested with on an iPhone: {DEFAULT_SOON}'}),
     ('screen_aspect', '', {'what': 'a picture of a taller screen\'s own shape (DM_SCREEN_ASPECT)', 'now': 'game', 'goal': 'game', 'purpose': 'rendering',
      'why': "the output size is the host's, but the stubs that follow it (projections, layout panes, screen copies) are this build's code"}),
@@ -212,11 +200,8 @@ def host_rows(builds):   # {build ID: [(file, line, what)]}: rows and checks of 
             if m: table = m.group(1)
             if line.lstrip().startswith('}'): table = None
             for m in re.finditer(r'"([0-9a-f]{32})"', line):
-                strings = re.findall(r'"([^"]*)"', line)
                 what = TABLES.get(table, table) if table else 'build check'
-                label = strings[1] if table == 'k_locks' and len(strings) > 1 else ''
-                if label: what = f'{what}: {label}'
-                e = classify(HOST_BINDING, table or '', label, m.group(1))
+                e = classify(HOST_BINDING, table or '', '', m.group(1))
                 if e is None: raise SystemExit(f'{rel(p)}:{n}: a build-keyed host row docs_patches.py HOST_BINDING does not classify')
                 out.setdefault(m.group(1), []).append((p, n, what if m.group(1) in builds else f'{what} (a build no profile registers)', e))
     return out
@@ -415,7 +400,7 @@ def page():
         sdk_lines.append(f'- **sdk** {short(bid)} ({link(SDK, lineno(sdk_text, repr(bid)))}): ' + (', '.join(shipped) if shipped else 'no profile registers this build: see the comment above it'))
         for off, ob, nb, why in cuts: sdk_lines.append(f'  - cut `+{off:#x}`: {why}')
     rule_lines, comment = [], ''
-    sdk_kinds = {'node': 'node area 1 GB → 62 MB', 'align': 'regions of 4 MB and more aligned to 2 MB, as SDK 20', 'vamm': sdk.old_vamm}
+    sdk_kinds = {'node': 'node area 1 GB → 62 MB', 'align': 'regions of 4 MB and more aligned to 2 MB, as SDK 20', 'vamm': sdk.old_vamm, 'place': 'the lowest hole that fits, with no guard between regions'}
     block = sdk_text[sdk_text.find("MATCH_CUTS = {'sdk'"):]
     for line in block.split('\n')[1:]:
         s = line.strip()
@@ -472,7 +457,7 @@ def page():
          *[f'- **{arrow(e)}**, {e["purpose"]}, {status(e)}, {checked(e)}: {e["what"]}. {reason(e)}' for e in sdk_bind], '',
          *sdk_lines, '',
          '### SDK-wide function-matched rules', '',
-         'Applied to the `sdk` of any build without CUTS, located structurally (`node`, `align`) or by function fingerprint (`Older VammManager`, [function-matched cuts](../reference/rewriter.md#function-matched-cuts-for-unregistered-builds)):', '',
+         'Applied to the `sdk` of any build without CUTS, located structurally (`node`, `align`), by reviewed loop bytes (`place`, `alias_only`), or by function fingerprint (`Older VammManager`, [function-matched cuts](../reference/rewriter.md#function-matched-cuts-for-unregistered-builds)):', '',
          *rule_lines, '',
          *(['## Engine-wide rules', '',
             f'Applied automatically across every game\'s `main` module ({link(ENGINE)}, classified by `dm/tools/patch_classify.py` as `engine`-bound):', '',

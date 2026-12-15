@@ -122,18 +122,13 @@ static void build_symhash(module_t *m) {
         }
     }
 }
-static unsigned long g_symchk_n, g_symchk_bad;
 static const Elf64_Sym *module_find_sym(module_t *m, const char *name) {
     if (!m->symh) return module_sym_linear(m, name);
-    const Elf64_Sym *r = NULL;
     for (unsigned j = sym_hash(name) & m->symh_mask; m->symh[j]; j = (j + 1) & m->symh_mask) {
         const Elf64_Sym *s = &m->symtab[m->symh[j]];
-        if (!strcmp(m->strtab + s->st_name, name)) { r = s; break; }
+        if (!strcmp(m->strtab + s->st_name, name)) return s;
     }
-    static int chk = -1; if (chk < 0) chk = getenv("DM_SYMCHECK") != NULL;
-    if (chk) { const Elf64_Sym *l = module_sym_linear(m, name); g_symchk_n++;
-               if (l != r) { g_symchk_bad++; LOG("[RED] DM_SYMCHECK: %s in %s hash %p ≠ linear %p", name, m->name, (const void *)r, (const void *)l); } }
-    return r;
+    return NULL;
 }
 static const Elf32_Sym *module_find_sym32(module_t *m, const char *name) {
     if (!m->symh) return NULL;
@@ -522,13 +517,22 @@ static void *force_lookup(const char *name) {
     }
     return NULL;
 }
-// Generic host: the list serves several games, so entries a game does not reference are only noted; with DM_FORCE_STRICT=1 it still fails loudly (for checking a mistyped list)
+// nn::ro::LookupSymbol must give guest callers the same replacement as a named relocation.
+// Require a loaded definition first: games probe for optional SDK exports. Host code uses
+// guest_sym to call the original. force_lookup updates hit counts and can resolve a guest alias.
+void *guest_lookup_symbol(const char *name) {
+    pthread_rwlock_wrlock(&g_modules_mu);
+    void *p = loaded_sym(name);
+    void *forced = p ? force_lookup(name) : NULL;
+    pthread_rwlock_unlock(&g_modules_mu);
+    return forced ? forced : p;
+}
+// Generic host: the list serves several games, so entries a game does not reference are only noted under DM_IMPORTS=1
 static void force_check(void) {
-    unsigned unused = 0, disabled = 0; int strict = getenv("DM_FORCE_STRICT") != NULL;
+    unsigned unused = 0, disabled = 0;
     for (unsigned i = 0; i < g_nforce; i++)
         if (g_force_hits[i] == k_force_disabled) disabled++;
-        else if (!g_force_hits[i]) { if (strict || g_flag.imports) LOG("forced takeover entry with no reference at all: %s", g_force[i].name); unused++; }
-    if (unused && strict) die("forced takeover list is wrong");
+        else if (!g_force_hits[i]) { if (g_flag.imports) LOG("forced takeover entry with no reference at all: %s", g_force[i].name); unused++; }
     LOG("force: %u entries hit, %u not referenced by this game", g_nforce - unused - disabled, unused);
 }
 
@@ -578,6 +582,9 @@ static void read_layout(module_t *m, const char *dir) {
         else if (!strcmp(key, "FRAME_STEP_VARIABLE")) m->fstep_variable = v == 1;
         else if (!strcmp(key, "UE_MALLOC_VT")) m->ue_malloc_vt = v;
         else if (!strcmp(key, "UE_MALLOC_SLOT")) m->ue_malloc_slot = (unsigned)v;
+        else if (!strcmp(key, "UE_MALLOC_OBJ")) m->ue_malloc_obj = v;
+        else if (!strcmp(key, "UE_MALLOC_CUT")) m->ue_malloc_cut = v;
+        else if (!strcmp(key, "UE_MALLOC_CUT_INSN")) m->ue_malloc_cut_insn = (uint32_t)v;
         else if (!strcmp(key, "FPS_TARGET_PTR")) m->fps_target_ptr = v;
         else if (!strcmp(key, "LANOIRE_RENDER_SKIP")) m->lanoire_render_skip = v;
         else if (!strcmp(key, "FPS_TARGET_FIELD")) m->fps_target_field = (uint32_t)v;
@@ -585,6 +592,10 @@ static void read_layout(module_t *m, const char *dir) {
         else if (!strcmp(key, "FPS_INTERVAL_U8")) m->fps_interval_u8 = v;
         else if (!strcmp(key, "FROMSOFT_FLIPPER_TABLE")) m->fromsoft_flipper_table = v;
         else if (!strcmp(key, "FROMSOFT_FLIPPER_COUNT")) m->fromsoft_flipper_count = (uint32_t)v;
+        else if (!strcmp(key, "NLG_LIMIT_MS")) m->nlg_limit_ms = v;
+        else if (!strcmp(key, "CRITERION_MODE_OFF")) m->criterion_mode_off = v;
+        else if (!strcmp(key, "CRITERION_STEP_PTR")) m->criterion_step_ptr = v;
+        else if (!strcmp(key, "CRITERION_TICKS_OFF")) m->criterion_ticks_off = (uint32_t)v;
         else if (!strcmp(key, "FPS_STARTUP_INTERVAL")) m->fps_startup_interval = v;
         else if (!strcmp(key, "FPS_CUT_MODE")) m->fps_cut_mode = v;
         else if (!strcmp(key, "LIQUID_RENDER_PERIOD")) m->liquid_render_period = v;
@@ -939,8 +950,6 @@ int nro_refused(const uint8_t sha256[32]) {
 }
 static FILE *open_nros(const char *dir) {
     char path[1024]; snprintf(path, sizeof path, "%s/nro.tsv", dir);
-    const char *off = getenv("DM_NRO");
-    if (off && !atoi(off)) { LOG("NRO: loading off (DM_NRO=0): every LoadModule fails"); return NULL; }
     return fopen(path, "r");
 }
 // Final Fantasy X/X-2 registers 1,432 NROs, exceeding the old 128-slot array before nnMain. Size both tables from the actual manifest before any module pointer escapes;
@@ -1077,53 +1086,6 @@ void nro_unload(module_t *m) {
     for (int i = 0; i < g_nmod; i++) if (g_mod[i].loaded && !g_mod[i].alone) n += rebind(&g_mod[i], m, 0);
     pthread_rwlock_unlock(&g_modules_mu);
     LOG("NRO %s unloaded: %u imports that pointed into it bound again", m->name, n);
-}
-
-// DM_LOADHASH=1 (diagnostics): after loading, output an address-independent sha256 per module, to prove that the load results of "early start / no early start" are byte-identical.
-// Module base addresses and host ASLR differ every run, and only the values of the relocation slots change with them: copy the image and, using the same relocation table, replace every slot with an address-independent token --
-// RELATIVE → (0, addend); symbol target falls in some module → (1 + module number, offset within the module); otherwise (host forced take-over / host symbol) → (name FNV, addend); all other bytes as is.
-#include <CommonCrypto/CommonDigest.h>
-void loader_hash_log(void) {
-    if (!getenv("DM_LOADHASH")) return;
-    for (int k = 0; k < g_nmod; k++) {
-        module_t *m = &g_mod[k];
-        uint8_t *cp = malloc(m->size); memcpy(cp, m->base, m->size);
-        uint64_t rela = 0, relasz = 0, jmprel = 0, pltsz = 0, relr = 0, relrsz = 0;
-        for (const Elf64_Dyn *d = m->dyn; d->d_tag; d++) switch (d->d_tag) {
-            case DT_RELA: rela = d->d_un.d_ptr; break; case DT_RELASZ: relasz = d->d_un.d_val; break;
-            case DT_JMPREL: jmprel = d->d_un.d_ptr; break; case DT_PLTRELSZ: pltsz = d->d_un.d_val; break;
-            case DT_RELR: relr = d->d_un.d_ptr; break; case DT_RELRSZ: relrsz = d->d_un.d_val; break;
-        }
-        // DT_RELR slots: subtracting the base makes them address-independent (done on the copy, reusing relr_apply's walk)
-        if (relr) { uint8_t *b = m->base; m->base = cp; relr_apply(m, relr, relrsz, -(uint64_t)b); m->base = b; }
-        const Elf64_Rela *tabs[2] = {(const Elf64_Rela *)(m->base + rela), (const Elf64_Rela *)(m->base + jmprel)};
-        uint64_t sizes[2] = {relasz, pltsz}; unsigned nslot = 0;
-        for (int t = 0; t < 2; t++)
-            for (uint64_t i = 0; i < sizes[t] / sizeof(Elf64_Rela); i++) {
-                const Elf64_Rela *r = &tabs[t][i]; uint64_t tok[1] = {0};
-                if (ELF64_R_TYPE(r->r_info) != R_AARCH64_RELATIVE) {
-                    uint64_t v = *(const uint64_t *)(m->base + r->r_offset); int hit = 0;
-                    for (int j = 0; j < g_nmod; j++) if (v >= (uint64_t)g_mod[j].base && v < (uint64_t)g_mod[j].base + g_mod[j].size) { tok[0] = 1 + j; hit = 1; break; }
-                    if (!hit) { const char *nm = m->strtab + m->symtab[ELF64_R_SYM(r->r_info)].st_name; uint64_t h = 0xcbf29ce484222325ull;
-                                for (; *nm; nm++) h = (h ^ (uint8_t)*nm) * 0x100000001b3ull; tok[0] = h | 1ull << 63; }
-                }
-                memcpy(cp + r->r_offset, &tok[0], 8);                // The 8 slot bytes are replaced by the token head; the token tail is appended below in slot order
-                nslot++;
-            }
-        CC_SHA256_CTX c; CC_SHA256_Init(&c); CC_SHA256_Update(&c, cp, (CC_LONG)m->size);
-        for (int t = 0; t < 2; t++)                                // Token tails (addend / offset) are appended in slot order, and together with the slot head uniquely determine the slot value
-            for (uint64_t i = 0; i < sizes[t] / sizeof(Elf64_Rela); i++) {
-                const Elf64_Rela *r = &tabs[t][i]; uint64_t tail = (uint64_t)r->r_addend;
-                if (ELF64_R_TYPE(r->r_info) != R_AARCH64_RELATIVE) {
-                    uint64_t v = *(const uint64_t *)(m->base + r->r_offset);
-                    for (int j = 0; j < g_nmod; j++) if (v >= (uint64_t)g_mod[j].base && v < (uint64_t)g_mod[j].base + g_mod[j].size) { tail = v - (uint64_t)g_mod[j].base; break; }
-                }
-                CC_SHA256_Update(&c, &tail, 8);
-            }
-        uint8_t d[32]; CC_SHA256_Final(d, &c); free(cp);
-        char hx[65]; for (int i = 0; i < 32; i++) sprintf(hx + 2 * i, "%02x", d[i]);
-        LOG("DM_LOADHASH %s size %#zx relocation slots %u sha256 %s", m->name, m->size, nslot, hx);
-    }
 }
 
 // ---- A served nn::jit image (hle_jit.c, dm/tools/jit_capture.py) ----
@@ -1552,7 +1514,6 @@ void load_modules(const char *dir, const char **names, int n) {
     force_check();
     preload_nros(dir, nros);   // mapped now, relocated when the game loads them (hle_ro.c)
     { void hlecount_seal(void); hlecount_seal(); }   // DM_HLECOUNT: relocation done, seal the counting stub pages as read-only executable
-    if (getenv("DM_SYMCHECK")) LOG("DM_SYMCHECK: %lu symbol lookups at load time, hash and linear disagree %lu", g_symchk_n, g_symchk_bad);
     if (g_flag.bootprof) LOG("① breakdown: mapping (read + copy + seal pages) %.1f ms, dynamic section parsing %.1f ms, gate registration %.1f ms, relocation + forced takeover %.1f ms, total %.1f ms",
                              tm / 1e6, tp / 1e6, tg / 1e6, tr / 1e6, (now_ns() - t0) / 1e6);
 }

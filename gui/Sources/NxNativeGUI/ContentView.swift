@@ -10,7 +10,7 @@ struct ContentView: View {
     @State private var showMoreBuildOptions = false
     @State private var showBuildLogs = false
     @State private var isDropTargeted = false
-    @State private var gameToClean: GameBundle?
+    @State private var cleanConfirmation: (game: GameBundle, target: CleanableBuildTarget)?
     @State private var gameToTrash: GameBundle?
     @State private var missingSourceGame: (game: GameBundle, path: String)?
     @State private var rebuildBatchReport: RebuildBatchReport?
@@ -156,16 +156,18 @@ struct ContentView: View {
         } message: {
             Text(state.cleanMessage ?? "")
         }
-        .confirmationDialog("Delete the build folder of \(gameToClean?.name ?? "")?", isPresented: Binding(
-            get: { gameToClean != nil },
-            set: { if !$0 { gameToClean = nil } }
+        .confirmationDialog("Delete the build folder of \(cleanConfirmation?.game.name ?? "")?", isPresented: Binding(
+            get: { cleanConfirmation != nil },
+            set: { if !$0 { cleanConfirmation = nil } }
         ), titleVisibility: .visible) {
             Button("Delete Build Folder", role: .destructive) {
-                if let game = gameToClean { state.cleanBuildFolder(titleID: game.titleID, name: game.name) }
-                gameToClean = nil
+                if let item = cleanConfirmation {
+                    state.cleanBuildFolder(titleID: item.game.titleID, name: item.game.name, expectedTarget: item.target)
+                }
+                cleanConfirmation = nil
             }
         } message: {
-            Text("\(gameToClean.flatMap { state.cleanableBuildFolder(for: $0)?.path } ?? "")\n\nThe app keeps working. The next build or Rebuild makes the folder again, from extraction on, so it takes longer.")
+            Text("\(cleanConfirmation?.target.folder.path ?? "")\n\nThe app keeps working. The next build or Rebuild makes the folder again, from extraction on, so it takes longer.")
         }
         .confirmationDialog("Move \(gameToTrash?.name ?? "") to Trash?", isPresented: Binding(
             get: { gameToTrash != nil },
@@ -796,6 +798,7 @@ struct ContentView: View {
                             game: game,
                             iconRevision: state.iconRevisions[game.id] ?? 0,
                             isRunning: state.runningGameIDs.contains(game.id),
+                            isStopping: state.stoppingGameIDs.contains(game.id),
                             isRebuilding: rebuilding,
                             isChangingIcon: changingIcon,
                             freshness: state.freshness[game.id],
@@ -817,7 +820,11 @@ struct ContentView: View {
                                 }
                             },
                             onReveal: { NSWorkspace.shared.activateFileViewerSelecting([game.appURL]) },
-                            onClean: { gameToClean = game },
+                            onClean: {
+                                if let target = state.cleanableBuildTarget(for: game) {
+                                    cleanConfirmation = (game, target)
+                                }
+                            },
                             onRebuild: { handleRebuild(game) },
                             onRemoveFromLibrary: { state.removePinnedApp(game) },
                             onTrash: { gameToTrash = game }
@@ -1007,6 +1014,7 @@ private struct SimpleGameCard: View {
     let game: GameBundle
     let iconRevision: Int
     let isRunning: Bool
+    let isStopping: Bool
     let isRebuilding: Bool
     let isChangingIcon: Bool
     let freshness: AppFreshness?
@@ -1054,12 +1062,12 @@ private struct SimpleGameCard: View {
 
                 HStack(spacing: 4) {
                     if isRunning {
-                        Text("Running")
+                        Text(isStopping ? "Stopping…" : "Running")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(.green, in: Capsule())
+                            .background(isStopping ? .orange : .green, in: Capsule())
                     }
                     Text(game.isSwitch2 ? "SW2" : "SW1")
                         .font(.caption2.weight(.semibold))
@@ -1086,7 +1094,7 @@ private struct SimpleGameCard: View {
             HStack(spacing: 6) {
                 if isRunning {
                     Button(role: .destructive, action: onStop) {
-                        Label("Stop", systemImage: "stop.fill").frame(maxWidth: .infinity)
+                        Label(isStopping ? "Force Stop" : "Stop", systemImage: "stop.fill").frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
@@ -1121,7 +1129,7 @@ private struct SimpleGameCard: View {
         .onTapGesture(count: 1) { onConfigure() }
         .contextMenu {
             Button("Play", action: onPlay).disabled(isRunning || isRebuilding || isChangingIcon)
-            if isRunning { Button("Stop", role: .destructive, action: onStop) }
+            if isRunning { Button(isStopping ? "Force Stop" : "Stop", role: .destructive, action: onStop) }
             Divider()
             Button("Settings, Cheats & Logs", action: onConfigure)
             Button(isChangingIcon ? "Changing Icon…" : "Change Icon…", action: onChangeIcon)

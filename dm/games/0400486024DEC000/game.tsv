@@ -30,7 +30,6 @@ zip_store	.zs:.bwav:.webm:.metallib
 # 256 MiB in front + 8 GiB heap + 256 MiB stacks + 8 GiB alias region. At 4 GiB the Chamber of Sages transition runs out of room for a 50.03 MiB address region (#3103).
 mem_reserve	0x420000000
 mem_alias	0x200000000
-mem_map_limit	on
 mem_stack	0x10000000
 app_pool	0x240000000
 sys_resource	0x3000000
@@ -45,6 +44,5 @@ shader_note	Ocarina of Time shaders
 fps_target	60
 
 # ---- Graphics ----
-draw_barriers	game
 # As Tears of the Kingdom: the terrain's height, blend and hole maps are written by the CPU into textures after they are created. Without tex_dirty_upload they stay zero: holes in the ground and the wrong materials
 tex_dirty_upload	on
