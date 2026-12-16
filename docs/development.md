@@ -174,8 +174,8 @@ The texture format test (`t_fmt_mtl`) creates Metal textures and stays local.
 All five macOS jobs, including the sanitizer job, run with the toolchain the
 project supports: Xcode 27.2 on GitHub's `xcode-27` image, named by path in
 `DEVELOPER_DIR` so a new default Xcode on the image does not change CI. The
-build check first compares the image's Metal compiler strictly with `dmsh_chain.lock`
-(`own_compilers.py --check-metal --strict`), and `dm/tools/tests/test_ci_toolchain.py`
+build check first checks the image's Metal compiler against the minimum and
+recommended lock (`own_compilers.py --check-metal`), and `dm/tools/tests/test_ci_toolchain.py`
 keeps the workflow, the image, README and the NSP script naming the same
 recommended and minimum Xcode: raising the toolchain changes them together.
 
@@ -601,6 +601,8 @@ Limits: the replay matches the recording read for read only while the game's rea
 Frame totals, spans, and upload GPU totals omit completion feedback with missing, non-finite, reversed or future timestamps; those completions still retire normally. A frame can therefore have a partial total when some feedback is invalid. This avoids [corrupt GPU timings](reference/frame-rate.md#invalid-gpu-completion-times-inflate-frame-diagnostics) and does not resolve the GPU fault that produced them.
 
 The benchmark gives each frame's GPU time; these switches split it by pass, on the Mac or on an iPhone (`Documents/env.txt`), and are off by default: `DM_NVN_GPUPROF=every:<n>` (each encoder's GPU time and attachment traffic in one frame of every n), `DM_NVN_PASSDUMP=every:<n>`, `DM_AB=<frames>` (switches set to `ab` alternate in phases of one run) and `DM_GPU_CAPTURE` (Metal GPU traces for Xcode, written to `DM_GPU_CAPTURE_DIR`, by default `gpu_captures/` in the working directory, which keeps the newest `DM_GPU_CAPTURE_KEEP`; an IPA built with `DM_METAL_CAPTURE=1`, or `MTL_CAPTURE_ENABLED=1` on the Mac). `dm/tools/gpuprof.py` reads their log lines. How to use them: [05, GPU time on the device](agents/05-debugging.md#gpu-time-on-the-device).
+
+In a captured frame, each guest shader's Metal library (NVN games; the GL and Vulkan layers already name each Metal function after its guest shader key) is labelled with its filename stem (`<16-hex key>_b`, `_bp`, `_bv`, `_bx`, `_bf`, `<vs>_<gs>_m3`, or `rt_library*_b`), so the capture's library list shows which guest shader a pipeline runs: `gpudebug` shows it, and Xcode's Metal debugger reads the same `MTLLibrary.label`.
 
 ### Frame capture and replay
 

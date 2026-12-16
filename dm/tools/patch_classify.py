@@ -273,8 +273,8 @@ def _inferred_rule_purposes(table, rule, eff):
             out.add('frame rate')
     if table == 'MATCH_FRAME_STEP' and not (
             eff and not eff['step_max']
-            and ((eff['render_scale'] and not eff['capabilities']) or set(eff['capabilities']) == {'SCREEN_ASPECT'})):
-        # Pure render-scale / screen-aspect stubs (e.g. Hades II, ACNH) have purpose='rendering'; frame-ratio/step stubs are 'frame rate'.
+            and eff['render_scale'] and not eff['capabilities']):
+        # Pure render-scale stubs (e.g. Hades II) have purpose='rendering'; frame-ratio/step stubs are 'frame rate'.
         if eff and any('frame' in why.lower() or 'step' in why.lower() or 'interval' in why.lower() for _, why in eff['sites']):
             out.add('frame rate')
     return out
@@ -481,11 +481,10 @@ def audit_module(mod, *, source_kind, label, engine_exported=()):
     # 4. Build-bound tables without any MATCH_* fallback must have a now='build' BINDING entry.
     if fixed_tables and not match_tables and 'build' not in now_values:
         errors.append(f'{label}: has build-bound tables ({", ".join(sorted(fixed_tables))}) without a now=build BINDING entry')
-    # 5. Coexisting FRAME_STEP + MATCH_FRAME_STEP or STUBS + MATCH_STUBS means an unmatched build remains build-bound.
-    if 'FRAME_STEP' in fixed_tables and 'MATCH_FRAME_STEP' in match_tables and 'build' not in now_values:
-        errors.append(f'{label}: has both FRAME_STEP and MATCH_FRAME_STEP without a now=build BINDING entry')
-    if 'STUBS' in fixed_tables and 'MATCH_STUBS' in match_tables and 'build' not in now_values:
-        errors.append(f'{label}: has both STUBS and MATCH_STUBS without a now=build BINDING entry')
+    # 5. Coexisting fixed + matched tables of the same kind mean a build remains build-bound.
+    for fixed_tbl, match_tbl in (('CUTS', 'MATCH_CUTS'), ('FRAME_STEP', 'MATCH_FRAME_STEP'), ('STUBS', 'MATCH_STUBS')):
+        if fixed_tbl in fixed_tables and match_tbl in match_tables and 'build' not in now_values:
+            errors.append(f'{label}: has both {fixed_tbl} and {match_tbl} without a now=build BINDING entry')
     # 6. Structural purpose constraints must be reflected in BINDING.
     for item in (*rules, *fixed):
         for p in item['inferred_purposes']:

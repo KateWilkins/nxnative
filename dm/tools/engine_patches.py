@@ -9,7 +9,7 @@ import struct
 import nso_asm
 from loader_census import adrp, got_values, ldr64
 from monolith_fps import locate_interval_setter
-from nso_match import Function, MatchError
+from nso_match import Function, MatchError, _signed, adrp_add_target
 
 
 def check_redengine_va_reserve(module, start):
@@ -541,21 +541,147 @@ peace_walker_render_thread_sync_binding = [{
     'why': "two data races in the game's own render-thread handshake (premature SignalEvent before set_resolve and unwaited startup kick leaving the done event stale), not a host or SDK bug; structurally located across updates and SKUs",
 }]
 
+def _find_peace_walker_vblank_setter(module):
+    """Locate Peace Walker's unique VBlank mode setter (`mode in 0..3 -> store mode + 1`)."""
+    words = module.text
+    setters = []
+    for start, end in sorted(module.functions.items()):
+        if not (0x40 <= end - start <= 0x100):
+            continue
+        lo, hi = start // 4, end // 4
+        matched = False
+        for i in range(lo, hi):
+            if words[i] != 0x71000c1f:  # cmp w0, #3
+                continue
+            bhi_idx = skip_idx = None
+            for j in range(i + 1, min(i + 5, hi)):
+                w = words[j]
+                if (w & 0xff00001f) == 0x54000008:  # b.hi
+                    tgt = j * 4 + _signed((w >> 5) & 0x7ffff, 19) * 4
+                    if start < tgt < end and tgt > j * 4:
+                        bhi_idx, skip_idx = j, tgt // 4
+                    break
+                if (w & 0x7c000000) == 0x14000000 or (w & 0xfe000000) == 0x54000000 or (w & 0x7e000000) == 0x34000000:
+                    break
+            if bhi_idx is None or skip_idx is None:
+                continue
+            # Fallthrough block: `add wR, w0, #1` followed by `str wR, [xP]` where `[xP]` was also read earlier.
+            ptr_reg = None
+            for k in range(bhi_idx + 1, skip_idx - 1):
+                wk = words[k]
+                if (wk & 0xffffffe0) != 0x11000400:  # add wR, w0, #1
+                    continue
+                val_reg = wk & 31
+                if val_reg == 31:
+                    continue
+                for m in range(k + 1, min(k + 3, skip_idx)):
+                    wm = words[m]
+                    if (wm & 0xfffffc1f) == (0xb9000000 | val_reg):  # str wR, [xP]
+                        rn = (wm >> 5) & 31
+                        if rn != 31:
+                            ptr_reg = rn
+                            break
+                if ptr_reg is not None:
+                    break
+            if ptr_reg is None:
+                continue
+            has_old_load = any((words[k] & 0xffffffe0) == (0xb9400000 | (ptr_reg << 5)) for k in range(lo, bhi_idx))
+            has_after_bl = any((words[k] & 0xfc000000) == 0x94000000 for k in range(skip_idx, hi))
+            if has_old_load and has_after_bl:
+                matched = True
+                break
+        if matched:
+            setters.append(start)
+    if len(setters) != 1:
+        raise MatchError(f'expected 1 Peace Walker VBlank mode setter, found {len(setters)}')
+    return setters[0]
+
+
+def _locate_peace_walker_60_fps(module):
+    """Locate Peace Walker's ordinary-frame `csinc wOut, wSrc, wzr, ne` selector via its VBlank mode setter."""
+    setter = _find_peace_walker_vblank_setter(module)
+    words = module.text
+    callers = {}
+    for start, end in module.functions.items():
+        for idx in range(start // 4, end // 4):
+            w = words[idx]
+            if (w & 0xfc000000) == 0x94000000 and idx * 4 + _signed(w & 0x3ffffff, 26) * 4 == setter:
+                callers.setdefault(start, []).append(idx * 4)
+    multi_callers = [(s, cs) for s, cs in sorted(callers.items()) if len(cs) >= 2]
+    if len(multi_callers) != 1:
+        raise MatchError(f'expected 1 Peace Walker timing selector calling setter {setter:#x} (>=2x), found {len(multi_callers)}')
+    fn_start, call_addrs = multi_callers[0]
+    fn_end = module.functions[fn_start]
+    targets = Function(module, fn_start, []).branch_targets()
+    lo, hi = fn_start // 4, fn_end // 4
+
+    hits = []
+    for idx in range(lo, hi - 1):
+        w = words[idx]
+        if (w & 0xfffffc00) != 0x1a9f1400:  # csinc wOut, wSrc, wzr, ne
+            continue
+        out_reg, src_reg = w & 31, (w >> 5) & 31
+        if out_reg == 31 or src_reg == 31 or idx * 4 in targets:
+            continue
+        # Must be followed immediately by `tbz`/`tbnz wFlag, #0, <inside fn>` branching to the ordinary-frame path.
+        nxt = words[idx + 1]
+        if (nxt & 0xfef80000) != 0x36000000:
+            continue
+        nxt_tgt = (idx + 1) * 4 + _signed((nxt >> 5) & 0x3fff, 14) * 4
+        if not (fn_start <= nxt_tgt < fn_end):
+            continue
+        # Preceded within 4 straight-line instructions by `tst wMask, #1` and `ldr wSrc, [xPtr]` without intervening flag-setters.
+        saw_tst = saw_ldr = False
+        for k in range(idx - 1, max(lo - 1, idx - 5), -1):
+            wk = words[k]
+            if (wk & 0x7c000000) == 0x14000000 or (wk & 0xfe000000) == 0x54000000 or (wk & 0x7e000000) == 0x34000000:
+                break
+            if not saw_tst and (wk & 0xfffffc1f) == 0x7200001f and ((wk >> 5) & 31) != 31:  # tst wMask, #1
+                saw_tst = True
+            elif not saw_tst and (wk & 0x7f000000) in (0x31000000, 0x71000000, 0x2b000000, 0x6b000000, 0x72000000, 0x6a000000):
+                break
+            if not saw_ldr and (wk & 0xffc0001f) == (0xb9400000 | src_reg) and ((wk >> 5) & 31) != 31:
+                saw_ldr = True
+        if not (saw_tst and saw_ldr):
+            continue
+        # Verify every `bl setter` in this function receives `wOut` as its mode argument (`mov w0, wOut`).
+        feeds_all = True
+        mov_w0_out = 0x2a0003e0 | (out_reg << 16)
+        for ca in call_addrs:
+            cidx = ca // 4
+            fed = False
+            for k in range(cidx - 1, max(lo - 1, cidx - 5), -1):
+                wk = words[k]
+                if wk == mov_w0_out:
+                    fed = True
+                    break
+                if (wk & 0x7c000000) == 0x14000000 or (wk & 0xfe000000) == 0x54000000 or (wk & 0x7e000000) == 0x34000000:
+                    break
+                if (wk & 0x1f) == 0 and (wk & 0x3b000000) in (0x11000000, 0x2a000000, 0x39000000):
+                    break
+            if not fed:
+                feeds_all = False
+                break
+        if feeds_all:
+            hits.append((idx * 4 - fn_start, w))
+    if len(hits) != 1:
+        raise MatchError(f'expected 1 Peace Walker timing csinc site in {fn_start:#x}, found {len(hits)}')
+    delta, orig = hits[0]
+    patched = orig & ~0x400  # csinc wOut, wSrc, wzr, ne -> csel wOut, wSrc, wzr, ne
+    return fn_start, [(delta, struct.pack('<I', orig).hex(), struct.pack('<I', patched).hex(),
+                       'select one VBlank for ordinary game frames')]
+
+
 peace_walker_60_fps = {
     'name': 'Peace Walker native 60 Hz timing',
     # Mode 0 waits one display VBlank and advances the game clock by one 60 Hz tick.
-    # Use it for the ordinary frame path. Explicit scene rates still come from w8.
-    'size': 0x570,
-    'fingerprints': [
-        '2e0fa526f37d582172896856ec47952c63ff38bd8288b3864d4f7558c46f6f96',  # 1.3.0
-        '970495664cab082e26d582c9a0109642841c130e06a62b12e87a0125d93d9832',  # base
-    ],
-    'cuts': [(0xb8, '13159f1a', '13119f1a', 'select one VBlank for ordinary game frames')],  # csinc → csel w19, w8, wzr, ne
+    # Use it for the ordinary frame path. Explicit scene rates still come from wSrc.
+    'locate': _locate_peace_walker_60_fps,
 }
 
 peace_walker_60_fps_binding = [{
     'what': 'Peace Walker native 60 Hz timing', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
-    'checked': 'base and 1.3.0 timing selector disassembly and 1.3.0 stock and patched Mac campaign runs',
+    'checked': '1.0.0 (328c9fe5…) and 1.3.0 (bca1a793…) mains: structural VBlank setter + csinc selector verified byte-identical against baseline rewrite and zero false positives across 12 unrelated mains (2026-12-16); 1.3.0 stock and patched Mac campaign runs',
     'why': "Peace Walker selects its display VBlank count and simulation step together. NVN already accepts one refresh per present, and the SDK supplies each VBlank.",
 }]
 
@@ -1686,6 +1812,277 @@ def saber_visibility_barrier(ctx):
         ctx.put(call, [nso_asm.BL(call, entry)], 'Saber: ' + why)
 
 
+_unity_srp_recursive_str = b'Recursive rendering is not supported in SRP'
+
+
+def _unity_direct_calls(module, start):
+    """Return [(addr, target, kind)] for all direct b/bl instructions in unwind function `start`."""
+    end = module.functions[start]
+    words = module.text
+    out = []
+    for idx in range(start // 4, end // 4):
+        w = words[idx]
+        if (w & 0x7c000000) == 0x14000000:
+            addr = idx * 4
+            out.append((addr, addr + _signed(w & 0x3ffffff, 26) * 4, 'bl' if (w >> 31) else 'b'))
+    return out
+
+
+def _unity_direct_callers(module, target):
+    """Return [(fn_start, call_addr, kind)] for every direct b/bl to `target`."""
+    words = module.text
+    out = []
+    for fs, fe in module.functions.items():
+        for idx in range(fs // 4, fe // 4):
+            w = words[idx]
+            if (w & 0x7c000000) == 0x14000000:
+                addr = idx * 4
+                if addr + _signed(w & 0x3ffffff, 26) * 4 == target:
+                    out.append((fs, addr, 'bl' if (w >> 31) else 'b'))
+    return out
+
+
+def _unity_parse_base_wrapper(module, base, render_cameras):
+    """Verify the Unity 2019.3 render-cameras wrapper and return (render_call_off, get_manager, release_renderers)."""
+    end = module.functions[base]
+    if not (0x20 <= end - base <= 0xc0):
+        raise MatchError(f'Unity SRP wrapper {base:#x} has unexpected size {end - base:#x}')
+    bls = [(addr, tgt) for addr, tgt, kind in _unity_direct_calls(module, base) if kind == 'bl']
+    if len(bls) != 3 or bls[0][1] != render_cameras:
+        raise MatchError(f'Unity SRP wrapper {base:#x} does not have the 3 expected bl calls')
+    render_call, get_mgr_call, release_call = bls
+    words = module.text
+    # Before `bl render_cameras`, x0 must remain the caller's frame context and x1 must be saved to a callee-saved reg.
+    saved_x1 = None
+    for idx in range(base // 4, render_call[0] // 4):
+        w = words[idx]
+        if (w & 0xffe0ffe0) == 0xaa0003e0:  # mov xRd, xRm
+            rd, rm = w & 31, (w >> 16) & 31
+            if rd == 0 and rm != 0:
+                raise MatchError(f'Unity SRP wrapper {base:#x} overwrites x0 before render_cameras')
+            if rm == 1 and 19 <= rd <= 28:
+                saved_x1 = rd
+        elif (w & 0x1f) == 0 and (w & 0xffc003e0) not in (0xa90003e0, 0xa98003e0, 0xf90003e0) and (w & 0xffe00fe0) != 0xf8000fe0:
+            raise MatchError(f'Unity SRP wrapper {base:#x} clobbers x0 before render_cameras')
+    if saved_x1 is None:
+        raise MatchError(f'Unity SRP wrapper {base:#x} does not save camera-list pointer x1')
+    # Between get_manager and release_renderers: check count load `[xSavedX1, #0x10]` and `mov x2, xzr` before `bl release`.
+    lo, hi = get_mgr_call[0] // 4 + 1, release_call[0] // 4
+    has_cnt_load = any((words[i] & 0xffffffe0) == (0xf9400800 | (saved_x1 << 5)) for i in range(lo, hi))
+    has_x2_zero = any(words[i] in (0xaa1f03e2, 0xd2800002, 0x2a1f03e2, 0x52800002) for i in range(max(lo, hi - 4), hi))
+    if not (has_cnt_load and has_x2_zero):
+        raise MatchError(f'Unity SRP wrapper {base:#x} missing camera-trim loop before release_renderers')
+    return render_call[0] - base, get_mgr_call[1], release_call[1]
+
+
+def _unity_parse_cleanup_frame(module, cleanup, release_renderers):
+    """Derive (arr_off, cnt_off, free_cull_results) from Unity's cleanup_frame function."""
+    end = module.functions[cleanup]
+    words = module.text
+    lo, hi = cleanup // 4, end // 4
+    ctx_regs = {0: 0}
+    imm_vals = {}
+    loaded_ctx_offs = set()
+    hits = []
+    for idx in range(lo, hi):
+        w = words[idx]
+        if (w & 0xfffffc00) == 0xf9400000:  # ldr xRt, [xRn]
+            rt, rn = w & 31, (w >> 5) & 31
+            if rn in ctx_regs:
+                loaded_ctx_offs.add(ctx_regs[rn])
+            ctx_regs.pop(rt, None)
+            imm_vals.pop(rt, None)
+            continue
+        if (w & 0x9f000000) == 0x90000000:  # adrp xRd, page
+            rd = w & 31
+            ctx_regs.pop(rd, None)
+            imm_vals.pop(rd, None)
+            continue
+        if (w & 0xffe0ffe0) == 0xaa0003e0:  # mov xRd, xRm
+            rd, rm = w & 31, (w >> 16) & 31
+            if rd != 31:
+                if rm in ctx_regs:
+                    ctx_regs[rd] = ctx_regs[rm]
+                else:
+                    ctx_regs.pop(rd, None)
+                imm_vals.pop(rd, None)
+        elif (w & 0xff800000) == 0x52800000:  # movz wRd, #imm16{, lsl #16}
+            rd = w & 31
+            shift = ((w >> 21) & 3) * 16
+            if rd != 31:
+                imm_vals[rd] = ((w >> 5) & 0xffff) << shift
+                ctx_regs.pop(rd, None)
+        elif (w & 0xff800000) == 0x72800000:  # movk wRd, #imm16, lsl #shift
+            rd = w & 31
+            shift = ((w >> 21) & 3) * 16
+            if rd in imm_vals:
+                imm_vals[rd] = (imm_vals[rd] & ~(0xffff << shift)) | (((w >> 5) & 0xffff) << shift)
+        elif (w & 0xff20fc00) == 0x8b000000:  # add xRd, xRn, xRm (unshifted)
+            rd, rn, rm = w & 31, (w >> 5) & 31, (w >> 16) & 31
+            if rd != 31:
+                if rn in ctx_regs and rm in imm_vals:
+                    ctx_regs[rd] = ctx_regs[rn] + imm_vals[rm]
+                elif rm in ctx_regs and rn in imm_vals:
+                    ctx_regs[rd] = ctx_regs[rm] + imm_vals[rn]
+                else:
+                    ctx_regs.pop(rd, None)
+                imm_vals.pop(rd, None)
+        elif (w & 0xff800000) == 0x91000000:  # add xRd, xRn, #imm12{, lsl #12}
+            rd, rn = w & 31, (w >> 5) & 31
+            if rd != 31:
+                if rn != 31 and rn in ctx_regs:
+                    imm = ((w >> 10) & 0xfff) << (12 if (w >> 22) & 1 else 0)
+                    ctx_regs[rd] = ctx_regs[rn] + imm
+                else:
+                    ctx_regs.pop(rd, None)
+                imm_vals.pop(rd, None)
+        elif (w & 0xfc000000) == 0x94000000:  # bl
+            tgt = idx * 4 + _signed(w & 0x3ffffff, 26) * 4
+            if tgt == release_renderers:
+                for j in range(idx + 1, min(hi, idx + 8)):
+                    wj = words[j]
+                    if (wj & 0xfc000000) == 0x94000000:
+                        fcr = j * 4 + _signed(wj & 0x3ffffff, 26) * 4
+                        if fcr in module.functions and j >= lo + 2:
+                            w_arr, w_elem = words[j - 2], words[j - 1]
+                            if (w_arr & 0xfffffc00) == 0xf9400000 and (w_elem & 0xffe04c1f) == 0xf8604800:
+                                arr_ptr_reg, arr_reg = w_arr & 31, (w_arr >> 5) & 31
+                                if ((w_elem >> 5) & 31) == arr_ptr_reg and arr_reg in ctx_regs:
+                                    hits.append((ctx_regs[arr_reg], fcr))
+                        break
+                    if (wj & 0x7c000000) == 0x14000000 or (wj & 0xfe000000) == 0x54000000 or (wj & 0x7e000000) == 0x34000000:
+                        break
+            ctx_regs = {r: off for r, off in ctx_regs.items() if 19 <= r <= 28}
+            imm_vals.clear()
+
+    if len(hits) != 1:
+        raise MatchError(f'Unity cleanup_frame {cleanup:#x}: expected 1 cull-results free site, found {len(hits)}')
+    arr_off, free_cull_results = hits[0]
+    cnt_off = arr_off + 0x10
+    if cnt_off not in loaded_ctx_offs:
+        raise MatchError(f'Unity cleanup_frame {cleanup:#x}: missing results-count load at +{cnt_off:#x}')
+    page = arr_off & ~0xfff
+    if arr_off <= 0 or arr_off % 8 != 0 or page > 0xfff000 or cnt_off - page > 0x7ff8:
+        raise MatchError(f'Unity cleanup_frame {cleanup:#x}: unencodable results offsets {arr_off:#x}/{cnt_off:#x}')
+    return arr_off, cnt_off, free_cull_results
+
+
+def _unity_verify_cull_wait_chain(module, free_cull_results):
+    """Walk free_cull_results -> destroy_cull_state -> wait_for_culling and verify the fence-drain pairs."""
+    f_end = module.functions[free_cull_results]
+    if not (0x20 <= f_end - free_cull_results <= 0x100):
+        raise MatchError(f'Unity free_cull_results {free_cull_results:#x} has unexpected size {f_end - free_cull_results:#x}')
+    words = module.text
+    f_lo, f_hi = free_cull_results // 4, f_end // 4
+    if (words[f_lo] & 0xff00001f) != 0xb4000000:  # cbz x0, ret
+        raise MatchError(f'Unity free_cull_results {free_cull_results:#x} missing null guard')
+    saved = None
+    for idx in range(f_lo + 1, min(f_hi, f_lo + 8)):
+        w = words[idx]
+        if (w & 0xffe0ffe0) == 0xaa0003e0 and ((w >> 16) & 31) == 0 and 19 <= (w & 31) <= 28:
+            saved = w & 31
+            break
+    if saved is None:
+        raise MatchError(f'Unity free_cull_results {free_cull_results:#x} does not save x0')
+    mov_x0_saved = 0xaa0003e0 | (saved << 16)
+    destroy_hits = []
+    for idx in range(f_lo + 1, f_hi):
+        w = words[idx]
+        if (w & 0xfc000000) == 0x94000000 and any(words[k] == mov_x0_saved for k in range(max(f_lo, idx - 2), idx)):
+            tgt = idx * 4 + _signed(w & 0x3ffffff, 26) * 4
+            if tgt in module.functions:
+                destroy_hits.append(tgt)
+    if len(destroy_hits) != 1:
+        raise MatchError(f'Unity free_cull_results {free_cull_results:#x}: expected 1 destroy_cull_state call, found {len(destroy_hits)}')
+    destroy = destroy_hits[0]
+
+    # Inside destroy_cull_state, the first bl receives unmodified x0 and is wait_for_culling.
+    d_end = module.functions[destroy]
+    d_lo, d_hi = destroy // 4, d_end // 4
+    wait = None
+    for idx in range(d_lo, min(d_hi, d_lo + 16)):
+        w = words[idx]
+        if (w & 0xfc000000) == 0x94000000:
+            tgt = idx * 4 + _signed(w & 0x3ffffff, 26) * 4
+            if tgt in module.functions:
+                wait = tgt
+            break
+        if (w & 0xffe0ffe0) == 0xaa0003e0 and (w & 31) == 0 and ((w >> 16) & 31) != 0:
+            break
+    if wait is None:
+        raise MatchError(f'Unity destroy_cull_state {destroy:#x}: missing initial wait_for_culling call')
+
+    # Verify wait_for_culling drains >= 3 alternating (SyncFence(fence, 0), ClearFence(fence)) pairs.
+    w_bls = [(addr, tgt) for addr, tgt, kind in _unity_direct_calls(module, wait) if kind == 'bl']
+    if len(w_bls) < 6 or len(w_bls) % 2 != 0:
+        raise MatchError(f'Unity wait_for_culling {wait:#x}: expected >=3 fence-drain pairs, found {len(w_bls)} calls')
+    sync_fn, clear_fn = w_bls[0][1], w_bls[1][1]
+    if sync_fn == clear_fn:
+        raise MatchError(f'Unity wait_for_culling {wait:#x}: sync and clear callees are identical')
+    for k, (addr, tgt) in enumerate(w_bls):
+        if tgt != (sync_fn if k % 2 == 0 else clear_fn):
+            raise MatchError(f'Unity wait_for_culling {wait:#x}: call {k} breaks alternating sync/clear pattern')
+        if k % 2 == 0:
+            cidx = addr // 4
+            if not any(words[j] in (0x2a1f03e1, 0x52800001) for j in range(max(wait // 4, cidx - 3), cidx)):
+                raise MatchError(f'Unity wait_for_culling {wait:#x}: sync call at {addr:#x} missing w1 = 0')
+    return destroy, wait
+
+
+def _locate_unity_renderer_cleanup(module):
+    """Locate Unity 2019.3 SRP render-cameras wrapper, cleanup_frame layout, and cull-fence drain structurally."""
+    pos = module.image.find(_unity_srp_recursive_str)
+    if pos == -1 or module.image.find(_unity_srp_recursive_str, pos + 1) != -1:
+        raise MatchError('Unity SRP recursive-rendering diagnostic string not found uniquely')
+    rc_hits = []
+    for s, e in module.functions.items():
+        for a in range(s, e - 4, 4):
+            if adrp_add_target(module.image, a) == pos:
+                rc_hits.append(s)
+                break
+    if len(rc_hits) != 1:
+        raise MatchError(f'expected 1 Unity SRP render_cameras function, found {len(rc_hits)}')
+    render_cameras = rc_hits[0]
+
+    rc_callers = _unity_direct_callers(module, render_cameras)
+    if len(rc_callers) != 1 or rc_callers[0][2] != 'bl':
+        raise MatchError(f'expected 1 Unity SRP render_cameras wrapper caller, found {len(rc_callers)}')
+    base = rc_callers[0][0]
+    render_call_off, get_manager, release_renderers = _unity_parse_base_wrapper(module, base, render_cameras)
+
+    base_callers = _unity_direct_callers(module, base)
+    if not base_callers:
+        raise MatchError(f'Unity SRP wrapper {base:#x} has no callers')
+    post_callees = set()
+    for fs, call_addr, _ in base_callers:
+        for addr, tgt, kind in _unity_direct_calls(module, fs):
+            if kind == 'bl' and addr > call_addr and tgt in module.functions:
+                post_callees.add(tgt)
+    cleanup_cands = []
+    for cand in sorted(post_callees):
+        targets = {tgt for _, tgt, kind in _unity_direct_calls(module, cand) if kind == 'bl'}
+        if get_manager in targets and release_renderers in targets:
+            cleanup_cands.append(cand)
+    if len(cleanup_cands) != 1:
+        raise MatchError(f'expected 1 Unity SRP cleanup_frame callee, found {len(cleanup_cands)}')
+    cleanup_frame = cleanup_cands[0]
+
+    arr_off, cnt_off, free_cull_results = _unity_parse_cleanup_frame(module, cleanup_frame, release_renderers)
+    destroy_cull_state, wait_for_culling = _unity_verify_cull_wait_chain(module, free_cull_results)
+    return (
+        base,
+        {'render_call_off': render_call_off, 'arr_off': arr_off, 'cnt_off': cnt_off},
+        {
+            'render cameras': render_cameras,
+            'release renderers': release_renderers,
+            'cleanup frame': cleanup_frame,
+            'free cull results': free_cull_results,
+            'destroy cull state': destroy_cull_state,
+            'wait for culling': wait_for_culling,
+        },
+    )
+
+
 def unity_wait_before_renderer_release(ctx):
     render = ctx.others['render cameras']
     release = ctx.others['release renderers']
@@ -1696,22 +2093,23 @@ def unity_wait_before_renderer_release(ctx):
     if None in (render, release, cleanup, free_results, destroy, wait):
         return
 
-    site = ctx.base + 0x14
-    ctx.site(cleanup + 0x2c, '082780522800a0727402088b082980522800a0727602088bc80240f9')
-    for call, target in ((site, render), (ctx.base + 0x40, release), (cleanup + 0x7c, free_results),
-                         (free_results + 0x5c, destroy), (destroy + 0x1c, wait)):
-        ctx.site(call, nso_asm.BL(call, target).to_bytes(4, 'little').hex())
+    f = getattr(ctx, 'found', None) or {'render_call_off': 0x14, 'arr_off': 0x10138, 'cnt_off': 0x10148}
+    site = ctx.base + f['render_call_off']
+    arr_off, cnt_off = f['arr_off'], f['cnt_off']
+    page = arr_off & ~0xfff
+    arr_lo, cnt_lo = arr_off - page, cnt_off - page
+    ctx.site(site, nso_asm.BL(site, render).to_bytes(4, 'little').hex())
 
     # Rendering queues culling jobs in this frame context. Drain the whole
     # results array before the first camera trim can release their renderers.
     entry = ctx.here()
     ctx.emit(nso_asm.STP_PRE(21, 30, 31, -32))
     ctx.emit(nso_asm.STP(22, 23, 31, 16))
-    ctx.emit(nso_asm.ADDI(21, 0, 0x10, sh=1))  # frame context + 0x10000
+    ctx.emit(nso_asm.ADDI(21, 0, page >> 12, sh=1))  # frame context + page
     ctx.emit(nso_asm.BL(ctx.here(), render))
-    ctx.emit(nso_asm.LDRX(22, 21, 0x138 // 8))  # results array
-    ctx.emit(nso_asm.LDRX(23, 21, 0x148 // 8))  # results count
-    ctx.emit(nso_asm.MOVX(21, 0))              # preserve render call's return value
+    ctx.emit(nso_asm.LDRX(22, 21, arr_lo // 8))      # results array
+    ctx.emit(nso_asm.LDRX(23, 21, cnt_lo // 8))      # results count
+    ctx.emit(nso_asm.MOVX(21, 0))                    # preserve render call's return value
     loop = ctx.here()
     ctx.emit(nso_asm.CMPR(23, 31))
     ctx.emit(nso_asm.BEQ(ctx.here(), ctx.here() + 0x18))  # skip the five loop-body instructions
@@ -1728,21 +2126,184 @@ def unity_wait_before_renderer_release(ctx):
 
 
 # HAL Laboratory's Basil engine (Kirby and the Forgotten Land, Kirby's Dream
-# Buffet): Scn.Step.Modules.Initialize queues InitializeBaseSystem,
-# InitializeInfo and InitializeDecor in one parallel batch. InitializeInfo
-# dereferences managers that InitializeBaseSystem creates (_sfxManager,
-# GamePauseManager, etc.) without a barrier. Wrap Parallel.Manager.Add so that
-# adding Scn.Step.Modules.InitializeBaseSystem immediately drains the queue via
-# ExecuteAndWait before the caller queues Info and Decor (which still run in
-# parallel). Complete-function fingerprints locate Add, ExecuteAndWait and the
-# task runner that proves the instance/type-name layout.
-def _hal_basil_initialize_base_system(ctx, args_offset, execute_prologue):
+# Buffet, Kirby's Return to Dream Land Deluxe): Scn.Step.Modules.Initialize
+# queues InitializeBaseSystem, InitializeInfo and InitializeDecor in one
+# parallel batch. InitializeInfo dereferences managers that InitializeBaseSystem
+# creates (_sfxManager, GamePauseManager, etc.) without a barrier. Wrap
+# Parallel.Manager.Add so that adding Scn.Step.Modules.InitializeBaseSystem
+# immediately drains the queue via ExecuteAndWait before the caller queues Info
+# and Decor (which still run in parallel).
+#
+# Structural anchor: locate Parallel.Manager.Add (hash 0x8d9bcd82) and
+# ExecuteAndWait (hash 0x0b8ea035) in Basil's native-method registration
+# function, derive args_offset (0x80 / 0x88 / ...) and prologues directly from
+# Add and ExecuteAndWait, follow Add's task vtable (+0x18) to the task runner,
+# and verify the runner's [instance - 8] -> [type + 8] class-name layout.
+_hal_basil_add_hash = 0x8d9bcd82
+_hal_basil_exec_hash = 0x0b8ea035
+
+
+def _hal_basil_hash_refs(module, hash_val):
+    """Return [(reg_fn, ins_addr, target_fn)] for movz/movk(hash_val) followed by adrp+add -> unwind function."""
+    lo16, hi16 = hash_val & 0xffff, (hash_val >> 16) & 0xffff
+    w_lo = 0x52800000 | (lo16 << 5)
+    w_hi = 0x72a00000 | (hi16 << 5)
+    words = module.text
+    starts = sorted(module.functions)
+    ends = [module.functions[s] for s in starts]
+    hits = []
+    for i in range(len(words) - 5):
+        if (words[i] & 0xffffffe0) != w_lo or (words[i + 1] & 0xffffffe0) != w_hi or (words[i] & 31) != (words[i + 1] & 31):
+            continue
+        pos = bisect.bisect_right(starts, i * 4) - 1
+        if pos < 0 or not (starts[pos] <= i * 4 < ends[pos]):
+            continue
+        reg_fn = starts[pos]
+        for j in range(i + 2, min(ends[pos] // 4 - 1, i + 6)):
+            tgt = adrp_add_target(module.image, j * 4)
+            if tgt is not None and tgt in module.functions:
+                hits.append((reg_fn, i * 4, tgt))
+                break
+    return hits
+
+
+def _hal_basil_parse_add(module, add_fn, relocs):
+    """Verify Parallel.Manager.Add and return (add_prologue, args_offset, task_runner)."""
+    end = module.functions[add_fn]
+    if not (0x40 <= end - add_fn <= 0x200):
+        raise MatchError(f'HAL Basil Add {add_fn:#x} has unexpected size {end - add_fn:#x}')
+    words = module.text
+    lo, hi = add_fn // 4, min(end // 4, add_fn // 4 + 24)
+    add_prologue = words[lo]
+    if (add_prologue & 0xff8003ff) != 0xd10003ff:  # sub sp, sp, #imm
+        raise MatchError(f'HAL Basil Add {add_fn:#x} prologue is not sub sp, sp, #imm')
+    # Track xA = [x0] -> xB = [xA, #args_offset] -> ldp [xB] + ldr [xB, #0x10].
+    ctx_reg = args_reg = args_offset = None
+    has_ldp = has_ldr10 = False
+    vtable_runners = []
+    for idx in range(lo + 1, hi):
+        w = words[idx]
+        if ctx_reg is None and (w & 0xffffffe0) == 0xf9400000:
+            ctx_reg = w & 31
+        elif ctx_reg is not None and args_reg is None and (w & 0xffc003e0) == (0xf9400000 | (ctx_reg << 5)):
+            off = ((w >> 10) & 0xfff) * 8
+            if 0 < off <= 0x7ff8:
+                args_reg, args_offset = w & 31, off
+        elif args_reg is not None:
+            if (w & 0xffff83e0) == (0xa9400000 | (args_reg << 5)):  # ldp xOwner, xInst, [xArgs]
+                has_ldp = True
+            elif (w & 0xffffffe0) == (0xf9400800 | (args_reg << 5)):  # ldr xMethod, [xArgs, #0x10]
+                has_ldr10 = True
+        if idx + 1 < hi:
+            vt = adrp_add_target(module.image, idx * 4)
+            if vt is not None:
+                runner = relocs.get(vt + 0x18)
+                if runner is not None and runner in module.functions:
+                    vtable_runners.append(runner)
+    if args_offset is None or not (has_ldp and has_ldr10):
+        raise MatchError(f'HAL Basil Add {add_fn:#x} missing expected VM argument-slot layout')
+    if len(set(vtable_runners)) != 1:
+        raise MatchError(f'HAL Basil Add {add_fn:#x}: expected 1 task-vtable runner, found {len(set(vtable_runners))}')
+    return add_prologue, args_offset, vtable_runners[0]
+
+
+def _hal_basil_parse_execute(module, exec_fn, expected_args_offset):
+    """Verify Parallel.Manager.ExecuteAndWait uses the same args_offset and return its first instruction."""
+    end = module.functions[exec_fn]
+    if not (0x40 <= end - exec_fn <= 0x200):
+        raise MatchError(f'HAL Basil ExecuteAndWait {exec_fn:#x} has unexpected size {end - exec_fn:#x}')
+    words = module.text
+    lo, hi = exec_fn // 4, min(end // 4, exec_fn // 4 + 16)
+    exec_prologue = words[lo]
+    if (exec_prologue & 0xffc003e0) != 0xa98003e0 and (exec_prologue & 0xff8003ff) != 0xd10003ff:
+        raise MatchError(f'HAL Basil ExecuteAndWait {exec_fn:#x} has unexpected prologue {exec_prologue:#x}')
+    ctx_reg = args_reg = None
+    has_queue_load = False
+    for idx in range(lo + 1, hi):
+        w = words[idx]
+        if ctx_reg is None and (w & 0xffffffe0) == 0xf9400000:
+            ctx_reg = w & 31
+        elif ctx_reg is not None and args_reg is None and (w & 0xffc003e0) == (0xf9400000 | (ctx_reg << 5)):
+            if ((w >> 10) & 0xfff) * 8 != expected_args_offset:
+                raise MatchError(f'HAL Basil ExecuteAndWait {exec_fn:#x} args_offset mismatch')
+            args_reg = w & 31
+        elif args_reg is not None and (w & 0xffffffe0) == (0xf9400000 | (args_reg << 5)):  # ldr xMgr, [xArgs]
+            has_queue_load = True
+            break
+    if not has_queue_load:
+        raise MatchError(f'HAL Basil ExecuteAndWait {exec_fn:#x} missing VM queue argument load')
+    return exec_prologue
+
+
+def _hal_basil_verify_runner(module, runner_fn):
+    """Verify task runner reads [xSelf, #0x10] -> [xInst, #-8] -> [xType, #8] (class name)."""
+    end = module.functions[runner_fn]
+    words = module.text
+    lo, hi = runner_fn // 4, end // 4
+    self_reg = None
+    for idx in range(lo, min(hi, lo + 16)):
+        w = words[idx]
+        if (w & 0xffe0ffe0) == 0xaa0003e0 and ((w >> 16) & 31) == 0 and 19 <= (w & 31) <= 28:
+            self_reg = w & 31
+            break
+    if self_reg is None:
+        raise MatchError(f'HAL Basil task runner {runner_fn:#x} does not save task pointer x0')
+    for idx in range(lo, hi - 2):
+        w0, w1, w2 = words[idx], words[idx + 1], words[idx + 2]
+        # ldp xInst, xMethod, [xSelf, #0x10] OR ldr xInst, [xSelf, #0x10]
+        inst_reg = None
+        if (w0 & 0xffff83e0) == (0xa9410000 | (self_reg << 5)):
+            inst_reg = w0 & 31
+        elif (w0 & 0xffffffe0) == (0xf9400800 | (self_reg << 5)):
+            inst_reg = w0 & 31
+        if inst_reg is None or inst_reg == 31:
+            continue
+        if (w1 & 0xffffffe0) == (0xf85f8000 | (inst_reg << 5)):  # ldur xType, [xInst, #-8]
+            type_reg = w1 & 31
+            if type_reg != 31 and (w2 & 0xffffffe0) == (0xf9400400 | (type_reg << 5)):  # ldr xCls, [xType, #8]
+                return
+    raise MatchError(f'HAL Basil task runner {runner_fn:#x} missing [instance - 8] -> [type + 8] class-name load')
+
+
+def _locate_hal_basil_init(module):
+    """Locate HAL Basil's Parallel.Manager.Add, ExecuteAndWait, and task runner structurally."""
+    add_hits = _hal_basil_hash_refs(module, _hal_basil_add_hash)
+    if not add_hits:
+        raise MatchError('HAL Basil Parallel.Manager.Add hash (0x8d9bcd82) not found')
+    exec_hits = _hal_basil_hash_refs(module, _hal_basil_exec_hash)
+    if not exec_hits:
+        raise MatchError('HAL Basil Parallel.Manager.ExecuteAndWait hash (0x0b8ea035) not found')
+    pairs = []
+    for reg_a, _, add_fn in add_hits:
+        for reg_e, _, exec_fn in exec_hits:
+            if reg_a == reg_e and add_fn != exec_fn:
+                pairs.append((add_fn, exec_fn))
+    pairs = sorted(set(pairs))
+    if len(pairs) != 1:
+        raise MatchError(f'expected 1 HAL Basil Add/ExecuteAndWait pair, found {len(pairs)}')
+    add_fn, exec_fn = pairs[0]
+    relocs = got_values(module.image)
+    add_prologue, args_offset, runner_fn = _hal_basil_parse_add(module, add_fn, relocs)
+    exec_prologue = _hal_basil_parse_execute(module, exec_fn, args_offset)
+    _hal_basil_verify_runner(module, runner_fn)
+    return (
+        add_fn,
+        {
+            'args_offset': args_offset,
+            'add_prologue': struct.pack('<I', add_prologue).hex(),
+            'execute_prologue': struct.pack('<I', exec_prologue).hex(),
+        },
+        {'execute and wait': exec_fn, 'task runner': runner_fn},
+    )
+
+
+def _hal_basil_initialize_base_system(ctx, args_offset, execute_prologue, add_prologue='ff0302d1'):
     """Complete BaseSystem before the caller queues dependent Info setup."""
     execute = ctx.others.get('execute and wait')
     if execute is None or ctx.others.get('task runner') is None:
         return  # The matcher already reported the missing companion; install nothing.
     add = ctx.base
-    ctx.site(add, 'ff0302d1')       # sub sp,sp,#0x80
+    ctx.site(add, add_prologue)
     ctx.site(execute, execute_prologue)
     start, words, labels = ctx.here(), [], {}
 
@@ -1779,7 +2340,7 @@ def _hal_basil_initialize_base_system(ctx, args_offset, execute_prologue):
     label('return')
     words.extend((nso_asm.LDP_POST(29, 30, 31, 0x20), 0xd65f03c0))
     label('original')
-    words.append(0xd10203ff)  # original sub sp,sp,#0x80
+    words.append(int.from_bytes(bytes.fromhex(add_prologue), 'little'))  # original sub sp,sp,#imm
     words.append(lambda pc: nso_asm.B(pc, add + 4))
     for name, value in [('method', b'InitializeBaseSystem\0'), ('class', b'Scn.Step.Modules\0')]:
         label(name)
@@ -1788,6 +2349,11 @@ def _hal_basil_initialize_base_system(ctx, args_offset, execute_prologue):
     for word in words:
         ctx.emit(word(ctx.here()) if callable(word) else word)
     ctx.put(add, [nso_asm.B(add, start)], 'HAL Basil: complete Modules.InitializeBaseSystem before Info/Decor are added')
+
+
+def hal_basil_initialize_base_system(ctx):
+    f = getattr(ctx, 'found', None) or {'args_offset': 0x80, 'add_prologue': 'ff0302d1', 'execute_prologue': 'f657bda9'}
+    _hal_basil_initialize_base_system(ctx, f['args_offset'], f['execute_prologue'], f.get('add_prologue', 'ff0302d1'))
 
 
 def hal_basil_initialize_base_system_80(ctx):
@@ -1849,13 +2415,156 @@ def ktgl_batch_inflate_tasks(ctx):
     ctx.put(next_site, [nso_asm.B(next_site, next_stub)], 'KTGL: loop remaining 16 KiB chunks after draining CInflateTask batch')
 
 
+def _locate_gsys_model_cmd_pool(module):
+    """Locate gsys::ModelResource::create's command-pool allocation and agl::GPUMemMgr::alloc structurally."""
+    ws = module.text
+    starts = sorted(module.functions)
+
+    def fn_of(pc):
+        i = bisect.bisect_right(starts, pc) - 1
+        if i >= 0 and starts[i] <= pc < module.functions[starts[i]]:
+            return starts[i]
+        return None
+
+    def parse_alloc_impl(fn_s):
+        fn_e = module.functions[fn_s]
+        if fn_e - fn_s > 0x100:
+            return None
+        fws = ws[fn_s // 4:fn_e // 4]
+        if not any((u & 0xffffffe0) == 0x3940a000 for u in fws):   # ldrb w*, [x0, #0x28]
+            return None
+        if 0x7900541f not in fws or 0xf900181f not in fws:        # strh wzr, [x0, #0x2a]; str xzr, [x0, #0x30]
+            return None
+        adrps, got_pair, mgr_alloc = {}, None, None
+        for idx, u in enumerate(fws):
+            pc = fn_s + idx * 4
+            p = adrp(u, pc)
+            if p is not None:
+                adrps[p[0]] = pc
+                continue
+            ld = ldr64(u)
+            if got_pair is None and ld is not None and ld[1] in adrps:
+                got_pair = (adrps.pop(ld[1]) - fn_s, pc - fn_s, ld[0])
+            elif (t2 := _bl_target(u, pc)) is not None and t2 in module.functions:
+                mgr_alloc = t2
+        if got_pair is None or mgr_alloc is None:
+            return None
+        if not any(u == (0xf9400000 | (got_pair[2] << 5)) for u in fws[got_pair[1] // 4 + 1:]):   # ldr x0, [xG]
+            return None
+        return fn_s, got_pair[0], got_pair[1], mgr_alloc
+
+    hits = []
+    for k, w in enumerate(ws):
+        if (w & 0xfffffc00) != 0x91080c00:   # add xTmp, xSize, #0x203
+            continue
+        r_tmp, r_size = w & 31, (w >> 5) & 31
+        if r_tmp == 31 or r_size == 31 or r_tmp == r_size:
+            continue
+        s = fn_of(k * 4)
+        if s is None:
+            continue
+        end_k = module.functions[s] // 4
+        and_k = bl_k = None
+        has_w3_4 = has_w4_1 = False
+        alloc_fn = None
+        for j in range(k + 1, min(end_k, k + 12)):
+            u = ws[j]
+            if u == (0x927ef401 | (r_tmp << 5)):   # and x1, xTmp, #~3
+                and_k = j
+            elif u in (0x52800083, 0x321e03e3):    # mov w3, #4
+                has_w3_4 = True
+            elif u in (0x52800024, 0x320003e4):    # mov w4, #1
+                has_w4_1 = True
+            elif (t := _bl_target(u, j * 4)) is not None:
+                bl_k, alloc_fn = j, t
+                break
+            elif _is_branch_or_ret(u):
+                break
+        if and_k is None or bl_k is None or alloc_fn is None or not (has_w3_4 and has_w4_1) or alloc_fn not in module.functions:
+            continue
+        # Confirm add xSize, xSize, #0x200 follows after bl GPUMemBlockBase::alloc.
+        if not any(ws[j] == (0x91080000 | (r_size << 5) | r_size) for j in range(bl_k + 1, min(end_k, bl_k + 28))):
+            continue
+        # Verify no branch target enters k..bl_k, stub scratch (x8, x9, x10, NZCV) is dead, and x1 survives to bl.
+        fn = Function(module, s, [])
+        targets = fn.branch_targets()
+        if any(j * 4 in targets for j in range(k + 1, bl_k + 1)):
+            continue
+        mid_bytes = bytes(module.image[(and_k + 1) * 4:bl_k * 4])
+        mid_ins = list(module.md.disasm(mid_bytes, (and_k + 1) * 4))
+        if len(mid_ins) * 4 != len(mid_bytes):
+            continue
+        scratch = {'x8', 'w8', 'x9', 'w9', 'x10', 'w10', 'nzcv'}
+        if any(({op.reg_name(r) for r in op.regs_access()[0]} & scratch)
+               or ({op.reg_name(r) for r in op.regs_access()[1]} & {'x1', 'w1'})
+               for op in mid_ins):
+            continue
+
+        impl_info = parse_alloc_impl(alloc_fn)
+        if impl_info is None and module.functions[alloc_fn] - alloc_fn <= 0xa0:
+            for p in range(alloc_fn, module.functions[alloc_fn], 4):
+                t2 = _bl_target(ws[p // 4], p)
+                if t2 is not None and t2 in module.functions:
+                    impl_info = parse_alloc_impl(t2)
+                    if impl_info is not None:
+                        break
+        if impl_info is None:
+            continue
+        alloc_impl, adrp_off, ldr_off, mgr_alloc = impl_info
+
+        # Verify GPUMemMgr::alloc layout: align4K(x3), single-block #0x108, flags_off (tbz #0 + ubfx #1,#1), min_pool_off.
+        me = module.functions[mgr_alloc]
+        mws = ws[mgr_alloc // 4:me // 4]
+        if not any((u & 0xffffffe0) == 0x913ffc60 for u in mws):   # add x*, x3, #0xfff
+            continue
+        if not any((u & 0xffffffe0) == 0x52802100 for u in mws):   # mov w*, #0x108
+            continue
+        flags_cands = set()
+        for idx in range(len(mws) - 1):
+            u, u1 = mws[idx], mws[idx + 1]
+            if (u & 0xffc00000) == 0x39400000:
+                rd, rn, off = u & 31, (u >> 5) & 31, (u >> 10) & 0xfff
+                if 19 <= rn <= 28 and u1 == (0x53010400 | (rd << 5) | rd):   # ubfx wR, wR, #1, #1
+                    if any((mws[j] & 0xffffffe0) == (0x39400000 | (off << 10) | (rn << 5))
+                           and any((mws[j2] & 0xfff8001f) == (0x36000000 | (mws[j] & 31))
+                                   for j2 in range(j + 1, min(len(mws), j + 4)))
+                           for j in range(idx)):
+                        flags_cands.add((rn, off))
+        if len(flags_cands) != 1:
+            continue
+        mgr_reg, flags_off = next(iter(flags_cands))
+        pool_cands = set()
+        for idx, u in enumerate(mws):
+            if (u & 0xffc003e0) == (0xf9400000 | (mgr_reg << 5)):
+                rp = u & 31
+                poff = ((u >> 10) & 0xfff) * 8
+                for j in range(idx + 1, min(len(mws) - 1, idx + 12)):
+                    if mws[j] == (0x913ffc00 | (rp << 5) | rp) and mws[j + 1] == (0x9274cc06 | (rp << 5)):
+                        pool_cands.add(poff)
+        if len(pool_cands) != 1:
+            continue
+        min_pool_off = next(iter(pool_cands))
+        if min_pool_off % 8 or min_pool_off >= 0x8000 or flags_off >= 0x1000:
+            continue
+        hits.append((
+            s,
+            {'site_off': and_k * 4 - s, 'src_reg': r_tmp, 'adrp_off': adrp_off,
+             'ldr_off': ldr_off, 'flags_off': flags_off, 'min_pool_off': min_pool_off},
+            {'GPUMemBlockBase::allocImpl': alloc_impl, 'GPUMemMgr::alloc': mgr_alloc},
+        ))
+
+    if len(hits) != 1:
+        raise MatchError(f'expected 1 gsys ModelResource::create cmd pool site, found {len(hits)}')
+    return hits[0]
+
+
 def gsys_model_cmd_pool_round(ctx):
     """Round gsys::ModelResource::create's one-shot command-memory pool request up to the
     backing pool size so agl::GPUMemMgr does not allocate unused sub-allocator free-list
     metadata when compact host NVN recordings are smaller than Switch NVN1 pushbuffers.
 
     agl::GPUMemMgr::createPool sizes a new pool to pool_size = max(align4K(req), min_pool_size)
-    (min_pool_size at [GPUMemMgr + 0x78], 0x4000 in Breath of the Wild) and allocates
+    (min_pool_size at [GPUMemMgr + min_pool_off], 0x4000 in Breath of the Wild) and allocates
     32 * min(pool_size >> 9, 0x80) + 0x240 bytes of sub-allocator metadata before the 4 KB-aligned
     pool whenever pool_size - req >= 0x200, against 0x260 bytes (1 node) when slack < 0x200.
     Compact host records are smaller than Switch NVN1's fixed 16-slot vertex attrib/stream writes
@@ -1869,14 +2578,16 @@ def gsys_model_cmd_pool_round(ctx):
     alloc_impl = ctx.others['GPUMemBlockBase::allocImpl']
     if alloc_impl is None or ctx.others['GPUMemMgr::alloc'] is None:
         return
-    gpumem_got = ctx.address(alloc_impl + 0x2c, alloc_impl + 0x34)
+    f = getattr(ctx, 'found', None) or {'site_off': 0xc1c, 'src_reg': 8, 'adrp_off': 0x2c, 'ldr_off': 0x34, 'flags_off': 0x80, 'min_pool_off': 0x78}
+    gpumem_got = ctx.address(alloc_impl + f['adrp_off'], alloc_impl + f['ldr_off'])
     assert gpumem_got % 8 == 0
-    site = ctx.base + 0xc1c
-    ctx.site(site, '01f57e92')  # and x1, x8, #0xfffffffffffffffc
+    site = ctx.base + f['site_off']
+    orig_word = 0x927ef401 | (f['src_reg'] << 5)   # and x1, x<src_reg>, #0xfffffffffffffffc
+    ctx.site(site, struct.pack('<I', orig_word).hex())
 
-    # x8 holds x19 + 0x203; x8, x9, x10 and NZCV are dead before bl GPUMemBlockBase::alloc at +0xc30.
+    # x8, x9, x10 and NZCV are verified dead before bl GPUMemBlockBase::alloc.
     start = ctx.here()
-    ctx.emit(0x927ef501)  # and  x1, x8, #~3 (original req_size; kept if mgr is null or single-block mode)
+    ctx.emit(orig_word)   # and  x1, x<src_reg>, #~3 (original req_size; kept if mgr is null or single-block mode)
     ctx.emit(0x913ffc28)  # add  x8, x1, #0xfff
     ctx.emit(0x9274cd08)  # and  x8, x8, #~0xfff (align4K(req_size))
     ctx.emit(nso_asm.ADRP(9, ctx.here(), gpumem_got))
@@ -1884,10 +2595,10 @@ def gsys_model_cmd_pool_round(ctx):
     ctx.emit(0xf9400129)  # ldr  x9, [x9] (agl::GPUMemMgr::sInstance)
     cbz_at = ctx.here()
     ctx.emit(0xb4000109)  # cbz  x9, done (+32)
-    ctx.emit(0x3942012a)  # ldrb w10, [x9, #0x80] (GPUMemMgr flags)
+    ctx.emit(0x3940012a | (f['flags_off'] << 10))         # ldrb w10, [x9, #flags_off] (GPUMemMgr flags)
     tbnz_at = ctx.here()
     ctx.emit(0x370000ca)  # tbnz w10, #0, done (+24: single-block pool mode uses align4K(req) + 0x108)
-    ctx.emit(0xf9403d29)  # ldr  x9, [x9, #0x78] (GPUMemMgr min_pool_size)
+    ctx.emit(0xf9400129 | ((f['min_pool_off'] // 8) << 10))  # ldr  x9, [x9, #min_pool_off] (GPUMemMgr min_pool_size)
     ctx.emit(0x913ffd29)  # add  x9, x9, #0xfff
     ctx.emit(0x9274cd29)  # and  x9, x9, #~0xfff (align4K(min_pool_size))
     ctx.emit(0xeb09011f)  # cmp  x8, x9
@@ -2011,45 +2722,34 @@ MATCH_STUBS = {'main': [
      'find': find_idtech_immediate_tick_scale, 'stub': idtech_immediate_tick_scale,
      'reviewed': [('DOOM (2016) 1.4.1', 0x1ecea00)]},
     {'name': 'gsys ModelResource command pool request rounded to backing pool size',
-     'size': 0xd6c,
-     'fingerprints': ['9dec09fa1d9b6807a6c4ea1e37e802c5bc5342a359f18543e31b9d8b909cee99'],
+     'anchor': 'gsys::ModelResource::create +0x203 align-4 command-pool alloc -> GPUMemBlockBase::allocImpl -> agl::GPUMemMgr::alloc',
+     'locate': _locate_gsys_model_cmd_pool,
      'stub': gsys_model_cmd_pool_round,
-     'others': {
-         'GPUMemBlockBase::allocImpl': {'size': 0x7c, 'fingerprints': ['2d46d09ee232269116e4c7052a7c1e6d8a7dcb74684caf7b9d17d6bd36a5586a']},
-         'GPUMemMgr::alloc': {'size': 0x2fc, 'fingerprints': ['fa7cdd275d4a39761ffee799722db81ede03e5cf5e76613cfaf1c2c0c8d2ad75']},
-     }},
+     'others': ['GPUMemBlockBase::allocImpl', 'GPUMemMgr::alloc'],
+     'reviewed': [
+         {'site_off': 0xc1c, 'src_reg': 8, 'adrp_off': 0x2c, 'ldr_off': 0x34, 'flags_off': 0x80, 'min_pool_off': 0x78},  # BotW 1.9.0
+     ]},
     {'name': 'KTGL compressed stream parallel inflate batching',
      'size': 0x3b8,
      'fingerprints': ['79a55be4347acec26cd30842488e21ede0edb52068d8f4cf06493df296c2c1dc'],
      'stub': ktgl_batch_inflate_tasks},
     {'name': 'HAL Basil BaseSystem initialization precedes Info setup',
-     'size': 224,
-     'fingerprints': ['aaf9960da3bd195612fbdff97c220b53274c9d02fbd997e51b686f27a5c5ce45'],
-     'stub': hal_basil_initialize_base_system_80,
-     'others': {
-         'execute and wait': {'size': 200, 'fingerprints': ['e8b8e3105dea93c52f04056b5225bff69087ab699767cb6b1e52a20572356408']},
-         'task runner': {'size': 312, 'fingerprints': ['73e310e7c4768c5fe396cd324cd76a1a3adf54804c9249b16e4a142b7958985a']},
-     }},
-    {'name': 'HAL Basil BaseSystem initialization precedes Info setup',
-     'size': 248,
-     'fingerprints': ['0904214804ff466cc9a0d9911656bb8888f89d08a9b5819b4709f696b8bdceca'],
-     'stub': hal_basil_initialize_base_system_88,
-     'others': {
-         'execute and wait': {'size': 208, 'fingerprints': ['436e2422d30d906519630af2c9f3da3e7019c30f23d692d5246b39d5f6217494']},
-         'task runner': {'size': 672, 'fingerprints': ['6d177ae833a2260661809aeee11c69454659857235deed9000bfc44a9ec33913']},
-     }},
+     'anchor': 'HAL Basil Parallel.Manager Add/ExecuteAndWait registration hashes and task runner',
+     'locate': _locate_hal_basil_init,
+     'stub': hal_basil_initialize_base_system,
+     'others': ['execute and wait', 'task runner'],
+     'reviewed': [
+         {'args_offset': 0x80, 'add_prologue': 'ff0302d1', 'execute_prologue': 'f657bda9'},  # Kirby and the Forgotten Land
+         {'args_offset': 0x88, 'add_prologue': 'ff0302d1', 'execute_prologue': 'fd7bbda9'},  # Kirby's Dream Buffet / RTDLD
+     ]},
     {'name': 'Unity renderer cleanup after culling',
-     'size': 0x5c,
-     'fingerprints': ['ff15e164b3e4e6ec40eec4a116e572808624e0f4dab9c1c4f8fa96a2dfcc4125'],
+     'anchor': 'Unity 2019.3 SRP render-cameras wrapper, cleanup_frame cull-results array, and fence drain',
+     'locate': _locate_unity_renderer_cleanup,
      'stub': unity_wait_before_renderer_release,
-     'others': {
-         'render cameras': {'size': 0x168, 'fingerprints': ['060a0390990d451061d151c7c8a81c3ec8bf8dde5dc45190e61d584bf3f60a2c']},
-         'release renderers': {'size': 0x100, 'fingerprints': ['9b2118ad9c15b97b9ba78124d6e1448c81707a3d30c79ef4f9ffd7ffdf779c60']},
-         'cleanup frame': {'size': 0x194, 'fingerprints': ['3c3ba482be7d019822ea0fc69572989c991e359cceb76a6dd1fa821f3eaa4d45']},
-         'free cull results': {'size': 0x80, 'fingerprints': ['251ccc2a1ff8a3b2bc3959e6eb4741447ff944c5799ea7f3f70c9936c7d430eb']},
-         'destroy cull state': {'size': 0x2f4, 'fingerprints': ['88f284a83208e67dc6d47fda9d5c82046d63023435b41372814702eda5a6488e']},
-         'wait for culling': {'size': 0x148, 'fingerprints': ['494132dfe344420be44d328e041d028a4202361c79fb5e94d5dbccc41326896d']},
-     }},
+     'others': ['render cameras', 'release renderers', 'cleanup frame', 'free cull results', 'destroy cull state', 'wait for culling'],
+     'reviewed': [
+         {'render_call_off': 0x14, 'arr_off': 0x10138, 'cnt_off': 0x10148},  # Fitness Boxing 2 1.0.0 & 1.2.0 (2019.3.2f1), Cultist Simulator (2019.3.15f1)
+     ]},
     {'name': 'Anvil indirect culling count barrier',
      'size': 0x184,
      'fingerprints': ['fcb56ad3ad144d1872e7934bae9e844c402ff0c0bd318de2829bc5bf11cfca4c'],
