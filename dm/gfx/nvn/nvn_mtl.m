@@ -20213,7 +20213,9 @@ static int warm_mp_level(void) {
 static uint64_t warm_budget_floor(uint64_t avail0, int is_ios) {
     if (!avail0) return 0;
     uint64_t floor = avail0 - avail0 / 4;   // spend at most 25% of starting headroom on upfront prewarm
-    if (is_ios) {
+    // visionOS (Vision Pro, 16 GB, ~7.9 GB per-app limit): keep the 25% budget like the 12-16 GiB iPads; the 7/8 rule
+    // below stopped the headset's prepare after ~2-5k of ~80k manifest lines. OS memory-pressure stops still apply.
+    if (is_ios && !TARGET_OS_VISION) {
         // iOS has no swap and a hard per-app jetsam ceiling: keep 7/8 of starting headroom free
         // (up to a 7 GiB gameplay reserve) so 6-8 GiB devices do not spend ~2 GiB of permanent
         // compiled-pipeline RAM before heavy area loads, while 12-16 GiB iPads still keep the 25% budget (#3561, #3625).
@@ -20225,6 +20227,10 @@ static uint64_t warm_budget_floor(uint64_t avail0, int is_ios) {
     if (avail0 > (1ull << 30) && floor < (1ull << 30)) floor = 1ull << 30;
     return floor;
 }
+#if TARGET_OS_VISION
+static _Atomic uint64_t g_warm_avail0;   // headroom when the budget began (warm_budget_begin); 0 when the budget is off
+static _Atomic int g_warm_budget_pct_max;   // highest percentage reported this run so os_proc_available_memory() bounces do not tick backwards
+#endif
 static void warm_budget_begin(int active) {
     atomic_store(&g_warm_budget_stop, 0);
     int on = active && !g_pre_tool;
@@ -20232,10 +20238,40 @@ static void warm_budget_begin(int active) {
     int lv = on ? warm_mp_level() : 0;
     atomic_store(&g_warm_mp_level, lv);
     atomic_store(&g_warm_mp0, warm_mp_count(lv));
+#if TARGET_OS_VISION
+    uint64_t avail0 = on ? warm_avail_bytes() : 0;   // starting headroom, kept for the prepare screen's memory budget percentage
+    atomic_store(&g_warm_avail0, avail0);
+    atomic_store(&g_warm_budget_pct_max, 0);
+    uint64_t floor = on ? warm_budget_floor(avail0, TARGET_OS_IPHONE) : 0;
+#else
     uint64_t floor = on ? warm_budget_floor(warm_avail_bytes(), TARGET_OS_IPHONE) : 0;
+#endif
     atomic_store(&g_warm_avail_floor, floor);
     atomic_store(&g_warm_avail_next_ns, 0);
 }
+#if TARGET_OS_VISION
+// The prepare screen's "Memory Budget X%": how much of the headroom the prewarm may spend (avail0 down to the floor) is used, 0..100;
+// -1 when no memory budget is active (the screen then shows its plain count). 100 once the budget stopped the prewarm (the floor, or OS memory pressure).
+int mtl_warm_budget_pct(void) {
+    if (!atomic_load(&g_warm_budget_active)) return -1;
+    uint64_t floor = atomic_load(&g_warm_avail_floor), avail0 = atomic_load(&g_warm_avail0);
+    if (!floor || avail0 <= floor) return -1;
+    if (atomic_load(&g_warm_budget_stop)) return 100;
+    uint64_t avail = warm_avail_bytes();
+    if (!avail) return -1;
+    int pct;
+    if (avail >= avail0) pct = 0;
+    else if (avail <= floor) pct = 100;
+    else {
+        uint64_t v = (avail0 - avail) * 100 / (avail0 - floor);
+        pct = v > 100 ? 100 : (int)v;
+    }
+    int prev = atomic_load(&g_warm_budget_pct_max);
+    if (pct > prev) atomic_store(&g_warm_budget_pct_max, pct);
+    else pct = prev;
+    return pct;
+}
+#endif
 static int warm_budget_exceeded(void) {
     if (atomic_load_explicit(&g_warm_budget_stop, memory_order_relaxed)) return 1;
     if (!atomic_load_explicit(&g_warm_budget_active, memory_order_relaxed)) return 0;
@@ -21155,7 +21191,8 @@ static void warm_prepare_run(NSArray<WarmTask *> *tasks, warm_prog_t *prog) {
         uint64_t el = bp_now() - prog->t0;
         long done = warm_prog_done(prog);
         double rest = done ? (double)el * (double)(prog->total - done) / (double)done : 1e18;
-        if (!prog->shown && el >= 500000000ull && rest >= 3e8) {
+        // visionOS: show on the first 50 ms wait tick (ProgressPanel fades in smoothly) so warm runs start near 0% instead of popping in halfway done.
+        if (!prog->shown && (TARGET_OS_VISION || (el >= 500000000ull && rest >= 3e8))) {
             prog->shown = 1;
             MLOG("pipeline prepare: %ld of %ld lines done after %.1f s, the progress screen shows", done, prog->total, el / 1e9);
         }

@@ -111,6 +111,7 @@ struct PlayWindow: View {
                     .offset(z: overlayZ - 1)
                     .allowsHitTesting(false)
                     .accessibilityIdentifier("play.progress")
+                    .transition(.opacity)
             }
             // The frame-rate counter (DM_SHOW_FPS), after the curved screen, pinned to the picture's top-left corner (fpsPlacement).
             if model.fpsShown {
@@ -174,12 +175,19 @@ struct PlayWindow: View {
             model.notePicture(width: w, height: h)
         }
         .onReceive(NotificationCenter.default.publisher(for: EngineNote.progress)) { note in
+            let next: ShaderProgress?
             if let title = note.userInfo?["title"] as? String {
                 let done = (note.userInfo?["done"] as? NSNumber)?.intValue ?? 0
                 let total = (note.userInfo?["total"] as? NSNumber)?.intValue ?? 0
-                model.noteProgress(ShaderProgress(title: title, done: done, total: total))
+                let budgetPct = (note.userInfo?["budgetPct"] as? NSNumber)?.intValue
+                next = ShaderProgress(title: title, done: done, total: total, budgetPct: budgetPct)
             } else {
-                model.noteProgress(nil)
+                next = nil
+            }
+            if (model.progress == nil) != (next == nil) {
+                withAnimation(.easeInOut(duration: 0.2)) { model.noteProgress(next) }
+            } else {
+                model.noteProgress(next)
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: EngineNote.scene)) { note in
@@ -215,7 +223,8 @@ struct ProgressPanel: View {
                 ProgressView(value: progress.fraction)
                     .tint(.white)
                     .frame(width: 280)
-                Text("\(progress.done.formatted()) of \(progress.total.formatted())")
+                Text(progress.budgetPct.map { "Memory Budget \($0)%, \(progress.done.formatted())/\(progress.total.formatted()) shaders" }
+                    ?? "\(progress.done.formatted()) of \(progress.total.formatted())")
                     .font(.system(size: 13).monospacedDigit())
                     .foregroundStyle(.white.opacity(0.72))
             }

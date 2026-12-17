@@ -33,7 +33,14 @@ struct ShaderProgress: Equatable, Sendable {
     var title: String
     var done: Int
     var total: Int
-    var fraction: Double { total > 0 ? min(max(Double(done) / Double(total), 0), 1) : 0 }
+    // The prewarm memory budget used, 0...100 (front_vision.m mtl_warm_budget_pct); nil when no memory budget is active.
+    var budgetPct: Int? = nil
+    var fraction: Double {
+        let shaders = total > 0 ? min(max(Double(done) / Double(total), 0), 1) : 0
+        // With a memory budget, the bar follows whichever is further on: a small game finishes its list, a large one stops at the budget.
+        guard let pct = budgetPct else { return shaders }
+        return max(shaders, min(max(Double(pct) / 100.0, 0), 1))
+    }
 }
 
 @MainActor

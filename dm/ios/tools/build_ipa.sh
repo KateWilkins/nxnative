@@ -212,8 +212,9 @@ if [ "$GFXAPI" = nvn ] && [ -n "$GPUS" ] && [ "$GPUS" != none ] && [ -f "$GD/sha
   fi
   [ "$PH" != none ] || PH=
   [ -n "$PH" ] || t "prewarm pipelines: no Mac host of this game (make -C dm/host GAME=$GAME, or DM_PSO_HOST=<host>): the device builds the prewarm lists' pipelines at its first start"
-  t "pipeline archive for $GPUS (metal-tt; minutes when its inputs changed)"
-  "${DM_PYTHON:-python3}" "$DM/gfx/tools/pso_offline.py" --game "$GAME" --msl "$MSL_IOS/b-$V" --out "$PSO" --work "$W/build/ios/pso/work" --gpu "$GPUS" ${DM_PSO_IOS_MIN:+--os-min "$DM_PSO_IOS_MIN"} \
+  PP=ios; [ "${DM_PLATFORM:-ios}" != visionos ] || PP=visionos   # visionOS: the xros libraries (MSL_IOS is sh/xros), metal-tt -sdk xros
+  t "pipeline archive for $GPUS ($PP, metal-tt; minutes when its inputs changed)"
+  "${DM_PYTHON:-python3}" "$DM/gfx/tools/pso_offline.py" --game "$GAME" --msl "$MSL_IOS/b-$V" --out "$PSO" --work "$W/build/ios/pso/work" --gpu "$GPUS" --platform "$PP" ${DM_PSO_IOS_MIN:+--os-min "$DM_PSO_IOS_MIN"} \
     ${PH:+--prewarm-host "$PH"} | while IFS= read -r ln; do t "$ln"; done
   if [ "${PIPESTATUS[0]}" != 0 ]; then   # an optimization: the device builds the bases on its first start without it
     t "[RED] pipeline archive: pso_offline.py failed (its output is above); the app is built without one and the device builds its pipeline bases on its first start (DM_PSO_GPUS=none skips this step)"

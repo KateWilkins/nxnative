@@ -39,7 +39,7 @@
 # With compute pipelines, they and the bases are separate groups (batches.<arch>/c<index>/ and <index>/) merged the same way, so new pairs leave the compute pipelines compiled, and the
 # reverse. The compute groups are small (COMPUTE_BATCH) and run --jobs at a time: one metal-tt keeps about three cores busy.
 # Usage: pso_offline.py --msl <b-<chain> folder> --out <folder> --work <folder> [--game <id>] [--pairs <shader_pairs.tsv> [--pairs <pso_pairs.tsv>]] [--gpu g18p[,g17p]]
-#          [--depth gl|zero] [--platform ios|macos] [--os-min 27.0] [--script-only] [--batch-size N] [--shader-map <shader_map.tsv>] [--manifest <pso_manifest.tsv>] [--no-compute] [--jobs N]
+#          [--depth gl|zero] [--platform ios|macos|visionos] [--os-min 27.0] [--script-only] [--batch-size N] [--shader-map <shader_map.tsv>] [--manifest <pso_manifest.tsv>] [--no-compute] [--jobs N]
 #          [--prewarm-host <Mac dmhost>]
 #   --game: the profile (DM_GAMES_DIR as for game.py) whose shader_pairs.tsv and pso_pairs.tsv are the pairs, whose shader_map.tsv and pso_manifest.tsv name the compute shaders, and
 #   whose depth_mode key the depth mode, unless --pairs / --shader-map / --manifest / --depth say; --no-compute: bases only; --jobs: metal-tt runs at a time for compute groups;
@@ -72,7 +72,7 @@ def rop_f16_for(platform):
     Apple M4 Pro / M5 Pro / M6 Macs convert toward zero and iPhones and iPads do not (iPhone 17 Pro Max, iPad Pro M4, the Duo's A20 Pro), so a prewarm made with the Mac's own probe
     held the other variant of every base drawn into R16F / RG16F / RGBA16F, and the device compiled them (Ocarina of Time on the Duo: 59 of 60 logged misses). None: the Mac app,
     which runs on Macs like the one building"""
-    return '1' if platform == 'ios' else None
+    return '1' if platform in ('ios', 'visionos') else None   # visionos: as iOS (the headset's M5 is not probed offline)
 
 
 def host_constants(platform='ios', osmin=None):
@@ -524,7 +524,11 @@ def archive_key(configuration, libraries, arch, platform, osmin, toolchain):
 
 
 def sdk(platform):
-    return 'iphoneos' if platform == 'ios' else 'macosx'
+    return {'ios': 'iphoneos', 'visionos': 'xros'}.get(platform, 'macosx')
+
+
+def version_min_flag(platform):   # metal-tt's deployment target flag: visionOS's is -xros-version-min
+    return '-xros-version-min' if platform == 'visionos' else f'-{platform}-version-min'
 
 
 def tool_version(platform):
@@ -545,7 +549,7 @@ def compile_archive(js, part, work, arch, platform, osmin, count):
     clear_temporaries(work)
     need, free = space_needed(count), vol_space.free_bytes(work)
     if free < need: sys.exit(f'[RED] pso_offline: {free / 2**30:.1f} GB free on the volume of {work}, metal-tt needs about {need / 2**30:.0f} GB for {count} bases: free some space and run again')
-    cmd = ['xcrun', '-sdk', sdk(platform), 'metal-tt', '-arch', arch, f'-{platform}-version-min', osmin, str(js), '-o', str(part)]
+    cmd = ['xcrun', '-sdk', sdk(platform), 'metal-tt', '-arch', arch, version_min_flag(platform), osmin, str(js), '-o', str(part)]
     log_path = work / f'metal-tt.{arch}.log'
     with log_path.open('w') as log:
         r = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, TMPDIR=str(work)))
@@ -1743,7 +1747,7 @@ def main(argv=None):
     ap.add_argument('--work', required=True, help='the script, keys and logs')
     ap.add_argument('--gpu', default='g18p', help='GPU architectures, comma-separated (default g18p)')
     ap.add_argument('--depth', choices=('gl', 'zero'), help='the game\'s NVN depth mode (default: the profile\'s depth_mode, else gl: near = -w)')
-    ap.add_argument('--platform', choices=('ios', 'macos'), default='ios')
+    ap.add_argument('--platform', choices=('ios', 'macos', 'visionos'), default='ios')
     ap.add_argument('--os-min', help='minimum OS of the archives (default: iOS, the SDK\'s major version; macOS, this Mac\'s)')
     ap.add_argument('--script-only', action='store_true', help='write the script and the stamp, run no metal-tt')
     ap.add_argument('--batch-size', type=int, default=BATCH, help=f'compile sequential groups of at most N bases and merge with metal-pack, when there are more (default {BATCH}; 0: one compiler invocation)')
@@ -1780,7 +1784,7 @@ def build(a, lib_dir, out, work, scratch):
     if not text: sys.exit(f'[RED] pso_offline: no pair list ({", ".join(a.pairs)})')
     zero = a.depth == 'zero'
     t0 = time.time()
-    osmin = a.os_min or (None if a.script_only and a.platform == 'ios' else os_min_default(a.platform))
+    osmin = a.os_min or (None if a.script_only and a.platform in ('ios', 'visionos') else os_min_default(a.platform))
     quick = None if a.script_only else run_key(a, archs, text, osmin)
     if quick and (notes := run_reused(work, quick, out, archs, a.part_pipelines)):
         print('\n'.join(notes))

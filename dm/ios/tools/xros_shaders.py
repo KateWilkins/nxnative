@@ -6,14 +6,18 @@
 # Usage: xros_shaders.py <mac-lib> <out-dir>
 #   mac-lib  sh/cache/b-<chain>, sh/vk, or sh/gl (the folder, or the path whose .img shader_lib.view reads)
 #   out-dir  sh/xros/b-<chain>, sh/xros/vk, or sh/xros/gl
-import os, shutil, subprocess, sys, tempfile
+import json, os, shutil, subprocess, sys, tempfile
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, '../../tools'))
+sys.path.insert(0, os.path.join(HERE, '../../gfx/tools'))
+import threading
 import ios_metal
 import shader_lib
+import dmsh_pull, dmsh_side
 
 XROS_TARGET = 'air64-apple-xros27.0'
 FLAGS = [f for f in ios_metal.IOS_FLAGS if f != ios_metal.IOS_MIN_FLAG] + ['-O1', '-fpreserve-invariance', '-fwrapv', *ios_metal.DEPTH]
@@ -56,6 +60,39 @@ def compile_one(name, data, out_dir):
     return None
 
 
+# The pulling vertex libraries <key>_bp (dmsh_pull.py), as dmsh_build.py vs_libraries makes the iOS ones: the vertex source with its pulling entry points (dmsh_side.vs_unit), compiled
+# once for visionOS and cut (dmsh_side.cut) into <key>_b and <key>_bp. Only for a shader whose reflection (the Mac's, copied here) names them, with the names it gives; the shadow-input
+# entry points stay out of the unit, so <key>_b holds what the plain compile gives. DMSH_IOS_PULL=0 (the NSP script's ios_wants_pulling) leaves them out, as for the iPhone.
+PULL = os.environ.get('DMSH_IOS_PULL') != '0'
+PULL_STATS, PULL_LOCK = {'made': 0, 'no unit': 0}, threading.Lock()
+
+
+def compile_pulling(name, data, refl, out_dir):
+    """A vertex shader whose reflection has 'pull' → out_dir/<stem>.metallib and <stem>p.metallib, cut from one compile. Returns None when made, else False: the caller compiles the plain source"""
+    pull = refl.get('pull') if refl.get('stage') == 'vs' else None
+    if not PULL or not isinstance(pull, dict): return False
+    stem = name[:-6]
+    want = {v for k, v in pull.items() if k.startswith('entry') and isinstance(v, str)}
+    try:
+        full = data.decode()
+        pv, info = dmsh_pull.variant(full)
+        if not pv: raise ValueError(f'no pulling variant ({info})')
+        src, pn, _ = dmsh_side.vs_unit(full, pv, None)
+        names = set(pn.values())
+        if not want <= names: raise ValueError(f'the unit names {sorted(names)}, the reflection {sorted(want)}')
+        with tempfile.TemporaryDirectory(prefix='xros-u-') as td:
+            err = compile_one(name, src.encode(), td)
+            if err: raise ValueError(err.splitlines()[-1][:160])
+            base, bp = dmsh_side.cut(Path(td, stem + '.metallib').read_bytes(), names)
+        Path(out_dir, stem + '.metallib').write_bytes(base); Path(out_dir, stem + 'p.metallib').write_bytes(bp)
+    except (ValueError, UnicodeDecodeError) as e:
+        with PULL_LOCK: PULL_STATS['no unit'] += 1
+        print(f'[RED] xros_shaders: {stem}: no pulling library ({str(e)[:160]}): the headset builds its pipelines for the draw\'s vertex layout', file=sys.stderr)
+        return False
+    with PULL_LOCK: PULL_STATS['made'] += 1
+    return None
+
+
 def no_source(lib):
     return (f'xros_shaders: {lib} has no .metal sources to retarget. visionOS cannot load a Mac or iOS metallib. '
             'An NVN library ships a .metal source beside each variant; a Vulkan or GL library is often one metallib without those sources, so this pack stops')
@@ -72,6 +109,10 @@ def retarget(lib, out_dir):
 
     def one(name):
         data = (shader_lib.view(lib) / name).read_bytes()
+        if PULL and name.endswith('_b.metal'):
+            try: refl = json.loads((shader_lib.view(lib) / (name[:-6] + '.json')).read_bytes())
+            except (OSError, ValueError): refl = {}
+            if compile_pulling(name, data, refl, out_dir) is None: return None
         return compile_one(name, data, out_dir)
 
     with ThreadPoolExecutor(max_workers=jobs) as pool:
@@ -86,7 +127,7 @@ def retarget(lib, out_dir):
         raise SystemExit('xros_shaders: ' + errors[0])
     for name, data in tables(lib):
         with open(os.path.join(out_dir, name), 'wb') as f: f.write(data)
-    print(f'xros_shaders: {len(names)} libraries in {out_dir}', file=sys.stderr)
+    print(f'xros_shaders: {len(names)} libraries in {out_dir}; pulling libraries (_bp): {PULL_STATS["made"]} made, {PULL_STATS["no unit"]} left out' + ('' if PULL else ' (DMSH_IOS_PULL=0)'), file=sys.stderr)
 
 
 def main(argv):

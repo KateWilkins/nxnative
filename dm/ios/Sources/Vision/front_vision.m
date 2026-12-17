@@ -50,6 +50,7 @@ bool dm_show_launcher(void *view_controller, void (*done)(void));
 void dm_prewarm_upload_schedule(void);
 extern void vision_present_mirror(void *texture, void *event, uint64_t value);   // EngineBridge.swift
 void mtl_present_edr(float potential, float live);   // nvn_mtl.h
+int mtl_warm_budget_pct(void);   // nvn_mtl.m (visionOS): the prewarm memory budget used, 0..100, or -1 when no budget is active
 
 int dm_thermal_now(void);
 int dm_low_power_now(void);
@@ -402,7 +403,11 @@ void front_progress(const char *title, long done, long total) {
     NSString *tt = title ? @(title) : nil;
     void (*hook)(const char *, long, long) = front_progress_hook;
     if (hook) { dispatch_async(dispatch_get_main_queue(), ^{ hook(tt.UTF8String, done, total); }); return; }
-    vision_note(@"dm.vision.progress", tt ? @{@"title": tt, @"done": @(done), @"total": @(total)} : @{});
+    if (!tt) { vision_note(@"dm.vision.progress", @{}); return; }
+    NSMutableDictionary *info = [@{@"title": tt, @"done": @(done), @"total": @(total)} mutableCopy];
+    int pct = mtl_warm_budget_pct();   // the prewarm memory budget used, 0..100; -1 when no budget is active
+    if (pct >= 0) info[@"budgetPct"] = @(pct);
+    vision_note(@"dm.vision.progress", info);
 }
 void *front_metal_layer(void) { return (__bridge void *)g_layer; }
 void front_run(void (*guest)(void)) { guest(); }
