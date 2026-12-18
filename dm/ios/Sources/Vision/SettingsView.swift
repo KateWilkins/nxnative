@@ -42,6 +42,27 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    Toggle("3D Portal", isOn: $model.stereo)
+                        .accessibilityIdentifier("settings.stereo")
+                    if model.stereo {
+                        VStack(alignment: .leading) {
+                            Text("Depth")
+                            Slider(value: $model.stereoDepth, in: 0...1) {
+                                Text("Depth")
+                            } minimumValueLabel: {
+                                Text("Subtle").font(.footnote).foregroundStyle(.secondary).lineLimit(1).fixedSize()
+                            } maximumValueLabel: {
+                                Text("Deep").font(.footnote).foregroundStyle(.secondary).lineLimit(1).fixedSize()
+                            }
+                            .labelsHidden()
+                            .accessibilityIdentifier("settings.stereoDepth")
+                        }
+                    }
+                } footer: {
+                    Text("Renders 3D scenes behind the game window as a stereo portal. Menus and 2D screens stay flat.")
+                }
+
+                Section {
                     Button(role: .destructive) {
                         Engine.log("settings: Reset asked")
                         confirmReset = true

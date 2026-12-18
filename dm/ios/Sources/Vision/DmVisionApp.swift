@@ -43,6 +43,8 @@ struct PlayWindow: View {
     // The Play window's content size in points, for the tray to follow the curved screen's edge (PlayLayout.trayFollow).
     @State private var contentSize = CGSize.zero
     private var curvedShowing: Bool { model.curved && model.gameRunning }
+    private var stereoShowing: Bool { model.stereo && model.gameRunning }
+    private var screenShowing: Bool { curvedShowing || stereoShowing }
     // Curved, how far the tray moves with the curved screen's left edge, forwards and right, keeping trayGap from it (PlayLayout.trayFollow).
     // Flat, none. The curvature is not animated anywhere, so the tray is not either: it follows the slider as the mesh does.
     // Where the frame-rate counter sits, in points from the window's top-left corner (x, y) and in front of the glass (z), at the picture's top-left
@@ -66,7 +68,7 @@ struct PlayWindow: View {
     // curve's edge depth (trayFollow.dz, the most forward part of the mesh) plus fpsStandoff, so a flat overlay is in front of the whole curve. Never past sceneDepth.
     private var overlayZ: CGFloat {
         let glassLift = CGFloat(metrics.convert(Double(CurvedScreen.glassLift), from: .meters))
-        let base = curvedShowing ? glassLift : 1
+        let base = screenShowing ? glassLift : 1
         return min(base + trayFollow.dz + Self.fpsStandoff, PlayLayout.sceneDepth)
     }
 
@@ -97,7 +99,7 @@ struct PlayWindow: View {
         ZStack {
             // A point in front of the window glass: on it, the two z-fight.
             GameHostView { shaper.attach($0, aspect: model.pictureAspect) }.offset(z: 1)
-            if curvedShowing {
+            if screenShowing {
                 CurvedScreen(model: model)
             }
             // The shader / pipeline prepare's progress (dm.vision.progress): a dim panel over the picture, after the curved screen like the counter. The UIKit view it
@@ -137,9 +139,9 @@ struct PlayWindow: View {
         .frame(depth: PlayLayout.sceneDepth, alignment: .back)
         .onGeometryChange3D(for: CGSize.self, of: { CGSize(width: $0.size.width, height: $0.size.height) }) { contentSize = $0 }
         .onGeometryChange3D(for: [Int].self, of: { [Int($0.size.width), Int($0.size.height), Int($0.size.depth)] }) { size in
-            Engine.log("play window: content \(size[0]) x \(size[1]) pt, \(size[2]) pt deep, \(curvedShowing ? "curved" : "flat")")
+            Engine.log("play window: content \(size[0]) x \(size[1]) pt, \(size[2]) pt deep, \(curvedShowing ? "curved" : "flat")\(stereoShowing ? " + 3D portal" : "")")
         }
-        .background(curvedShowing ? Color.clear : Color.black)
+        .background(screenShowing ? Color.clear : Color.black)
         #if VISION_SHELL
         // Simulator harness only (dm/ios/tests/vision): XCUITest on the visionOS simulator delivers taps aimed at an ornament to the window
         // behind it, so the UI test drives this in-window copy of the same tray. The app itself never compiles this. It gets its own strip
@@ -157,7 +159,10 @@ struct PlayWindow: View {
                 .offset(z: trayZ)
         }
         .preferredSurroundingsEffect(model.dimming.effect)
-        .onChange(of: curvedShowing, initial: true) { _, on in Engine.showCurved(on) }
+        .onChange(of: curvedShowing, initial: true) { _, _ in Engine.showScreen(curved: curvedShowing, stereo: stereoShowing) }
+        .onChange(of: stereoShowing, initial: true) { _, _ in Engine.showScreen(curved: curvedShowing, stereo: stereoShowing) }
+        .onChange(of: model.stereoDepth, initial: true) { _, depth in Engine.setStereoDepth(Float(depth)) }
+        .onChange(of: (model.stereoDepth * 100).rounded()) { _, percent in Engine.log("stereo portal: depth \(Int(percent)) %") }
         .onChange(of: (model.curveAmount * 100).rounded()) { _, percent in Engine.log("curved: curvature \(Int(percent)) %") }
         .onChange(of: model.pictureAspect) { _, aspect in shaper.shape(aspect: aspect) }
         .onChange(of: scenePhase) { _, phase in

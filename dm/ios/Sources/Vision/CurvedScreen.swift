@@ -35,7 +35,7 @@ struct CurvedScreen: View {
             let budget = Self.depthBudget(proposed: proxy.size.depth)
             // The picture sits glassLift in front of the glass (no z-fighting with the window glass when flat), so the curve gets that much less depth.
             let size = CurvedScreenEntity.Size(windowWidth: widthM, windowHeight: heightM, depth: depthM - Self.glassLift)
-            let aspect = Float(model.pictureAspect), amount = Float(model.curveAmount), generation = model.frameGeneration
+            let aspect = Float(model.pictureAspect), amount = model.curved ? Float(model.curveAmount) : 0, stereo = model.stereo, generation = model.frameGeneration
             RealityView { content in
                 content.add(screen.root)
                 screen.updates = content.subscribe(to: SceneEvents.Update.self) { _ in
@@ -45,7 +45,7 @@ struct CurvedScreen: View {
                 // The content origin is the centre of the fixed frame, so the glass (the back face) is at z = -depth/2.
                 screen.root.position = SIMD3(0, 0, -depthM / 2 + Self.glassLift)
                 screen.notePlacement(z: -depthM / 2 + Self.glassLift, width: widthM, height: heightM, depth: depthM)
-                screen.update(size: size, aspect: aspect, amount: amount, frameGeneration: generation)
+                screen.update(size: size, aspect: aspect, amount: amount, stereo: stereo, frameGeneration: generation)
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
             .frame(depth: PlayLayout.sceneDepth)
@@ -70,7 +70,7 @@ struct CurvedScreen: View {
                 Engine.log(String(format: "curved: the window proposes %.0f pt of depth, the curve may use %.0f", depth, budget))
             }
         }
-        .onDisappear { screen.liftTouches() }
+        .onDisappear { screen.liftTouches(); screen.teardownStereo() }
     }
 }
 
@@ -106,6 +106,9 @@ final class CurvedScreenEntity {
     // Where frames come from and where they go: the engine and the shared mirror in the app, stand-ins in the tests.
     @ObservationIgnored var frameProvider: () -> (width: Int, height: Int, hdr: Bool)? = { Engine.frame() }
     @ObservationIgnored var mirror: VisionMirror = .shared
+    @ObservationIgnored private var stereoGeneration = 0
+    @ObservationIgnored private var stereoBaseMaterial: ShaderGraphMaterial?
+    @ObservationIgnored private var stereoActive = false
 
     // A texture queue is made only after RealityKit has run a few scene updates with this entity in the scene (sceneUpdated). A queue made in the
     // same pass that adds the entity (a new curved screen: curve turned on, or on again while Settings had the game paused) was never handed a
@@ -126,7 +129,7 @@ final class CurvedScreenEntity {
         picture.components.set(GroundingShadowComponent(castsShadow: true))
     }
 
-    func update(size: Size, aspect: Float, amount: Float, frameGeneration: Int) {
+    func update(size: Size, aspect: Float, amount: Float, stereo: Bool = false, frameGeneration: Int) {
         guard size.windowWidth > 0.01, size.windowHeight > 0.01 else { return }
         let a = aspect > 0.2 ? aspect : 16 / 9
         // The picture fits the window like the flat view does; the arc keeps that width.
@@ -149,8 +152,11 @@ final class CurvedScreenEntity {
             rebuildMesh()
         }
         if let frame = frameProvider() {
-            let tkey = "\(frame.width)x\(frame.height)-\(frame.hdr)-\(frameGeneration)"
-            if tkey != textureKey { requestTexture(frame, key: tkey) }
+            let tkey = "\(frame.width)x\(frame.height)-\(frame.hdr)-\(stereo)-\(frameGeneration)"
+            if tkey != textureKey {
+                if stereo { requestStereoTexture(frame, key: tkey) }
+                else { requestTexture(frame, key: tkey) }
+            }
         }
     }
 
@@ -208,11 +214,131 @@ final class CurvedScreenEntity {
 
     // Asks for a texture queue for this frame format and size; it is made after a few scene updates (sceneUpdated).
     private func requestTexture(_ frame: (width: Int, height: Int, hdr: Bool), key: String) {
+        teardownStereo()
         mirror.clear()   // the old queue's texture is leaving the mesh
         wanted = frame
         textureKey = key
         textureState = .waiting(updates: 0)
     }
+
+    func teardownStereo() {
+        stereoGeneration += 1
+        if stereoActive {
+            stereoActive = false
+            VisionStereoMirror.shared.clear()
+        }
+    }
+
+    private func requestStereoTexture(_ frame: (width: Int, height: Int, hdr: Bool), key: String) {
+        mirror.clear()
+        textureState = .none
+        wanted = nil
+        textureKey = key
+        stereoGeneration += 1
+        let gen = stereoGeneration
+        stereoActive = true
+        Task { @MainActor [weak self] in
+            await self?.installStereoMaterial(width: frame.width, height: frame.height, generation: gen)
+        }
+    }
+
+    private func installStereoMaterial(width: Int, height: Int, generation: Int) async {
+        do {
+            let base: ShaderGraphMaterial
+            if let cached = stereoBaseMaterial {
+                base = cached
+            } else {
+                let usdaURL = try Self.ensureStereoUSDA()
+                let loaded = try await ShaderGraphMaterial(named: "/StereoScreen/Display", from: usdaURL)
+                stereoBaseMaterial = loaded
+                base = loaded
+            }
+            guard generation == stereoGeneration else { return }
+            let desc = LowLevelTexture.Descriptor(pixelFormat: .rgba16Float, width: max(width, 1), height: max(height, 1),
+                                                  textureUsage: [.shaderRead, .shaderWrite])
+            let left = try LowLevelTexture(descriptor: desc)
+            let right = try LowLevelTexture(descriptor: desc)
+            let leftRes = try await TextureResource(from: left)
+            let rightRes = try await TextureResource(from: right)
+            guard generation == stereoGeneration else { return }
+            var material = base
+            try material.setParameter(name: "leftEye", value: .textureResource(leftRes))
+            try material.setParameter(name: "rightEye", value: .textureResource(rightRes))
+            material.faceCulling = .none
+            if var model = picture.model { model.materials = [material]; picture.model = model }
+            textureState = .ready
+            VisionStereoMirror.shared.install(left: left, right: right, width: width, height: height)
+        } catch {
+            if generation == stereoGeneration {
+                stereoActive = false
+                textureState = .none
+                textureKey = ""
+                Engine.log("stereo portal material: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private static func ensureStereoUSDA() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("dm-stereo", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let pngURL = dir.appendingPathComponent("StereoPlaceholder.png")
+        if !FileManager.default.fileExists(atPath: pngURL.path) {
+            if let data = UIImage(cgImage: Self.black).pngData() {
+                try data.write(to: pngURL, options: .atomic)
+            }
+        }
+        let usdaURL = dir.appendingPathComponent("StereoScreen.usda")
+        if !FileManager.default.fileExists(atPath: usdaURL.path) {
+            try Self.stereoUSDA.write(to: usdaURL, atomically: true, encoding: .utf8)
+        }
+        return usdaURL
+    }
+
+    private static let stereoUSDA = """
+    #usda 1.0
+    (
+        defaultPrim = "StereoScreen"
+        metersPerUnit = 1
+        upAxis = "Y"
+    )
+    def Xform "StereoScreen"
+    {
+        def Material "Display"
+        {
+            asset inputs:leftEye = @StereoPlaceholder.png@
+            asset inputs:rightEye = @StereoPlaceholder.png@
+            token outputs:mtlx:surface.connect = </StereoScreen/Display/Unlit.outputs:out>
+
+            def Shader "Left"
+            {
+                uniform token info:id = "ND_UsdUVTexture"
+                asset inputs:file.connect = </StereoScreen/Display.inputs:leftEye>
+                color3f outputs:rgb
+            }
+            def Shader "Right"
+            {
+                uniform token info:id = "ND_UsdUVTexture"
+                asset inputs:file.connect = </StereoScreen/Display.inputs:rightEye>
+                color3f outputs:rgb
+            }
+            def Shader "Eye"
+            {
+                uniform token info:id = "ND_realitykit_geometry_switch_cameraindex_color3"
+                color3f inputs:left.connect = </StereoScreen/Display/Left.outputs:rgb>
+                color3f inputs:right.connect = </StereoScreen/Display/Right.outputs:rgb>
+                color3f inputs:mono.connect = </StereoScreen/Display/Left.outputs:rgb>
+                color3f outputs:out
+            }
+            def Shader "Unlit"
+            {
+                uniform token info:id = "ND_realitykit_unlit_surfaceshader"
+                color3f inputs:color.connect = </StereoScreen/Display/Eye.outputs:out>
+                bool inputs:applyPostProcessToneMap = false
+                token outputs:out
+            }
+        }
+    }
+    """
 
     // Each RealityKit scene update (main thread).
     func sceneUpdated() {

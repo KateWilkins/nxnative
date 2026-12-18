@@ -89,7 +89,7 @@ final class PlayerModel {
     // 0 is flat, 1 the strongest wrap the window allows (curve_geom.c dm_curve_radius_for).
     var curveAmount: Double {
         didSet {
-            let clamped = Self.clamp(curveAmount)
+            let clamped = Self.clamp(curveAmount, fallback: Self.defaultCurveAmount)
             if clamped != curveAmount { curveAmount = clamped; return }
             if curveAmount != oldValue { save() }
         }
@@ -98,6 +98,18 @@ final class PlayerModel {
     static let defaultCurved = true
     static let defaultCurveAmount = 0.5
     static let defaultDimming = Dimming.semiDark
+    var stereo: Bool { didSet { if stereo != oldValue { save() } } }
+    // 0 is subtle, 1 is deep behind-the-glass portal depth.
+    var stereoDepth: Double {
+        didSet {
+            let clamped = Self.clamp(stereoDepth, fallback: Self.defaultStereoDepth)
+            if clamped != stereoDepth { stereoDepth = clamped; return }
+            if stereoDepth != oldValue { save() }
+        }
+    }
+
+    static let defaultStereo = false
+    static let defaultStereoDepth = 0.5
 
     @ObservationIgnored private let guest: GuestControl
     @ObservationIgnored private let defaults: UserDefaults
@@ -107,7 +119,10 @@ final class PlayerModel {
         self.defaults = defaults
         dimming = defaults.string(forKey: Keys.dimming).flatMap(Dimming.init(rawValue:)) ?? Self.defaultDimming
         curved = defaults.object(forKey: Keys.curved) == nil ? Self.defaultCurved : defaults.bool(forKey: Keys.curved)
-        curveAmount = defaults.object(forKey: Keys.curveAmount) == nil ? Self.defaultCurveAmount : Self.clamp(defaults.double(forKey: Keys.curveAmount))
+        curveAmount = defaults.object(forKey: Keys.curveAmount) == nil ? Self.defaultCurveAmount : Self.clamp(defaults.double(forKey: Keys.curveAmount), fallback: Self.defaultCurveAmount)
+        let envStereo = ProcessInfo.processInfo.environment["DM_STEREO"] == "1"
+        stereo = defaults.object(forKey: Keys.stereo) == nil ? (envStereo || Self.defaultStereo) : defaults.bool(forKey: Keys.stereo)
+        stereoDepth = defaults.object(forKey: Keys.stereoDepth) == nil ? Self.defaultStereoDepth : Self.clamp(defaults.double(forKey: Keys.stereoDepth), fallback: Self.defaultStereoDepth)
     }
 
     // The game presented its first frame.
@@ -160,10 +175,12 @@ final class PlayerModel {
         defaults.set(dimming.rawValue, forKey: Keys.dimming)
         defaults.set(curved, forKey: Keys.curved)
         defaults.set(curveAmount, forKey: Keys.curveAmount)
+        defaults.set(stereo, forKey: Keys.stereo)
+        defaults.set(stereoDepth, forKey: Keys.stereoDepth)
     }
 
-    private static func clamp(_ value: Double) -> Double {
-        guard value.isFinite else { return defaultCurveAmount }
+    private static func clamp(_ value: Double, fallback: Double) -> Double {
+        guard value.isFinite else { return fallback }
         return min(max(value, 0), 1)
     }
 
@@ -171,5 +188,7 @@ final class PlayerModel {
         static let dimming = "vision.dimming"
         static let curved = "vision.curved"
         static let curveAmount = "vision.curveAmount"
+        static let stereo = "vision.stereo"
+        static let stereoDepth = "vision.stereoDepth"
     }
 }

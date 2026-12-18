@@ -37,12 +37,39 @@ enum Engine {
         return (shown, fps >= 0 ? Int(fps) : nil)
     }
 
+    private static var lastScreenState: (curved: Bool, stereo: Bool)?
+
     static func showCurved(_ on: Bool) {
-        log("curved: \(on ? "on" : "off")")
-        if !on { VisionMirror.shared.clear() }
-        vision_mirror_set(on ? 1 : 0)
-        vision_picture_hidden(on ? 1 : 0)
-        if !on { vision_touch_replace(nil, nil, nil, 0) }
+        showScreen(curved: on, stereo: false)
+    }
+
+    static func showScreen(curved: Bool, stereo: Bool) {
+        if let prev = lastScreenState, prev.curved == curved && prev.stereo == stereo { return }
+        lastScreenState = (curved, stereo)
+        log("screen: curved=\(curved ? "on" : "off"), stereo=\(stereo ? "on" : "off")")
+        let showReality = curved || stereo
+        if !showReality {
+            VisionMirror.shared.clear()
+            VisionStereoMirror.shared.clear()
+            vision_mirror_set(0)
+            vision_stereo_set(0)
+            vision_picture_hidden(0)
+            vision_touch_replace(nil, nil, nil, 0)
+        } else if stereo {
+            VisionMirror.shared.clear()
+            vision_mirror_set(0)
+            vision_stereo_set(1)
+            vision_picture_hidden(1)
+        } else {
+            VisionStereoMirror.shared.clear()
+            vision_stereo_set(0)
+            vision_mirror_set(1)
+            vision_picture_hidden(1)
+        }
+    }
+
+    static func setStereoDepth(_ strength: Float) {
+        VisionStereoMirror.shared.setDepthStrength(strength)
     }
 
     static func focus(_ phase: ScenePhase) {
@@ -366,3 +393,321 @@ func vision_present_mirror(_ raw: UnsafeMutableRawPointer?, _ event: UnsafeMutab
 // Frames copied to the curved screen so far (VisionMirror.stats.copied), for the simulator harness's on-screen state.
 @_cdecl("vision_mirror_copied")
 func vision_mirror_copied() -> Int { VisionMirror.shared.stats.copied }
+
+
+// Behind-the-glass 3D portal renderer (visionOS only).
+// Receives presented color + depth snapshot from nvn_mtl.m on the present thread, coalesces to the freshest frame,
+// and dispatches a Metal compute warp into RealityKit's Left/Right LowLevelTextures on MainActor.
+final class VisionStereoMirror: @unchecked Sendable {
+    static let shared = VisionStereoMirror()
+
+    private struct PendingFrame {
+        let color: MTLTexture
+        let colorEvent: MTLSharedEvent?
+        let colorValue: UInt64
+        let depth: MTLTexture?
+        let depthEvent: MTLSharedEvent?
+        let depthValue: UInt64
+        let reversedZ: Bool
+    }
+
+    private struct StereoParams {
+        var eye: Float
+        var maxShift: Float
+        var reversedZ: UInt32
+        var decodeSRGB: UInt32
+    }
+
+    private let lock = NSLock()
+    private var pending: PendingFrame?
+    private var drainScheduled = false
+    private var depthStrength: Float = 0.5
+    private var inFlight = 0
+
+    @MainActor private var left: LowLevelTexture?
+    @MainActor private var right: LowLevelTexture?
+    @MainActor private var width = 0
+    @MainActor private var height = 0
+    @MainActor private var commands: MTLCommandQueue?
+    @MainActor private var warpPipeline: MTLComputePipelineState?
+    @MainActor private var flatPipeline: MTLComputePipelineState?
+    @MainActor private var lastMode3D: Bool?
+    @MainActor private var frameCount: UInt64 = 0
+
+    func setDepthStrength(_ value: Float) {
+        let clamped = value.isFinite ? min(max(value, 0), 1) : 0.5
+        lock.lock()
+        depthStrength = clamped
+        lock.unlock()
+    }
+
+    @MainActor
+    func install(left: LowLevelTexture, right: LowLevelTexture, width: Int, height: Int) {
+        self.left = left
+        self.right = right
+        self.width = max(width, 1)
+        self.height = max(height, 1)
+        self.lastMode3D = nil
+        vision_log("stereo portal: installed \(width)x\(height) L/R eye textures")
+    }
+
+    @MainActor
+    func clear() {
+        let had = left != nil
+        left = nil
+        right = nil
+        lastMode3D = nil
+        lock.lock()
+        pending = nil
+        lock.unlock()
+        if had { vision_log("stereo portal: cleared after \(frameCount) frames") }
+    }
+
+    func enqueue(color: MTLTexture, colorEvent: MTLSharedEvent?, colorValue: UInt64,
+                 depth: MTLTexture?, depthEvent: MTLSharedEvent?, depthValue: UInt64, reversedZ: Bool) {
+        let frame = PendingFrame(color: color, colorEvent: colorEvent, colorValue: colorValue,
+                                 depth: depth, depthEvent: depthEvent, depthValue: depthValue, reversedZ: reversedZ)
+        lock.lock()
+        pending = frame
+        let shouldSchedule = !drainScheduled
+        if shouldSchedule { drainScheduled = true }
+        lock.unlock()
+        if shouldSchedule {
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated { self?.drainOnMain() }
+            }
+        }
+    }
+
+    @MainActor
+    private func ensurePipelines(device: MTLDevice) -> Bool {
+        if let q = commands, q.device === device, warpPipeline != nil, flatPipeline != nil { return true }
+        commands = device.makeCommandQueue()
+        warpPipeline = nil
+        flatPipeline = nil
+        do {
+            let library = try device.makeLibrary(source: Self.stereoShaders, options: nil)
+            guard let wf = library.makeFunction(name: "stereo_warp"),
+                  let ff = library.makeFunction(name: "stereo_copy_flat") else { return false }
+            warpPipeline = try device.makeComputePipelineState(function: wf)
+            flatPipeline = try device.makeComputePipelineState(function: ff)
+            return commands != nil
+        } catch {
+            vision_log("stereo portal: compute pipeline error: \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    @MainActor
+    private func drainOnMain() {
+        lock.lock()
+        let frame = pending
+        pending = nil
+        drainScheduled = false
+        let strength = depthStrength
+        let busy = inFlight >= 2
+        if !busy && frame != nil { inFlight += 1 }
+        lock.unlock()
+
+        guard let frame, !busy else { return }
+        let releaseFlight = { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            self.inFlight = max(0, self.inFlight - 1)
+            self.lock.unlock()
+        }
+
+        guard let left, let right,
+              ensurePipelines(device: frame.color.device),
+              let commands,
+              let warpPipeline,
+              let flatPipeline,
+              let buffer = commands.makeCommandBuffer() else {
+            releaseFlight()
+            return
+        }
+
+        if let ev = frame.colorEvent { buffer.encodeWaitForEvent(ev, value: frame.colorValue) }
+        let use3D = frame.depth != nil && strength > 0.001
+        if use3D, let dev = frame.depthEvent { buffer.encodeWaitForEvent(dev, value: frame.depthValue) }
+
+        let lDst = left.replace(using: buffer)
+        let rDst = right.replace(using: buffer)
+        guard let encoder = buffer.makeComputeCommandEncoder() else {
+            releaseFlight()
+            return
+        }
+
+        let pf = frame.color.pixelFormat
+        let decodeSRGB: UInt32 = (!VisionMirror.isSRGB(pf) && pf != .rgba16Float) ? 1 : 0
+        // Cap max per-eye horizontal shift at 2.6% of image width at strength=1.0 (~1.3% at default 0.5).
+        let maxShift: Float = 0.026 * strength
+        let tg = MTLSize(width: 16, height: 16, depth: 1)
+
+        if use3D, let depthTex = frame.depth {
+            encoder.setComputePipelineState(warpPipeline)
+            encoder.setTexture(frame.color, index: 0)
+            encoder.setTexture(depthTex, index: 1)
+            for (idx, dst) in [(0, lDst), (1, rDst)] {
+                var params = StereoParams(eye: idx == 0 ? -1.0 : 1.0, maxShift: maxShift,
+                                          reversedZ: frame.reversedZ ? 1 : 0, decodeSRGB: decodeSRGB)
+                encoder.setTexture(dst, index: 2)
+                encoder.setBytes(&params, length: MemoryLayout<StereoParams>.size, index: 0)
+                encoder.dispatchThreads(MTLSize(width: dst.width, height: dst.height, depth: 1), threadsPerThreadgroup: tg)
+            }
+        } else {
+            encoder.setComputePipelineState(flatPipeline)
+            encoder.setTexture(frame.color, index: 0)
+            var params = StereoParams(eye: 0, maxShift: 0, reversedZ: 0, decodeSRGB: decodeSRGB)
+            encoder.setBytes(&params, length: MemoryLayout<StereoParams>.size, index: 0)
+            for dst in [lDst, rDst] {
+                encoder.setTexture(dst, index: 1)
+                encoder.dispatchThreads(MTLSize(width: dst.width, height: dst.height, depth: 1), threadsPerThreadgroup: tg)
+            }
+        }
+        encoder.endEncoding()
+
+        struct Keep: @unchecked Sendable { let c: AnyObject; let d: AnyObject? }
+        let keep = Keep(c: frame.color, d: frame.depth)
+        buffer.addCompletedHandler { _ in
+            withExtendedLifetime(keep) {}
+            releaseFlight()
+        }
+        buffer.commit()
+
+        frameCount += 1
+        if lastMode3D != use3D {
+            lastMode3D = use3D
+            if use3D, let d = frame.depth {
+                vision_log("stereo portal: active 3D (color \(frame.color.width)x\(frame.color.height), depth \(d.width)x\(d.height), \(frame.reversedZ ? "reversed-Z" : "forward-Z"))")
+            } else {
+                vision_log("stereo portal: flat 2D pass-through (color \(frame.color.width)x\(frame.color.height))")
+            }
+        }
+    }
+
+    static let stereoShaders = """
+    #include <metal_stdlib>
+    using namespace metal;
+
+    struct StereoParams {
+        float eye;          // -1.0 left, +1.0 right
+        float maxShift;     // max per-eye horizontal UV shift (>= 0)
+        uint reversedZ;     // 1 = reversed-Z (1 near, 0 far), 0 = forward-Z (0 near, 1 far)
+        uint decodeSRGB;    // 1 = decode sRGB to linear, 0 = already linear
+    };
+
+    static inline float3 to_linear(float3 c, uint decodeSRGB) {
+        if (!decodeSRGB) return c;
+        float3 lo = c / 12.92;
+        float3 hi = pow(max((c + 0.055) / 1.055, 0.0), 2.4);
+        return select(hi, lo, c <= 0.04045);
+    }
+
+    // Maps raw hardware depth to normalized behind-the-glass portal depth in [0, 1].
+    // 0 = flush on the window glass (zero pop-out); 1 = farthest skybox depth behind the window.
+    static inline float portal_depth(float rawD, uint reversedZ) {
+        float z_ndc = saturate(reversedZ ? (1.0 - rawD) : rawD);
+        // Hyperbolic perspective linearization (ratio n/f ~ 0.001): maps z_ndc in [0,1] -> z_view in [1, 1000]
+        float z_view = 1.0 / max(1.0 - z_ndc * 0.999, 0.001);
+        // Physical behind-the-glass parallax curve: strictly >= 0 (never negative / never pops out)
+        return clamp((z_view - 1.0) / (z_view + 25.0), 0.0, 1.0);
+    }
+
+    kernel void stereo_copy_flat(
+        texture2d<float, access::sample> colorTex [[texture(0)]],
+        texture2d<float, access::write> outTex [[texture(1)]],
+        constant StereoParams &p [[buffer(0)]],
+        uint2 gid [[thread_position_in_grid]])
+    {
+        if (gid.x >= outTex.get_width() || gid.y >= outTex.get_height()) return;
+        constexpr sampler s_lin(filter::linear, address::clamp_to_edge);
+        float2 uv = (float2(gid) + 0.5) / float2(outTex.get_width(), outTex.get_height());
+        float4 c = colorTex.sample(s_lin, uv);
+        outTex.write(float4(to_linear(c.rgb, p.decodeSRGB), 1.0), gid);
+    }
+
+    kernel void stereo_warp(
+        texture2d<float, access::sample> colorTex [[texture(0)]],
+        texture2d<float, access::sample> depthTex [[texture(1)]],
+        texture2d<float, access::write> outTex [[texture(2)]],
+        constant StereoParams &p [[buffer(0)]],
+        uint2 gid [[thread_position_in_grid]])
+    {
+        if (gid.x >= outTex.get_width() || gid.y >= outTex.get_height()) return;
+        constexpr sampler s_lin(filter::linear, address::clamp_to_edge);
+        constexpr sampler s_near(filter::nearest, address::clamp_to_edge);
+
+        float2 uv = (float2(gid) + 0.5) / float2(outTex.get_width(), outTex.get_height());
+        float maxS = p.maxShift;
+
+        // Behind-the-glass uncrossed parallax:
+        // Source point at u_src with disparity disp (>= 0) lands at u_out = u_src + eye * disp.
+        // Searching t from 0 -> maxS along u_cand = u_out - eye * t finds the CLOSEST surface
+        // that projects to u_out (proper foreground occlusion). Disoccluded gaps fall back to the
+        // farthest background sample along the search ray instead of smearing foreground edges.
+        const int STEPS = 24;
+        float stepT = maxS / float(STEPS);
+
+        float u0 = uv.x;
+        float d0 = portal_depth(depthTex.sample(s_near, float2(u0, uv.y)).r, p.reversedZ);
+        float predPrev = d0 * maxS;
+        float errPrev = predPrev;   // at t = 0: err = pred_t - 0
+        float tPrev = 0.0;
+
+        float bestU = u0;
+        bool hit = (predPrev <= 0.5 * stepT);
+        float bgD = d0;
+        float bgU = u0;
+
+        if (!hit) {
+            for (int i = 1; i <= STEPS; i++) {
+                float t = float(i) * stepT;
+                float uCand = clamp(uv.x - p.eye * t, 0.0, 1.0);
+                float d = portal_depth(depthTex.sample(s_near, float2(uCand, uv.y)).r, p.reversedZ);
+                float pred = d * maxS;
+                float err = pred - t;
+
+                if (d > bgD) {
+                    bgD = d;
+                    bgU = uCand;
+                }
+
+                if (errPrev > 0.0 && err <= 0.0) {
+                    // Reject sharp far->near drops (disocclusion edge where foreground sits closer than t)
+                    if ((predPrev - pred) <= 2.5 * stepT) {
+                        float denom = errPrev - err;
+                        float frac = denom > 1e-6 ? clamp(errPrev / denom, 0.0, 1.0) : 0.5;
+                        float tHit = mix(tPrev, t, frac);
+                        bestU = clamp(uv.x - p.eye * tHit, 0.0, 1.0);
+                        hit = true;
+                        break;
+                    }
+                }
+                tPrev = t;
+                predPrev = pred;
+                errPrev = err;
+            }
+        }
+
+        float sampleU = hit ? bestU : bgU;
+        float4 c = colorTex.sample(s_lin, float2(sampleU, uv.y));
+        outTex.write(float4(to_linear(c.rgb, p.decodeSRGB), 1.0), gid);
+    }
+    """
+}
+
+@_cdecl("vision_present_stereo")
+func vision_present_stereo(_ colorRaw: UnsafeMutableRawPointer?, _ colorEventRaw: UnsafeMutableRawPointer?, _ colorValue: UInt64,
+                           _ depthRaw: UnsafeMutableRawPointer?, _ depthEventRaw: UnsafeMutableRawPointer?, _ depthValue: UInt64,
+                           _ reversedZ: Int32) {
+    guard let colorRaw else { return }
+    let color = Unmanaged<AnyObject>.fromOpaque(colorRaw).takeUnretainedValue()
+    guard let colorTex = color as? MTLTexture else { return }
+    let colorEvent = colorEventRaw.flatMap { Unmanaged<AnyObject>.fromOpaque($0).takeUnretainedValue() as? MTLSharedEvent }
+    let depthTex = depthRaw.flatMap { Unmanaged<AnyObject>.fromOpaque($0).takeUnretainedValue() as? MTLTexture }
+    let depthEvent = depthEventRaw.flatMap { Unmanaged<AnyObject>.fromOpaque($0).takeUnretainedValue() as? MTLSharedEvent }
+    VisionStereoMirror.shared.enqueue(color: colorTex, colorEvent: colorEvent, colorValue: colorValue,
+                                      depth: depthTex, depthEvent: depthEvent, depthValue: depthValue,
+                                      reversedZ: reversedZ != 0)
+}
