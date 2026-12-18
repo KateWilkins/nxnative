@@ -1,6 +1,6 @@
 // visionOS player: one window and one model.
 // Play (Window "play") shows the game, flat in its UIKit Metal view or curved on a RealityKit mesh inside the same window (CurvedScreen.swift).
-// A leading ornament holds Play/Pause and Settings (ModeOrnament.swift). Settings is a sheet inside the Play window, so Play is always the app's only
+// A leading ornament holds Play/Pause, 3D and Settings (ModeOrnament.swift). Settings is a sheet inside the Play window, so Play is always the app's only
 // window: closing it backgrounds the scene, and reopening resumes the game where it was (a separate Settings window made closing Play destroy its scene).
 // The game keeps running behind the sheet, and only the Play button pauses (PlayerModel). There is no immersive space: dimming is the window's
 // preferredSurroundingsEffect.
@@ -162,7 +162,8 @@ struct PlayWindow: View {
         .onChange(of: curvedShowing, initial: true) { _, _ in Engine.showScreen(curved: curvedShowing, stereo: stereoShowing) }
         .onChange(of: stereoShowing, initial: true) { _, _ in Engine.showScreen(curved: curvedShowing, stereo: stereoShowing) }
         .onChange(of: model.stereoDepth, initial: true) { _, depth in Engine.setStereoDepth(Float(depth)) }
-        .onChange(of: (model.stereoDepth * 100).rounded()) { _, percent in Engine.log("stereo portal: depth \(Int(percent)) %") }
+        // Logged in 10 % steps: logging every 1 % wrote a line per step while the slider was dragged.
+        .onChange(of: Int((model.stereoDepth * 10).rounded()) * 10) { _, bucket in Engine.log("stereo portal: depth \(bucket) %") }
         .onChange(of: (model.curveAmount * 100).rounded()) { _, percent in Engine.log("curved: curvature \(Int(percent)) %") }
         .onChange(of: model.pictureAspect) { _, aspect in shaper.shape(aspect: aspect) }
         .onChange(of: scenePhase) { _, phase in

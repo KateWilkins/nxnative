@@ -1,4 +1,4 @@
-// The Play window's leading ornament: Play (Pause while the game runs) and Settings, always present and always tappable.
+// The Play window's leading ornament: Play (Pause while the game runs), 3D (toggles the 3D portal) and Settings, always present and always tappable.
 // Gaze expansion is a system hover effect: the app is never told where the person looks, so nothing here reads hover state.
 // The tray lays out icon plus label at full width; while no one looks at it, a clip shows only the icon column next to the window,
 // and the labels are transparent. Looking at any part of the tray activates the whole group, which widens the clip and fades the labels in.
@@ -6,7 +6,7 @@ import SwiftUI
 
 struct ModeOrnament: View {
     @Bindable var model: PlayerModel
-    // Accessibility identifiers are idPrefix + "mode.play" / "mode.settings". The simulator harness puts a second copy in the window with its own prefix.
+    // Accessibility identifiers are idPrefix + "mode.play" / "mode.stereo" / "mode.settings". The simulator harness puts a second copy in the window with its own prefix.
     var idPrefix = ""
     @Namespace private var hoverSpace
 
@@ -24,6 +24,11 @@ struct ModeOrnament: View {
             ModeButton(title: model.userPaused ? "Play" : "Pause", systemImage: model.userPaused ? "play.fill" : "pause.fill", selected: model.mode == .play, group: group, id: idPrefix + "mode.play") {
                 Engine.log("ornament: \(model.userPaused ? "Play" : "Pause")")
                 model.togglePause()
+            }
+            // Toggles the 3D portal, the same setting as the 3D Portal switch in Settings; highlighted while it is on.
+            ModeButton(title: "3D Enable", systemImage: "cube", selected: model.stereo, group: group, id: idPrefix + "mode.stereo") {
+                Engine.log("ornament: 3D \(model.stereo ? "off" : "on")")
+                model.stereo.toggle()
             }
             ModeButton(title: "Settings", systemImage: "gearshape.fill", selected: model.mode == .settings, group: group, id: idPrefix + "mode.settings") {
                 Engine.log("ornament: Settings")

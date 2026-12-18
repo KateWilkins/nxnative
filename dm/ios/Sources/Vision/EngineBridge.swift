@@ -409,6 +409,7 @@ final class VisionStereoMirror: @unchecked Sendable {
         let depthEvent: MTLSharedEvent?
         let depthValue: UInt64
         let reversedZ: Bool
+        let hud: MTLTexture?
     }
 
     private struct StereoParams {
@@ -416,6 +417,7 @@ final class VisionStereoMirror: @unchecked Sendable {
         var maxShift: Float
         var reversedZ: UInt32
         var decodeSRGB: UInt32
+        var hasHud: UInt32
     }
 
     private let lock = NSLock()
@@ -464,9 +466,9 @@ final class VisionStereoMirror: @unchecked Sendable {
     }
 
     func enqueue(color: MTLTexture, colorEvent: MTLSharedEvent?, colorValue: UInt64,
-                 depth: MTLTexture?, depthEvent: MTLSharedEvent?, depthValue: UInt64, reversedZ: Bool) {
+                 depth: MTLTexture?, depthEvent: MTLSharedEvent?, depthValue: UInt64, reversedZ: Bool, hud: MTLTexture?) {
         let frame = PendingFrame(color: color, colorEvent: colorEvent, colorValue: colorValue,
-                                 depth: depth, depthEvent: depthEvent, depthValue: depthValue, reversedZ: reversedZ)
+                                 depth: depth, depthEvent: depthEvent, depthValue: depthValue, reversedZ: reversedZ, hud: hud)
         lock.lock()
         pending = frame
         let shouldSchedule = !drainScheduled
@@ -540,17 +542,19 @@ final class VisionStereoMirror: @unchecked Sendable {
 
         let pf = frame.color.pixelFormat
         let decodeSRGB: UInt32 = (!VisionMirror.isSRGB(pf) && pf != .rgba16Float) ? 1 : 0
-        // Cap max per-eye horizontal shift at 2.6% of image width at strength=1.0 (~1.3% at default 0.5).
-        let maxShift: Float = 0.026 * strength
+        // Cap max per-eye horizontal shift at 2.85% of image width at strength=1.0 (~1.4% at default 0.5).
+        let maxShift: Float = 0.0285 * strength
         let tg = MTLSize(width: 16, height: 16, depth: 1)
 
         if use3D, let depthTex = frame.depth {
             encoder.setComputePipelineState(warpPipeline)
             encoder.setTexture(frame.color, index: 0)
             encoder.setTexture(depthTex, index: 1)
+            let hudTex = frame.hud
+            encoder.setTexture(hudTex ?? frame.color, index: 3)   // unused when hasHud == 0
             for (idx, dst) in [(0, lDst), (1, rDst)] {
                 var params = StereoParams(eye: idx == 0 ? -1.0 : 1.0, maxShift: maxShift,
-                                          reversedZ: frame.reversedZ ? 1 : 0, decodeSRGB: decodeSRGB)
+                                          reversedZ: frame.reversedZ ? 1 : 0, decodeSRGB: decodeSRGB, hasHud: hudTex != nil ? 1 : 0)
                 encoder.setTexture(dst, index: 2)
                 encoder.setBytes(&params, length: MemoryLayout<StereoParams>.size, index: 0)
                 encoder.dispatchThreads(MTLSize(width: dst.width, height: dst.height, depth: 1), threadsPerThreadgroup: tg)
@@ -558,7 +562,7 @@ final class VisionStereoMirror: @unchecked Sendable {
         } else {
             encoder.setComputePipelineState(flatPipeline)
             encoder.setTexture(frame.color, index: 0)
-            var params = StereoParams(eye: 0, maxShift: 0, reversedZ: 0, decodeSRGB: decodeSRGB)
+            var params = StereoParams(eye: 0, maxShift: 0, reversedZ: 0, decodeSRGB: decodeSRGB, hasHud: 0)
             encoder.setBytes(&params, length: MemoryLayout<StereoParams>.size, index: 0)
             for dst in [lDst, rDst] {
                 encoder.setTexture(dst, index: 1)
@@ -567,8 +571,8 @@ final class VisionStereoMirror: @unchecked Sendable {
         }
         encoder.endEncoding()
 
-        struct Keep: @unchecked Sendable { let c: AnyObject; let d: AnyObject? }
-        let keep = Keep(c: frame.color, d: frame.depth)
+        struct Keep: @unchecked Sendable { let c: AnyObject; let d: AnyObject?; let h: AnyObject? }
+        let keep = Keep(c: frame.color, d: frame.depth, h: frame.hud)
         buffer.addCompletedHandler { _ in
             withExtendedLifetime(keep) {}
             releaseFlight()
@@ -595,6 +599,7 @@ final class VisionStereoMirror: @unchecked Sendable {
         float maxShift;     // max per-eye horizontal UV shift (>= 0)
         uint reversedZ;     // 1 = reversed-Z (1 near, 0 far), 0 = forward-Z (0 near, 1 far)
         uint decodeSRGB;    // 1 = decode sRGB to linear, 0 = already linear
+        uint hasHud;        // 1 = hudMask holds this frame's flat 2D HUD mask
     };
 
     static inline float3 to_linear(float3 c, uint decodeSRGB) {
@@ -611,7 +616,7 @@ final class VisionStereoMirror: @unchecked Sendable {
         // Hyperbolic perspective linearization (ratio n/f ~ 0.001): maps z_ndc in [0,1] -> z_view in [1, 1000]
         float z_view = 1.0 / max(1.0 - z_ndc * 0.999, 0.001);
         // Physical behind-the-glass parallax curve: strictly >= 0 (never negative / never pops out)
-        return clamp((z_view - 1.0) / (z_view + 25.0), 0.0, 1.0);
+        return clamp((z_view - 1.0) / (z_view + 14.0), 0.0, 1.0);
     }
 
     kernel void stereo_copy_flat(
@@ -631,6 +636,7 @@ final class VisionStereoMirror: @unchecked Sendable {
         texture2d<float, access::sample> colorTex [[texture(0)]],
         texture2d<float, access::sample> depthTex [[texture(1)]],
         texture2d<float, access::write> outTex [[texture(2)]],
+        texture2d<float, access::sample> hudMask [[texture(3)]],
         constant StereoParams &p [[buffer(0)]],
         uint2 gid [[thread_position_in_grid]])
     {
@@ -641,12 +647,20 @@ final class VisionStereoMirror: @unchecked Sendable {
         float2 uv = (float2(gid) + 0.5) / float2(outTex.get_width(), outTex.get_height());
         float maxS = p.maxShift;
 
+        // Flat 2D HUD: a HUD pixel stays where it is drawn, on the glass plane, with its exact presented colour and no stereo shift.
+        float hudHere = p.hasHud ? hudMask.sample(s_lin, uv).r : 0.0;
+        if (hudHere >= 0.999) {
+            float4 hc = colorTex.sample(s_lin, uv);
+            outTex.write(float4(to_linear(hc.rgb, p.decodeSRGB), 1.0), gid);
+            return;
+        }
+
         // Behind-the-glass uncrossed parallax:
         // Source point at u_src with disparity disp (>= 0) lands at u_out = u_src + eye * disp.
         // Searching t from 0 -> maxS along u_cand = u_out - eye * t finds the CLOSEST surface
         // that projects to u_out (proper foreground occlusion). Disoccluded gaps fall back to the
         // farthest background sample along the search ray instead of smearing foreground edges.
-        const int STEPS = 24;
+        const int STEPS = 36;
         float stepT = maxS / float(STEPS);
 
         float u0 = uv.x;
@@ -657,18 +671,24 @@ final class VisionStereoMirror: @unchecked Sendable {
 
         float bestU = u0;
         bool hit = (predPrev <= 0.5 * stepT);
+        // The search left the picture: u_cand = uv.x - eye * t moves one way only as t grows, so every later step is outside too.
+        bool exited = false;
         float bgD = d0;
         float bgU = u0;
 
         if (!hit) {
             for (int i = 1; i <= STEPS; i++) {
                 float t = float(i) * stepT;
-                float uCand = clamp(uv.x - p.eye * t, 0.0, 1.0);
+                // Not clamped: a clamped edge column sampled again and again is the smear at the left and right edges.
+                float uCand = uv.x - p.eye * t;
+                if (uCand < 0.0 || uCand > 1.0) { exited = true; break; }
                 float d = portal_depth(depthTex.sample(s_near, float2(uCand, uv.y)).r, p.reversedZ);
                 float pred = d * maxS;
                 float err = pred - t;
 
-                if (d > bgD) {
+                // A sample under the HUD would drag HUD pixels into the warped scene: it is not used as the background.
+                bool candHud = p.hasHud && hudMask.sample(s_near, float2(uCand, uv.y)).r > 0.5;
+                if (d > bgD && !candHud) {
                     bgD = d;
                     bgU = uCand;
                 }
@@ -679,9 +699,12 @@ final class VisionStereoMirror: @unchecked Sendable {
                         float denom = errPrev - err;
                         float frac = denom > 1e-6 ? clamp(errPrev / denom, 0.0, 1.0) : 0.5;
                         float tHit = mix(tPrev, t, frac);
-                        bestU = clamp(uv.x - p.eye * tHit, 0.0, 1.0);
-                        hit = true;
-                        break;
+                        float hitU = uv.x - p.eye * tHit;
+                        if (!(p.hasHud && hudMask.sample(s_near, float2(hitU, uv.y)).r > 0.5)) {
+                            bestU = hitU;
+                            hit = true;
+                            break;
+                        }
                     }
                 }
                 tPrev = t;
@@ -692,7 +715,23 @@ final class VisionStereoMirror: @unchecked Sendable {
 
         float sampleU = hit ? bestU : bgU;
         float4 c = colorTex.sample(s_lin, float2(sampleU, uv.y));
-        outTex.write(float4(to_linear(c.rgb, p.decodeSRGB), 1.0), gid);
+        if (p.hasHud && hudMask.sample(s_near, float2(sampleU, uv.y)).r > 0.5) c = colorTex.sample(s_lin, uv);   // never paint a HUD pixel into the scene
+        // Black portal frame: with no hit, the background this eye sees at uv.x is at uv.x - eye * bgD * maxS. When that lies outside
+        // the picture, the eye is looking past the edge of the rendered view (left eye near the right edge, right eye near the left edge),
+        // so fade to black over about 3 px instead of stretching the edge column. A foreground hit found before the search left the
+        // picture is real content and stays.
+        float alpha = 1.0;
+        if (!hit && exited) {
+            float bgSrc = uv.x - p.eye * bgD * maxS;
+            float oob = max(-bgSrc, bgSrc - 1.0);
+            alpha = 1.0 - smoothstep(0.0, 3.0 / float(outTex.get_width()), oob);
+        }
+        float3 rgb = to_linear(c.rgb, p.decodeSRGB) * alpha;
+        if (hudHere > 0.0) {   // translucent HUD or anti-aliased HUD edge: blend the flat HUD over the warped scene
+            float3 flatC = to_linear(colorTex.sample(s_lin, uv).rgb, p.decodeSRGB);
+            rgb = mix(rgb, flatC, hudHere);
+        }
+        outTex.write(float4(rgb, 1.0), gid);
     }
     """
 }
@@ -700,7 +739,8 @@ final class VisionStereoMirror: @unchecked Sendable {
 @_cdecl("vision_present_stereo")
 func vision_present_stereo(_ colorRaw: UnsafeMutableRawPointer?, _ colorEventRaw: UnsafeMutableRawPointer?, _ colorValue: UInt64,
                            _ depthRaw: UnsafeMutableRawPointer?, _ depthEventRaw: UnsafeMutableRawPointer?, _ depthValue: UInt64,
-                           _ reversedZ: Int32) {
+                           _ reversedZ: Int32, _ hudRaw: UnsafeMutableRawPointer?) {
+    let hudTex = hudRaw.flatMap { Unmanaged<AnyObject>.fromOpaque($0).takeUnretainedValue() as? MTLTexture }
     guard let colorRaw else { return }
     let color = Unmanaged<AnyObject>.fromOpaque(colorRaw).takeUnretainedValue()
     guard let colorTex = color as? MTLTexture else { return }
@@ -709,5 +749,5 @@ func vision_present_stereo(_ colorRaw: UnsafeMutableRawPointer?, _ colorEventRaw
     let depthEvent = depthEventRaw.flatMap { Unmanaged<AnyObject>.fromOpaque($0).takeUnretainedValue() as? MTLSharedEvent }
     VisionStereoMirror.shared.enqueue(color: colorTex, colorEvent: colorEvent, colorValue: colorValue,
                                       depth: depthTex, depthEvent: depthEvent, depthValue: depthValue,
-                                      reversedZ: reversedZ != 0)
+                                      reversedZ: reversedZ != 0, hud: hudTex)
 }

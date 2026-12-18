@@ -109,7 +109,7 @@ struct SettingsView: View {
     }
 
     private static let sheetWidth: CGFloat = 560
-    private static let sheetHeight: CGFloat = 590
+    private static let sheetHeight: CGFloat = 720
 
     private static var gameName: String {
         (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
