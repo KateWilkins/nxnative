@@ -98,7 +98,9 @@ struct SettingsView: View {
             }
         }
         // Fixed size: fitting the height to a Form collapses the sheet. Tune sheetHeight if there is a band under Reset or the last row is cut off.
-        .frame(width: Self.sheetWidth, height: Self.sheetHeight)
+        // 3D portal on: 860, the height that showed the title and Done with their normal top margin (930 was taller than the sheet,
+        // which centres an oversized frame, so the top of the navigation bar was cut off). Off: 760.
+        .frame(width: Self.sheetWidth, height: model.stereo ? Self.sheetHeight : Self.sheetHeight - 100)
         .preferredSurroundingsEffect(model.dimming.effect)
         .onAppear {
             Engine.log("settings: sheet appeared")

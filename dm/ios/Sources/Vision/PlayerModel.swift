@@ -74,9 +74,27 @@ final class PlayerModel {
     private(set) var fps: Int?
     // The prepare's progress while it runs, nil otherwise (dm.vision.progress). The Play window draws it in front of the picture, flat or curved.
     private(set) var progress: ShaderProgress?
+    // The screenshot toast (dm.vision.screenshot): its text while shown, nil otherwise, and a count that changes with every toast so a repeated
+    // text still restarts the time it stays up. The flash count goes up for each shutter flash.
+    private(set) var screenshotToast: String?
+    private(set) var screenshotToastCount = 0
+    private(set) var screenshotFlashCount = 0
 
     func noteProgress(_ value: ShaderProgress?) {
         if value != progress { progress = value }
+    }
+
+    func noteScreenshot(text: String?, flash: Bool) {
+        if let text, !text.isEmpty {
+            screenshotToast = text
+            screenshotToastCount += 1
+        }
+        if flash { screenshotFlashCount += 1 }
+    }
+
+    // The toast's time is up. Only the toast that started this wait goes: a newer one stays for its own time.
+    func screenshotToastExpired(_ count: Int) {
+        if count == screenshotToastCount { screenshotToast = nil }
     }
 
     func noteFPS(shown: Bool, fps: Int?) {

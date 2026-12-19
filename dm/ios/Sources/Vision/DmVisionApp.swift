@@ -96,7 +96,8 @@ struct PlayWindow: View {
     }
 
     var body: some View {
-        ZStack {
+        // Aligned to the back (the glass) in depth, so the flat overlays measure z from the glass. Children overlap as in a ZStack.
+        SpatialContainer(alignment: .back) {
             // A point in front of the window glass: on it, the two z-fight.
             GameHostView { shaper.attach($0, aspect: model.pictureAspect) }.offset(z: 1)
             if screenShowing {
@@ -114,6 +115,26 @@ struct PlayWindow: View {
                     .allowsHitTesting(false)
                     .accessibilityIdentifier("play.progress")
                     .transition(.opacity)
+            }
+            // Screenshot feedback (dm.vision.screenshot), from the 2D screenshot (front_vision.m shot_toast) and the Spatial Photo alike: the white shutter
+            // flash, then the toast at the bottom left. After the curved screen and in front of it (overlayZ), so it shows flat, curved and in the 3D portal,
+            // where the UIKit picture underneath is hidden.
+            if model.screenshotFlashCount > 0 {
+                ScreenshotFlash(count: model.screenshotFlashCount)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .frame(depth: PlayLayout.sceneDepth, alignment: .back)
+                    .offset(z: overlayZ)
+                    .allowsHitTesting(false)
+            }
+            if let toast = model.screenshotToast {
+                ScreenshotToast(text: toast, count: model.screenshotToastCount) { model.screenshotToastExpired($0) }
+                    .padding(.leading, 16)
+                    .padding(.bottom, 16)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                    .frame(depth: PlayLayout.sceneDepth, alignment: .back)
+                    .offset(z: overlayZ)
+                    .allowsHitTesting(false)
+                    .accessibilityIdentifier("play.screenshotToast")
             }
             // The frame-rate counter (DM_SHOW_FPS), after the curved screen, pinned to the picture's top-left corner (fpsPlacement).
             if model.fpsShown {
@@ -205,6 +226,11 @@ struct PlayWindow: View {
             else { Engine.log("window shape: the host view appeared with no window scene; the aspect is locked when one is known") }
         }
         .onReceive(NotificationCenter.default.publisher(for: EngineNote.hdr)) { _ in model.frameFormatChanged() }
+        .onReceive(NotificationCenter.default.publisher(for: EngineNote.screenshot)) { note in
+            let text = note.userInfo?["text"] as? String
+            let flash = ((note.userInfo?["flash"] as? NSNumber)?.intValue ?? 0) != 0
+            model.noteScreenshot(text: text, flash: flash)
+        }
         .onReceive(NotificationCenter.default.publisher(for: EngineNote.fps)) { _ in let counter = Engine.fpsState(); model.noteFPS(shown: counter.shown, fps: counter.fps) }
         .onReceive(NotificationCenter.default.publisher(for: EngineNote.fpsShown)) { _ in let counter = Engine.fpsState(); model.noteFPS(shown: counter.shown, fps: counter.fps) }
         // Settings: a sheet in this window (SettingsView), shown by the tray's Settings button (model.mode).
@@ -279,5 +305,52 @@ final class WindowShaper {
         // requestGeometryUpdate reports only failure (its handler), never success: the line below says what was asked for.
         Engine.log(String(format: "window shape: uniform %.0fx%.0f aspect %.3f requested", size.width, size.height, aspect))
         scene.requestGeometryUpdate(prefs) { error in Engine.log("window shape: refused: \(error.localizedDescription)") }
+    }
+}
+
+// The screenshot shutter flash, as the UIKit view it replaces: white at 55 %, fading out over 0.35 s. Each new count starts it again.
+private struct ScreenshotFlash: View {
+    let count: Int
+    @State private var opacity = 0.0
+
+    var body: some View {
+        Color.white
+            .opacity(opacity)
+            .onChange(of: count, initial: true) { _, new in
+                guard new > 0 else { return }
+                var instant = Transaction()
+                instant.disablesAnimations = true
+                withTransaction(instant) { opacity = 0.55 }
+                withAnimation(.linear(duration: 0.35)) { opacity = 0 }
+            }
+    }
+}
+
+// The screenshot toast, as the UIKit pill it replaces: white semibold 15 pt text on black at 70 %, rounded, fading in over 0.2 s, staying 2.2 s,
+// then fading out over 0.3 s. The wait is one task per toast (task(id:)), cancelled when a newer toast replaces it; no polling.
+private struct ScreenshotToast: View {
+    let text: String
+    let count: Int
+    let expired: (Int) -> Void
+    @State private var shown = false
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .background(Color.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 20))
+            .opacity(shown ? 1 : 0)
+            .onAppear { withAnimation(.easeInOut(duration: 0.2)) { shown = true } }
+            .task(id: count) {
+                let mine = count
+                try? await Task.sleep(for: .seconds(2.2))
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeInOut(duration: 0.3)) { shown = false }
+                try? await Task.sleep(for: .seconds(0.3))
+                guard !Task.isCancelled else { return }
+                expired(mine)
+            }
     }
 }

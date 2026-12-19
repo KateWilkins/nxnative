@@ -30,6 +30,16 @@ struct ModeOrnament: View {
                 Engine.log("ornament: 3D \(model.stereo ? "off" : "on")")
                 model.stereo.toggle()
             }
+            // Takes a screenshot: a Spatial Photo of the two eyes while the 3D portal shows, otherwise the ordinary 2D screenshot (front_vision.m front_screenshot_take,
+            // the same as the in-game menu's Take Screenshot). Always shown.
+            ModeButton(title: "Screenshot", systemImage: "camera", selected: false, group: group, id: idPrefix + "mode.screenshot") {
+                if model.stereo && VisionStereoMirror.shared.requestSpatialScreenshot() {
+                    Engine.log("ornament: Screenshot (Spatial Photo)")
+                } else {
+                    Engine.log("ornament: Screenshot (2D)")
+                    takeFlatScreenshot()
+                }
+            }
             ModeButton(title: "Settings", systemImage: "gearshape.fill", selected: model.mode == .settings, group: group, id: idPrefix + "mode.settings") {
                 Engine.log("ornament: Settings")
                 model.settingsOpened()   // shows the Settings sheet in the Play window; already open, this changes nothing
@@ -127,4 +137,14 @@ enum PlayLayout {
         let edge = dm_curve_map(0, 0.5, width, width / a, dm_curve_radius_for(width, fitted))
         return (CGFloat((edge.x + width / 2) / mmPerPoint), CGFloat(edge.z / mmPerPoint))
     }
+}
+
+// The 2D screenshot, front_vision.m front_screenshot_take (next presented frame, Photos, toast). Looked up at run time: the simulator UI harness
+// (dm/ios/tests/vision) builds this file with a stub front that does not define it, and a direct call would fail to link there.
+@MainActor private func takeFlatScreenshot() {
+    guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "front_screenshot_take") else {   // RTLD_DEFAULT
+        Engine.log("screenshot: the 2D screenshot is not available in this build")
+        return
+    }
+    unsafeBitCast(sym, to: (@convention(c) () -> Void).self)()
 }

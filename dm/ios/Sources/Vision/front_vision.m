@@ -8,6 +8,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 #import <Metal/Metal.h>
 #import <AVFAudio/AVFAudio.h>
+#import <AudioToolbox/AudioToolbox.h>   // AudioServicesPlaySystemSound: the camera shutter sound for screenshots
 #import <GameController/GameController.h>
 #include <TargetConditionals.h>
 #if !TARGET_OS_VISION
@@ -457,38 +458,18 @@ void front_web_attach(UIView *box) {
 void front_web_detach(UIView *box) { (void)box; }
 
 // Screenshots, as on iOS: the next presented frame, Photos add-only, Files fallback. The vision target does not link front_ios.m, so the path lives here.
-static UIView *g_shot_toast; static uint64_t g_shot_seq;
+static uint64_t g_shot_seq;
 static NSString *shot_fallback_dir(void) {
     const char *env = getenv("DM_ALBUM_DIR");
     if (env && *env) return @(env);
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     return docs.length ? [docs stringByAppendingPathComponent:@"album"] : nil;
 }
+// The flash and the toast are drawn by the SwiftUI Play window (DmVisionApp.swift), in front of the picture in every mode: the curved screen and the
+// 3D portal hide this UIKit view's picture (vision_picture_hidden) and stand in front of it, so a flash or toast added here would not be seen there.
+// text: the toast; flash: 1 for the white shutter flash. The Spatial Photo screenshot (EngineBridge.swift) posts the same notification.
 static void shot_toast(NSString *text, int flash) {
-    UIView *host = g_host.view; if (!host) return;
-    if (flash) {
-        UIView *f = [[UIView alloc] initWithFrame:host.bounds];
-        f.backgroundColor = UIColor.whiteColor; f.alpha = 0.55f; f.userInteractionEnabled = NO;
-        f.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        [host addSubview:f];
-        [UIView animateWithDuration:0.35 animations:^{ f.alpha = 0; } completion:^(BOOL done) { (void)done; [f removeFromSuperview]; }];
-    }
-    [g_shot_toast removeFromSuperview];
-    UILabel *label = [UILabel new]; label.text = text; label.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold]; label.textColor = UIColor.whiteColor;
-    UIView *pill = [UIView new]; pill.backgroundColor = [UIColor colorWithWhite:0 alpha:0.7]; pill.layer.cornerRadius = 20; pill.userInteractionEnabled = NO;
-    pill.translatesAutoresizingMaskIntoConstraints = NO; label.translatesAutoresizingMaskIntoConstraints = NO;
-    [pill addSubview:label]; [host addSubview:pill];
-    UILayoutGuide *safe = host.safeAreaLayoutGuide;
-    [NSLayoutConstraint activateConstraints:@[
-        [label.leadingAnchor constraintEqualToAnchor:pill.leadingAnchor constant:16], [label.trailingAnchor constraintEqualToAnchor:pill.trailingAnchor constant:-16],
-        [label.topAnchor constraintEqualToAnchor:pill.topAnchor constant:8], [label.bottomAnchor constraintEqualToAnchor:pill.bottomAnchor constant:-8],
-        [pill.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16], [pill.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-16]]];
-    g_shot_toast = pill; pill.alpha = 0;
-    [UIView animateWithDuration:0.2 animations:^{ pill.alpha = 1; }];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (g_shot_toast != pill) return;
-        [UIView animateWithDuration:0.3 animations:^{ pill.alpha = 0; } completion:^(BOOL done) { (void)done; if (g_shot_toast == pill) { [pill removeFromSuperview]; g_shot_toast = nil; } }];
-    });
+    vision_note(@"dm.vision.screenshot", @{ @"text": text, @"flash": @(flash) });
 }
 static void shot_toast_main(NSString *text, int flash) {
     if ([NSThread isMainThread]) shot_toast(text, flash);
@@ -549,6 +530,7 @@ void front_screenshot_take(void) {
     if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ front_screenshot_take(); }); return; }
     if (!g_host || !g_layer || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
     uint64_t seq = ++g_shot_seq;
+    AudioServicesPlaySystemSound(1108);   // the camera shutter sound, as for the Spatial Photo screenshot
     shot_toast(@"Saving screenshot…", 1);
     uint64_t cap = dm_gfx_capture_next(shot_capture_cb, (void *)(uintptr_t)seq);
     if (cap) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ dm_gfx_capture_cancel(cap); });

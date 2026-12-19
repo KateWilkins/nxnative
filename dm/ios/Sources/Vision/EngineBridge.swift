@@ -1,9 +1,13 @@
 // The Swift side of the visionOS front's C interface (vision_front.h, front_vision.m). The views and PlayerModel reach the engine only through here,
 // so the simulator UI harness (dm/ios/tests/vision) swaps the engine for a stub by linking its own vision_front.h implementation.
+import AudioToolbox   // AudioServicesPlaySystemSound: the camera shutter sound for the Spatial Photo screenshot
+import ImageIO
 import Metal
+import Photos
 import RealityKit
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 enum SceneID {
     static let play = "play"
@@ -19,6 +23,7 @@ enum EngineNote {
     static let progress = Notification.Name("dm.vision.progress")  // userInfo title, done, total, budgetPct (when a prewarm memory budget is active): the shader / pipeline prepare's progress; no title: it ended
     static let scene = Notification.Name("dm.vision.scene")        // userInfo scene (absent if none): the host view appeared in a window scene
     static let fpsShown = Notification.Name("dm.vision.fpsShown")  // userInfo on: the frame-rate counter (DM_SHOW_FPS) was turned on or off
+    static let screenshot = Notification.Name("dm.vision.screenshot")  // userInfo text, flash: a screenshot's toast, and 1 for the white shutter flash (front_vision.m shot_toast, and the Spatial Photo below)
 }
 
 @MainActor
@@ -107,6 +112,15 @@ enum Engine {
     }
 
     static func log(_ line: String) { vision_log(line) }
+
+    // The screenshot flash and toast, drawn by the Play window (DmVisionApp.swift) in front of the picture, flat, curved or 3D portal alike.
+    // The 2D screenshot posts the same notification from front_vision.m shot_toast.
+    // Called from the background queue that saves the Spatial Photo too, so not tied to the main actor; the post itself hops to the main queue.
+    nonisolated static func screenshotFeedback(_ text: String, flash: Bool = false) {
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: EngineNote.screenshot, object: nil, userInfo: ["text": text, "flash": flash ? 1 : 0])
+        }
+    }
 
     // Settings' Reset: flush the cloud save and exit, so the next open starts at the select screen (front_vision.m vision_reset).
     static func reset() { vision_reset() }
@@ -429,6 +443,8 @@ final class VisionStereoMirror: @unchecked Sendable {
     private var drainScheduled = false
     private var depthStrength: Float = 0.5
     private var inFlight = 0
+    // Screenshot button: a Spatial Photo of the next stereo frame is wanted (under lock).
+    private var spatialShotRequested = false
 
     @MainActor private var left: LowLevelTexture?
     @MainActor private var right: LowLevelTexture?
@@ -444,12 +460,28 @@ final class VisionStereoMirror: @unchecked Sendable {
     @MainActor private let hudMaskDumpWanted: Bool = ProcessInfo.processInfo.environment["DM_STEREO_DIAG"] == "1"
     @MainActor private var hudMaskFrames = 0
     @MainActor private var hudMaskDumpDone = false
+    // Spatial Photo capture: made on the first request, so nothing is allocated while no screenshot is taken.
+    @MainActor private var capturePipeline: MTLComputePipelineState?
+    @MainActor private var spatialShotSeq: UInt64 = 0
 
     func setDepthStrength(_ value: Float) {
         let clamped = value.isFinite ? min(max(value, 0), 1) : 0.5
         lock.lock()
         depthStrength = clamped
         lock.unlock()
+    }
+
+    // Screenshot button (ModeOrnament): asks for a Spatial Photo of the next stereo frame the portal draws. Returns false when the portal has no
+    // eye textures (3D off, or still loading), so the caller takes the ordinary 2D screenshot instead. A second press before the frame arrives changes nothing.
+    @MainActor
+    func requestSpatialScreenshot() -> Bool {
+        guard left != nil, right != nil else { return false }
+        lock.lock()
+        let already = spatialShotRequested
+        spatialShotRequested = true
+        lock.unlock()
+        if !already { vision_log("spatial screenshot: requested, capturing the next stereo frame") }
+        return true
     }
 
     @MainActor
@@ -470,7 +502,13 @@ final class VisionStereoMirror: @unchecked Sendable {
         lastMode3D = nil
         lock.lock()
         pending = nil
+        let shotLost = spatialShotRequested
+        spatialShotRequested = false
         lock.unlock()
+        if shotLost {
+            vision_log("spatial screenshot: not taken, the 3D portal closed before the next stereo frame")
+            Engine.screenshotFeedback("Screenshot not saved")
+        }
         if had { vision_log("stereo portal: cleared after \(frameCount) frames") }
     }
 
@@ -585,11 +623,30 @@ final class VisionStereoMirror: @unchecked Sendable {
             if hudMaskFrames >= 30 { dumpHudMask(hudTex, device: frame.color.device, in: buffer) }
         }
 
+        var shot: SpatialShot? = nil
+        lock.lock()
+        let wantShot = spatialShotRequested
+        if wantShot { spatialShotRequested = false }
+        lock.unlock()
+        if wantShot { shot = encodeSpatialShot(left: lDst, right: rDst, device: frame.color.device, in: buffer) }
+        // Shutter sound as soon as the capture is on this frame's command buffer, so it lands with the frame being captured.
+        if shot != nil {
+            AudioServicesPlaySystemSound(1108)
+            Engine.screenshotFeedback("Saving screenshot…", flash: true)
+        } else if wantShot {
+            Engine.screenshotFeedback("Screenshot not saved")
+        }
+
         struct Keep: @unchecked Sendable { let c: AnyObject; let d: AnyObject?; let h: AnyObject? }
         let keep = Keep(c: frame.color, d: frame.depth, h: frame.hud)
-        buffer.addCompletedHandler { _ in
+        buffer.addCompletedHandler { done in
             withExtendedLifetime(keep) {}
             releaseFlight()
+            if let shot {
+                let status = done.status
+                let error = done.error?.localizedDescription
+                DispatchQueue.global(qos: .userInitiated).async { Self.finishSpatialShot(shot, status: status, error: error) }
+            }
         }
         buffer.commit()
 
@@ -669,6 +726,171 @@ final class VisionStereoMirror: @unchecked Sendable {
                 }
             }
         }
+    }
+
+    // Spatial Photo (Screenshot button in the 3D portal): both eye textures, linear rgba16Float as the portal shows them, are converted on the GPU to
+    // opaque sRGB BGRA8 in two shared buffers on this frame's command buffer. Encoded and saved once the GPU is done, off the main thread.
+    struct SpatialShot: @unchecked Sendable {
+        let left: MTLBuffer
+        let right: MTLBuffer
+        let width: Int
+        let height: Int
+        let seq: UInt64
+        let eyes: [MTLTexture]
+    }
+
+    @MainActor
+    private func ensureCapturePipeline(device: MTLDevice) -> MTLComputePipelineState? {
+        if let capturePipeline { return capturePipeline }
+        do {
+            let library = try device.makeLibrary(source: Self.stereoShaders, options: nil)
+            guard let f = library.makeFunction(name: "stereo_capture_srgb") else { return nil }
+            capturePipeline = try device.makeComputePipelineState(function: f)
+        } catch {
+            vision_log("spatial screenshot: compute pipeline error: \(error.localizedDescription)")
+        }
+        return capturePipeline
+    }
+
+    @MainActor
+    private func encodeSpatialShot(left: MTLTexture, right: MTLTexture, device: MTLDevice, in buffer: MTLCommandBuffer) -> SpatialShot? {
+        guard left.pixelFormat == .rgba16Float, right.pixelFormat == .rgba16Float,
+              left.width == right.width, left.height == right.height else {
+            vision_log("spatial screenshot: not taken, unexpected eye textures \(left.width)x\(left.height) format \(left.pixelFormat.rawValue) / \(right.width)x\(right.height) format \(right.pixelFormat.rawValue)")
+            return nil
+        }
+        guard let pipeline = ensureCapturePipeline(device: device) else {
+            vision_log("spatial screenshot: not taken, the capture shader is not available")
+            return nil
+        }
+        let w = left.width, h = left.height
+        let bytes = w * h * 4
+        guard let lb = device.makeBuffer(length: bytes, options: .storageModeShared),
+              let rb = device.makeBuffer(length: bytes, options: .storageModeShared),
+              let encoder = buffer.makeComputeCommandEncoder() else {
+            vision_log("spatial screenshot: not taken, could not create the readback buffers or compute encoder")
+            return nil
+        }
+        encoder.setComputePipelineState(pipeline)
+        var size = SIMD2<UInt32>(UInt32(w), UInt32(h))
+        encoder.setBytes(&size, length: MemoryLayout<SIMD2<UInt32>>.size, index: 1)
+        for (tex, out) in [(left, lb), (right, rb)] {
+            encoder.setTexture(tex, index: 0)
+            encoder.setBuffer(out, offset: 0, index: 0)
+            encoder.dispatchThreads(MTLSize(width: w, height: h, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+        }
+        encoder.endEncoding()
+        spatialShotSeq += 1
+        return SpatialShot(left: lb, right: rb, width: w, height: h, seq: spatialShotSeq, eyes: [left, right])
+    }
+
+    // Background queue, after the GPU finished the frame.
+    private static func finishSpatialShot(_ shot: SpatialShot, status: MTLCommandBufferStatus, error: String?) {
+        withExtendedLifetime(shot.eyes) {}
+        let tag = "spatial screenshot"
+        guard status == .completed else {
+            vision_log("\(tag): not saved, the GPU frame did not complete (\(error ?? "status \(status.rawValue)"))")
+            Engine.screenshotFeedback("Screenshot not saved")
+            return
+        }
+        let w = shot.width, h = shot.height
+        guard let l = bgraImage(shot.left, width: w, height: h), let r = bgraImage(shot.right, width: w, height: h) else {
+            vision_log("\(tag): not saved, could not build the eye images")
+            Engine.screenshotFeedback("Screenshot not saved")
+            return
+        }
+        guard let heic = spatialHEIC(left: l, right: r) else {
+            vision_log("\(tag): not saved, HEIC encoding failed (\(w)x\(h))")
+            Engine.screenshotFeedback("Screenshot not saved")
+            return
+        }
+        saveSpatialPhoto(heic, width: w, height: h)
+    }
+
+    // Opaque sRGB BGRA8 bytes (B, G, R, A in memory) -> CGImage. Little-endian 32-bit with alpha skipped first is that byte order.
+    private static func bgraImage(_ buffer: MTLBuffer, width w: Int, height h: Int) -> CGImage? {
+        let data = Data(bytes: buffer.contents(), count: w * h * 4)
+        guard let provider = CGDataProvider(data: data as CFData), let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        let info = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue)
+        return CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4,
+                       space: space, bitmapInfo: info, provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+    }
+
+    // Two-image HEIC with the stereo pair group and camera metadata Apple documents for Spatial Photos
+    // ("Writing spatial photos"): baseline 64 mm, ~55 degrees horizontal field of view, no disparity adjustment.
+    private static func spatialHEIC(left: CGImage, right: CGImage) -> Data? {
+        let w = Double(left.width), h = Double(left.height)
+        let fov = 55.0 * Double.pi / 180.0
+        let f = (w * 0.5) / tan(fov * 0.5)
+        let intrinsics: [Double] = [f, 0, w * 0.5, 0, f, h * 0.5, 0, 0, 1]
+        let rotation: [Double] = [1, 0, 0, 0, 1, 0, 0, 0, 1]
+        func props(isLeft: Bool, x: Double) -> [CFString: Any] {
+            [
+                kCGImagePropertyGroups: [
+                    kCGImagePropertyGroupIndex: 0,
+                    kCGImagePropertyGroupType: kCGImagePropertyGroupTypeStereoPair,
+                    (isLeft ? kCGImagePropertyGroupImageIsLeftImage : kCGImagePropertyGroupImageIsRightImage): true,
+                    kCGImagePropertyGroupImageDisparityAdjustment: 0,
+                ] as [CFString: Any],
+                kCGImagePropertyHEIFDictionary: [
+                    kIIOMetadata_CameraExtrinsicsKey: [
+                        kIIOCameraExtrinsics_Position: [x, 0.0, 0.0],
+                        kIIOCameraExtrinsics_Rotation: rotation,
+                    ] as [CFString: Any],
+                    kIIOMetadata_CameraModelKey: [
+                        kIIOCameraModel_ModelType: kIIOCameraModelType_SimplifiedPinhole,
+                        kIIOCameraModel_Intrinsics: intrinsics,
+                    ] as [CFString: Any],
+                ] as [CFString: Any],
+                kCGImagePropertyHasAlpha: false,
+            ]
+        }
+        let data = NSMutableData()
+        let destProps: [CFString: Any] = [kCGImagePropertyPrimaryImage: 0]
+        guard let dest = CGImageDestinationCreateWithData(data, UTType.heic.identifier as CFString, 2, destProps as CFDictionary) else { return nil }
+        CGImageDestinationAddImage(dest, left, props(isLeft: true, x: 0.0) as CFDictionary)
+        CGImageDestinationAddImage(dest, right, props(isLeft: false, x: 0.064) as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return data as Data
+    }
+
+    private static func saveSpatialPhoto(_ heic: Data, width w: Int, height h: Int) {
+        let tag = "spatial screenshot"
+        let fallback = { (why: String) in
+            guard let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+                vision_log("\(tag): not saved (\(why); no Documents directory)")
+                    Engine.screenshotFeedback("Screenshot not saved")
+                    return
+            }
+            let df = DateFormatter()
+            df.dateFormat = "yyyy-MM-dd_HH.mm.ss"
+            df.locale = Locale(identifier: "en_US_POSIX")
+            let url = dir.appendingPathComponent("spatial_\(df.string(from: Date())).heic")
+            do {
+                try heic.write(to: url, options: .withoutOverwriting)
+                vision_log("\(tag): saved to Files (\(why)): \(url.path)")
+                Engine.screenshotFeedback("Screenshot saved to Files")
+            } catch {
+                vision_log("\(tag): not saved (\(why); fallback write failed: \(error.localizedDescription))")
+                Engine.screenshotFeedback("Screenshot not saved")
+            }
+        }
+        let commit = { (st: PHAuthorizationStatus) in
+            guard st == .authorized || st == .limited else { fallback("Photos add permission not granted"); return }
+            PHPhotoLibrary.shared().performChanges {
+                let opts = PHAssetResourceCreationOptions()
+                opts.uniformTypeIdentifier = UTType.heic.identifier
+                PHAssetCreationRequest.forAsset().addResource(with: .photo, data: heic, options: opts)
+            } completionHandler: { ok, error in
+                if ok {
+                    vision_log("\(tag): Spatial Photo saved to Photos (\(w)x\(h), \(heic.count) bytes)")
+                    Engine.screenshotFeedback("Screenshot saved to Photos")
+                }
+                else { fallback(error?.localizedDescription ?? "Photos import failed") }
+            }
+        }
+        let st = PHPhotoLibrary.authorizationStatus(for: .addOnly)
+        if st == .notDetermined { PHPhotoLibrary.requestAuthorization(for: .addOnly, handler: commit) } else { commit(st) }
     }
 
     static let stereoShaders = """
@@ -825,6 +1047,22 @@ final class VisionStereoMirror: @unchecked Sendable {
             rgb = mix(rgb, flatC, hudHere);
         }
         outTex.write(float4(rgb, 1.0), gid);
+    }
+
+    // Spatial Photo capture: one linear rgba16Float eye -> opaque sRGB BGRA8 bytes (B, G, R, 255), tightly packed.
+    kernel void stereo_capture_srgb(
+        texture2d<float, access::read> eyeTex [[texture(0)]],
+        device uchar4 *out [[buffer(0)]],
+        constant uint2 &size [[buffer(1)]],
+        uint2 gid [[thread_position_in_grid]])
+    {
+        if (gid.x >= size.x || gid.y >= size.y) return;
+        float3 c = clamp(eyeTex.read(gid).rgb, 0.0, 1.0);
+        float3 lo = 12.92 * c;
+        float3 hi = 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+        float3 s = clamp(select(hi, lo, c <= 0.0031308), 0.0, 1.0);
+        uchar3 q = uchar3(rint(s * 255.0));
+        out[gid.y * size.x + gid.x] = uchar4(q.b, q.g, q.r, 255);
     }
     """
 }
