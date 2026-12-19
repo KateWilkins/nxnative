@@ -35,7 +35,7 @@ enum { BLK_SHIFT = 10, BLK = 1 << BLK_SHIFT, NBLK = 256, MAX_RANGE = BLK * NBLK 
 // pins: the lock-free readers (the fault hook, the host pre-write hook, the dirty checks, describe) pin a slot before they read its fields past base and end, and add_range rewrites a
 // retired slot for the next pool only once none holds it (pin). base and end are read before the pin, to pass over slots that cannot hold the address, so they are atomic
 enum { WATCH_SPARSE = 1u << 0, WATCH_SHADOW = 1u << 1 };
-typedef struct { _Atomic uintptr_t base, end; uintptr_t mem; _Atomic uint8_t *state; _Atomic uint64_t *gen; _Atomic(_Atomic uint8_t *) watch; size_t cap; _Atomic int live, pins; _Atomic uint64_t born, max_gen; int shared_n; } range_t;   // watch: per-page watch bitmask (WATCH_SPARSE / WATCH_SHADOW); max_gen: highest page generation stamped in this range; shared_n: live ranges overlapping [base, end), under g_slot_mu
+typedef struct { _Atomic uintptr_t base, end; uintptr_t mem; _Atomic uint8_t *state; _Atomic uint64_t *gen; _Atomic(_Atomic uint8_t *) watch; size_t cap; _Atomic int live, pins; _Atomic uint64_t born, max_gen, rgen; int shared_n; } range_t;   // watch: per-page watch bitmask (WATCH_SPARSE / WATCH_SHADOW); max_gen: highest page generation stamped in this range; rgen: this range's own change/lifetime counter (nvn_dirty_span_gen); shared_n: live ranges overlapping [base, end), under g_slot_mu
 static inline uintptr_t rb(range_t *r) { return atomic_load_explicit(&r->base, memory_order_relaxed); }
 static inline uintptr_t re(range_t *r) { return atomic_load_explicit(&r->end, memory_order_relaxed); }
 static _Atomic(range_t *) g_blk[NBLK];
@@ -43,6 +43,7 @@ static inline range_t *rg(int i) { return &atomic_load_explicit(&g_blk[i >> BLK_
 static _Atomic int g_nr;
 static uintptr_t g_pg, g_shift;
 static _Atomic uint64_t g_now = 1;
+static _Atomic uint64_t g_touches;   // nvn_dirty_touch calls, folded into every range's nvn_dirty_span_gen
 static _Atomic uint64_t g_faults, g_preps;
 static _Atomic uint64_t g_adds_total;
 static _Atomic int g_live, g_live_peak;   // number of registered pools and peak (for the memory readout line)
@@ -202,6 +203,31 @@ static void dlog_record(uintptr_t page) {
 }
 uint64_t nvn_dirty_log_now(void) { return atomic_load_explicit(&g_dlog_head, memory_order_acquire); }
 uint64_t nvn_dirty_adds(void) { return atomic_load_explicit(&g_adds_total, memory_order_acquire); }
+enum { ADDLOG_N = 64, ADDLOG_MASK = ADDLOG_N - 1 };
+static uintptr_t g_add_log[ADDLOG_N][2];   // under g_slot_mu: [base, end) of each nvn_dirty_add_range
+static _Atomic uint64_t g_add_log_head;
+int nvn_dirty_add_take(uint64_t *cursor, uintptr_t (*ranges)[2], size_t max_ranges) {
+    uint64_t cur = *cursor;
+    uint64_t head = atomic_load_explicit(&g_add_log_head, memory_order_acquire);
+    if (head == cur) return 0;
+    pthread_mutex_lock(&g_slot_mu);
+    head = atomic_load_explicit(&g_add_log_head, memory_order_acquire);
+    if (head == cur) { pthread_mutex_unlock(&g_slot_mu); return 0; }
+    if (head - cur > ADDLOG_N || head - cur > max_ranges) {
+        *cursor = head;
+        pthread_mutex_unlock(&g_slot_mu);
+        return -1;
+    }
+    size_t n = 0;
+    for (uint64_t s = cur; s < head; s++) {
+        ranges[n][0] = g_add_log[s & ADDLOG_MASK][0];
+        ranges[n][1] = g_add_log[s & ADDLOG_MASK][1];
+        n++;
+    }
+    *cursor = head;
+    pthread_mutex_unlock(&g_slot_mu);
+    return (int)n;
+}
 int nvn_dirty_log_take(uint64_t *cursor, uintptr_t *pages, size_t max_pages) {
     uint64_t cur = *cursor;
     uint64_t head = atomic_load_explicit(&g_dlog_head, memory_order_acquire);
@@ -239,6 +265,7 @@ static void stamp_page(range_t *r, uintptr_t p) {
     // Publish completion after the generation, max_gen and dirty-page log: a checker may have cached "clean" using the incremented clock before the generation store. Both fault and host-write paths
     // must invalidate that cached clock, as the page stays writable until the next upload protects it again.
     atomic_fetch_add(&g_now, 1);
+    atomic_fetch_add(&r->rgen, 1);
 }
 // Writes by the thread that replays submissions (nvn_dirty_own_thread), by fault or as host writes into a tracked range: they are in order with the commands it replays, where a write by any other thread
 // races it (nvn_mtl.m looks at a texture's pages once a submission unless this moved). Not the pages nvn_dirty_close finds changed: another thread or the GPU wrote those
@@ -390,7 +417,7 @@ void nvn_dirty_add_range(const void *mem, size_t size) {
     }
     atomic_store_explicit(&r->base, base, memory_order_relaxed); atomic_store_explicit(&r->end, end, memory_order_relaxed); r->mem = (uintptr_t)mem; r->state = state; r->gen = gen;
     atomic_store_explicit(&r->max_gen, 0, memory_order_relaxed);
-    atomic_store_explicit(&r->born, atomic_fetch_add(&g_now, 1) + 1, memory_order_relaxed); atomic_fetch_add(&g_now, 1);   // published by the release store of live below; stamps taken from now on are past it
+    atomic_store_explicit(&r->born, atomic_fetch_add(&g_now, 1) + 1, memory_order_relaxed); atomic_fetch_add(&g_now, 1); atomic_fetch_add(&r->rgen, 1);   // published by the release store of live below; stamps taken from now on are past it
     int shared = 0;
     for (int i = 0; i < n; i++) {
         if (i == slot || !live_at(i)) continue;
@@ -401,6 +428,10 @@ void nvn_dirty_add_range(const void *mem, size_t size) {
     if (slot == n) atomic_store(&g_nr, n + 1);
     atomic_store_explicit(&r->live, 1, memory_order_release);
     atomic_fetch_add(&g_range_epoch, 1);
+    uint64_t as = atomic_load_explicit(&g_add_log_head, memory_order_relaxed);
+    g_add_log[as & ADDLOG_MASK][0] = base;
+    g_add_log[as & ADDLOG_MASK][1] = end;
+    atomic_store_explicit(&g_add_log_head, as + 1, memory_order_release);
     pthread_mutex_unlock(&g_slot_mu);
 }
 // Pool destruction: first restore still-protected pages to writable (the pool memory may be reused for something else once returned to the game), then mark invalid
@@ -421,6 +452,7 @@ void nvn_dirty_remove_range(const void *mem) {
             r->shared_n = 0;
         }
         atomic_store(&r->live, 0);   // seq_cst: against pin (the reuse in add_range reads the pin count)
+        atomic_fetch_add(&r->rgen, 1);   // invalidate cached per-range generations pointing at this slot
         atomic_fetch_sub(&g_live, 1);
         atomic_fetch_add(&g_range_epoch, 1);
     }
@@ -560,7 +592,12 @@ static void protect_range_locked(range_t *r, uintptr_t lo, uintptr_t hi, uint8_t
         uint8_t st = PG_NONE;
         int took = i <= q && atomic_compare_exchange_strong(&r->state[i], &st, PG_BUSY);
         if (took && !open) { run = i; open = 1; }
-        if (!took && open) { mp(base + (run << g_shift), (i - run) << g_shift, PROT_READ); for (uintptr_t k = run; k < i; k++) atomic_store(&r->state[k], PG_PROT); open = 0; }
+        if (!took && open) {
+            mp(base + (run << g_shift), (i - run) << g_shift, PROT_READ);
+            if (watch) mark_watch_locked(r, run, i - 1, watch);
+            for (uintptr_t k = run; k < i; k++) atomic_store(&r->state[k], PG_PROT);
+            open = 0;
+        }
         if (!took && i <= q && st == PG_BUSY && busy_wait(r, i)) i--;   // this page again
     }
     atomic_fetch_add(&g_prot_done, 1);
@@ -577,9 +614,10 @@ static void prot_add(range_t *r, uintptr_t p) {
     }
     g_prot[g_nprot++] = (prot_pg){r, p};
 }
-static void prot_flush(uintptr_t run_lo, uintptr_t run_len) {
+static void prot_flush(uintptr_t run_lo, uintptr_t run_len, uint8_t watch) {
     if (!g_nprot) return;
     if (run_len) mp(run_lo, run_len, PROT_READ);
+    if (watch) for (size_t i = 0; i < g_nprot; i++) mark_watch_locked(g_prot[i].r, g_prot[i].p, g_prot[i].p, watch);
     for (size_t i = 0; i < g_nprot; i++) atomic_store(&g_prot[i].r->state[g_prot[i].p], PG_PROT);
     g_nprot = 0;
 }
@@ -673,24 +711,26 @@ static void protect_span(const void *addr, size_t len, uint8_t watch) {
             if (!run_len) { run_lo = pg; run_len = g_pg; }
             else run_len += g_pg;
         } else if (run_len) {
-            prot_flush(run_lo, run_len);
+            prot_flush(run_lo, run_len, watch);
             run_len = 0;
         }
         if (pg == last_pg) break;
     }
-    if (run_len) prot_flush(run_lo, run_len);
+    if (run_len) prot_flush(run_lo, run_len, watch);
     atomic_fetch_add(&g_prot_done, 1);
     pthread_mutex_unlock(&g_slot_mu);
 }
 void nvn_dirty_protect(const void *addr, size_t len) { protect_span(addr, len, 0); }
-// As nvn_dirty_protect, for the pages behind a placement sparse tile: a write to one of them moves nvn_dirty_sparse_writes, which nothing else moves, so its textures need no look at their tiles
+// As nvn_dirty_protect, for the pages behind a placement sparse tile or whole-uploaded sparse texture: a write to one of them moves nvn_dirty_sparse_writes, which nothing else moves, so its textures need no look at their tiles
 // until one is written (the page table's walk per look is what this replaces; nvn_mtl.m sparse_look)
 void nvn_dirty_protect_sparse(const void *addr, size_t len) { protect_span(addr, len, WATCH_SPARSE); }
 uint64_t nvn_dirty_sparse_writes(void) { return atomic_load(&g_sparse_writes); }
+void nvn_dirty_note_sparse_write(void) { atomic_fetch_add(&g_sparse_writes, 1); }
 // As nvn_dirty_protect_sparse, for physical pages behind a misaligned sparse shadow copy (hle_nvn.c nvn_shadow_sync): unrelated buffer copies or texture faults do not move nvn_dirty_shadow_writes
 void nvn_dirty_protect_shadow(const void *addr, size_t len) { protect_span(addr, len, WATCH_SHADOW); }
 uint64_t nvn_dirty_shadow_writes(void) { return atomic_load(&g_shadow_writes); }
 uint64_t nvn_dirty_now(void) { return atomic_load(&g_now); }
+uint64_t nvn_dirty_span_gen(const void *span) { return span ? atomic_load(&((const range_t *)span)->rgen) + atomic_load(&g_touches) : 0; }
 // A GPU blit does not fault on CPU page protection. Keep the protection in place for the next CPU write.
 void nvn_dirty_gpu_written(uintptr_t addr, size_t len) {
     if (!len) return;
@@ -715,7 +755,7 @@ void nvn_dirty_gpu_written(uintptr_t addr, size_t len) {
     pthread_mutex_unlock(&g_slot_mu);
     own_note();   // a copy replayed here is ordered with this submission's texture reads, unlike a concurrent CPU writer
 }
-void nvn_dirty_touch(void) { atomic_fetch_add(&g_now, 1); }
+void nvn_dirty_touch(void) { atomic_fetch_add(&g_now, 1); atomic_fetch_add(&g_touches, 1); }
 // As nvn_dirty_since, with the caller's last range kept in *span (rechecked, scanned again only if it no longer holds the span; a slot reused by another pool over the same memory
 // holds it too, and a stamp older than that pool's registration then counts as written: born): a packaged texture keeps its handle (the scan over every range ran twice per texture lookup), and a sparse texture's page-table walk (hle_nvn.c vpt_walk) asks once per run of
 // physical pages, which mostly lie in one pool, where find_span scans every registered range (about 4,300 in a Mario Kart World race)

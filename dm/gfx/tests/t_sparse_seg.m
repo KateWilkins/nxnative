@@ -264,6 +264,7 @@ int main(void) { @autoreleasepool {
         uint64_t saved_res = atomic_load(&g_res_alloc_bytes);
         g_tu_now = 2400;
         g_treg[501].used = 2000; { NvPkg *pk = tex_get(tx.serial); if (pk) pk->used_tu = 2000; }
+        dispatch_sync(g_feedback_q, ^{}); defer_drain(); res_commit();
         atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 76ull);
         uint64_t ev0 = g_evict_n;
         mtl_sub_begin(); finish();
@@ -592,6 +593,89 @@ int main(void) { @autoreleasepool {
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p1);
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p2);
         mtl_drain(); munmap(pm0, SEG); munmap(pm1, SEG); munmap(pm2, SEG);
+    }
+
+    // 10. Ordinary non-virtual pools fully covered by live block-linear textures are excluded from gmem_map,
+    // while partially covered pools stay admitted (preserving sub-allocated raw buffers such as UE 4.27 GPUScene).
+    {
+        const uint32_t UE_FLAGS = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED |
+                                  NVN_MEMORY_POOL_FLAGS_SHADER_CODE | NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE;
+        uint8_t *m_full = pages(MB), *m_part = pages(2 * MB), *m_late = pages(MB);
+        pool_t p_full, p_part, p_late;
+        pool_init_sz(&p_full, m_full, MB, UE_FLAGS);
+        pool_init_sz(&p_part, m_part, 2 * MB, UE_FLAGS);
+        pool_init_sz(&p_late, m_late, MB, UE_FLAGS);
+        uint64_t va_full = (uint64_t)h_nvnMemoryPoolGetBufferAddress((const NVNmemoryPool *)&p_full);
+        uint64_t va_part = (uint64_t)h_nvnMemoryPoolGetBufferAddress((const NVNmemoryPool *)&p_part);
+        uint64_t va_late = (uint64_t)h_nvnMemoryPoolGetBufferAddress((const NVNmemoryPool *)&p_late);
+
+        NVNtextureBuilder tb; NVNtexture t_full, t_part, t_late;
+        h_nvnTextureBuilderSetDefaults(&tb);
+        h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_2D);
+        h_nvnTextureBuilderSetWidth(&tb, 512); h_nvnTextureBuilderSetHeight(&tb, 512);
+        h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);   // 512x512 RGBA8 block-linear = exactly 1 MiB
+        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&p_full, 0);
+        CHECK("init full-coverage block-linear tex in ordinary pool", h_nvnTextureInitialize(&t_full, &tb));
+        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&p_part, 0);
+        CHECK("init partial-coverage block-linear tex in 2 MiB ordinary pool", h_nvnTextureInitialize(&t_part, &tb));
+
+        CHECK("fully-covered ordinary pool excluded from gmem_map; partial & empty pools admitted",
+              !in_table(va_full + 4096) && in_table(va_part + 4096) && in_table(va_late + 4096));
+        pthread_mutex_lock(&g_mu);
+        int ifull = pool_peek(va_full), ipart = pool_peek(va_part), ilate = pool_peek(va_late);
+        CHECK("fully-covered ordinary pool not resident and marked gmem_skip", ifull >= 0 && !g_pools[ifull].res && g_pools[ifull].gmem_skip);
+        CHECK("partially-covered ordinary pool stays resident in gmem_map", ipart >= 0 && g_pools[ipart].res && !g_pools[ipart].gmem_skip);
+        CHECK("empty ordinary pool wired before late texture init", ilate >= 0 && g_pools[ilate].res && !g_pools[ilate].gmem_skip);
+        pthread_mutex_unlock(&g_mu);
+
+        // Late full-coverage texture init on already-wired ordinary pool reclaims its gmem_map-only buffer
+        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&p_late, 0);
+        CHECK("init full-coverage tex in already-wired ordinary pool", h_nvnTextureInitialize(&t_late, &tb));
+        CHECK("late full-coverage ordinary pool removed from gmem_map and reclaimed", !in_table(va_late + 4096));
+        pthread_mutex_lock(&g_mu);
+        ilate = pool_peek(va_late);
+        CHECK("late ordinary pool buffer defer-reclaimed", ilate >= 0 && !g_pools[ilate].buf && !g_pools[ilate].res && g_pools[ilate].gmem_skip);
+        pthread_mutex_unlock(&g_mu);
+
+        // Finalizing the texture in p_full immediately re-admits p_full
+        h_nvnTextureFinalize(&t_full);
+        CHECK("finalizing texture re-admits ordinary pool to gmem_map", in_table(va_full + 4096));
+
+        // Adding an NVNbuffer in p_late immediately re-admits p_late via a one-shot pool touch without entering g_vbuf (issue #4217)
+        uint64_t vbuf_gen0 = atomic_load(&g_vbuf_gen);
+        size_t vbuf_n0 = atomic_load(&g_vbuf_n);
+        NVNbuffer b_late, b_late2; buf_builder_t bb = {.pool = &p_late, .off = 0, .size = 4096};
+        CHECK("init NVNbuffer in skipped ordinary pool", h_nvnBufferInitialize(&b_late, (const NVNbufferBuilder *)&bb));
+        CHECK("NVNbuffer re-admits ordinary pool to gmem_map", in_table(va_late + 4096));
+        CHECK("ordinary NVNbuffer marks pool once without entering g_vbuf",
+              p_late.has_buf == 1 && p_late.addr_whole == 1 && ((const buf_t *)&b_late)->in_vbuf == 0 &&
+              atomic_load(&g_vbuf_n) == vbuf_n0 && atomic_load(&g_vbuf_gen) == vbuf_gen0);
+        // Subsequent ordinary buffer init/finalize on the marked pool takes neither g_mu nor g_vbuf
+        bb.off = 4096;
+        CHECK("second ordinary NVNbuffer init succeeds without touching g_vbuf",
+              h_nvnBufferInitialize(&b_late2, (const NVNbufferBuilder *)&bb) &&
+              ((const buf_t *)&b_late2)->in_vbuf == 0 &&
+              atomic_load(&g_vbuf_n) == vbuf_n0 && atomic_load(&g_vbuf_gen) == vbuf_gen0);
+
+        h_nvnBufferFinalize(&b_late2);
+        h_nvnBufferFinalize(&b_late);
+        h_nvnTextureFinalize(&t_part);
+        h_nvnTextureFinalize(&t_late);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p_full);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p_part);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p_late);
+
+        // Finalizing p_late drops its g_vtouch range so a new texture-only ordinary pool reusing m_late is skippable again
+        pool_t p_reuse;
+        pool_init_sz(&p_reuse, m_late, MB, UE_FLAGS);
+        (void)h_nvnMemoryPoolGetBufferAddress((const NVNmemoryPool *)&p_reuse);
+        NVNtexture t_reuse;
+        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&p_reuse, 0);
+        CHECK("reused ordinary pool memory has cleared flags and init succeeds", p_reuse.has_buf == 0 && h_nvnTextureInitialize(&t_reuse, &tb));
+        CHECK("reused ordinary pool is excluded from gmem_map after prior pool finalize", !in_table(va_late + 4096));
+        h_nvnTextureFinalize(&t_reuse);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p_reuse);
+        mtl_drain(); munmap(m_full, MB); munmap(m_part, 2 * MB); munmap(m_late, MB);
     }
 
     printf("t_sparse_seg: %d checks, %d failed\n", checks, failed);

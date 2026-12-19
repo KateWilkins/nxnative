@@ -98,7 +98,7 @@ rfs = shader_lib.romfs
 # Where they are depends on the machine (a drive with room for the trees and the games' NSP folders): set with --root / --games-dir or REGRESS_ROOT / REGRESS_GAMES, checked in main
 ROOT = Path(os.environ.get('REGRESS_ROOT', ''))
 GAMES = Path(os.environ.get('REGRESS_GAMES', ''))
-REWRITER = ('dm/tools/patch_nso.py', 'dm/tools/jump_solver.py', 'dm/tools/nso.py', 'dm/tools/mod_layout.py', 'dm/tools/nso_code.py', 'dm/tools/nso_asm.py', 'dm/tools/nso_syms.py', 'dm/tools/nso_match.py', 'dm/tools/sdk_patches.py', 'dm/tools/engine_patches.py', 'dm/tools/ue_cvar.py', 'dm/tools/ue_malloc.py', 'dm/tools/ue_region.py', 'dm/tools/ue_ring.py', 'dm/tools/fps_target.py', 'dm/tools/monolith_fps.py', 'dm/tools/monolith_region.py', 'dm/tools/loader_census.py', 'dm/tools/ue_fixed_rate.py', 'dm/tools/unity_fps.py', 'dm/tools/unity_bucket.py', 'dm/tools/snowdrop_pools.py')
+REWRITER = ('dm/tools/patch_nso.py', 'dm/tools/jump_solver.py', 'dm/tools/nso.py', 'dm/tools/mod_layout.py', 'dm/tools/nso_code.py', 'dm/tools/nso_asm.py', 'dm/tools/nso_syms.py', 'dm/tools/nso_match.py', 'dm/tools/sdk_patches.py', 'dm/tools/engine_patches.py', 'dm/tools/ue_cvar.py', 'dm/tools/ue_malloc.py', 'dm/tools/ue_region.py', 'dm/tools/ue_ring.py', 'dm/tools/fps_target.py', 'dm/tools/monolith_fps.py', 'dm/tools/monolith_region.py', 'dm/tools/re_engine_region.py', 'dm/tools/loader_census.py', 'dm/tools/ue_fixed_rate.py', 'dm/tools/unity_fps.py', 'dm/tools/unity_bucket.py', 'dm/tools/snowdrop_pools.py')
 HEAVY_EXE = {'clang', 'make', 'xcodebuild', 'ld', 'ld64', 'swift-frontend', 'dotnet', 'metal', 'metal-tt', 'air-tt', 'applegpu-nt', 'dmsh_xlate', 'spirv-cross'}   # jobs that skew a measurement
 HEAVY_PY = r'(dmsh_build|shader_split|own_compilers|patch_nso|vk_shaders)\.py'   # (the shared measuring rule)
 # Tolerances, from runs of one revision against itself (docs/development.md, The regression harness)
@@ -1996,6 +1996,12 @@ def report_md(rep):
          f"Baseline {rev(b)}" + (f", candidate {rev(c)}" if c else '') + f"; {rep['machine']['chip']}, macOS {rep['machine']['macos']}, {rep['machine']['xcode']}; {rep['secs']:g} s", '',
          '| game | status | shaders (base → cand) | newly failing | newly building | changed MSL | interface (new / known) | boot | fps p50 | frame p99 ms | peak MB | prepare s | new RED |',
          '|---|---|---|---|---|---|---|---|---|---|---|---|---|']
+    def chain_unexercised(ch):
+        bb, cb = ch.get('baseline') or {}, ch.get('candidate') or {}
+        bch, cch = bb.get('chain'), cb.get('chain')
+        ch_d = ch.get('changed') or {}
+        return bool(cb and bch and cch and bch != cch and ch_d.get('msl') == 0 and ch_d.get('shaders') == 0
+                    and not ch.get('newly_failing') and not ch.get('added_failing') and not ch.get('newly_passing'))
     for gid, g in rep['games'].items():
         ch = g.get('chain', {}); sm = g.get('smoke', {})
         bb, cb = ch.get('baseline') or {}, ch.get('candidate') or {}
@@ -2009,12 +2015,16 @@ def report_md(rep):
             if 'candidate' in sm: return f'{bv} → {cv}'
             return str(bv) if bv is not None else '–'
         nr = len((sm.get('diff') or {}).get('new_red', [])) if 'diff' in sm else '–'
+        ch_d = ch.get('changed') or {}
+        msl_col = '0 (unexercised)' if chain_unexercised(ch) else (ch_d.get('msl', '–') if cb else '–')
         L.append(f"| {g['name']} `{gid}` | **{g['status']}** | {shaders} | {len(ch.get('newly_failing', [])) if cb else '–'} | {len(ch.get('newly_passing', [])) if cb else '–'} | "
-                 f"{(ch.get('changed') or {}).get('msl', '–') if cb else '–'} | {itf_s} | {boot} | {mv('fps')} | {mv('frame_p99')} | {mv('peak_footprint_mb')} | {mv('prepare_s')} | {nr} |")
+                 f"{msl_col} | {itf_s} | {boot} | {mv('fps')} | {mv('frame_p99')} | {mv('peak_footprint_mb')} | {mv('prepare_s')} | {nr} |")
     for gid, g in rep['games'].items():
         L += ['', f"### {g['name']} `{gid}`: {g['status']}"]
         L += [f'- {x}' for x in g['reasons']] + [f'- known (baseline too): {x}' for x in g['known']]
         ch = g.get('chain', {})
+        if chain_unexercised(ch):
+            L.append(f"- note: chain changed (`{ch['baseline']['chain']}` → `{ch['candidate']['chain']}`) with 0 changed shaders (0 changed MSL) — this game did not exercise the chain change")
         for x in ch.get('newly_failing', [])[:30]: L.append(f"  - newly failing `{x['key']}` {x['status']}: {x['error'][:120]}")
         for x in ch.get('added_failing', [])[:30]: L.append(f"  - new shader failing `{x['key']}` {x['status']}: {x['error'][:120]}")
         for kind, text in LOSS_TEXT.items():

@@ -990,7 +990,9 @@ def bl_shader_archive(data, image, label):
         return glslc_shaders(raw, f'{label}#{member.filename}')
     return []
 
-SNOWDROP_RECORD = rb'[\xc5\xc6]\x00\xcd\xab'
+SNOWDROP_RECORD = rb'(?:[\xc5\xc6]\x00\xcd\xab|\xef\x02\xbc\xda)'
+SNOWDROP_NVN2 = b'\xef\x02\xbc\xda'
+SNOWDROP_TOC = b'WEST'
 def snowdrop_wrapped(d, label):
     """Shader cache records can themselves be SDF zstd chunks. Peek at the decoded header of each frame, and finish only frames starting with a cache record, not other assets.
     Incremental input keeps false frame magics and a large enclosing slice from causing an unbounded copy of all trailing bytes."""
@@ -1015,10 +1017,17 @@ def snowdrop_wrapped(d, label):
 
 
 def snowdrop_objects(raw, where):
-    """The shader objects of one decoded Snowdrop cache record: each GLSLC control section sits immediately before its code area; control +0x20 and +0x704 give their lengths"""
+    """The shader objects of one decoded Snowdrop cache record: each GLSLC / NVN2 control section sits immediately before its code area."""
     out = []
     for cm in re.finditer(re.escape(CTL_MAGIC), raw):
         c = cm.start()
+        if c + NVN2_KEY_CTL <= len(raw) and nvn2_ctl(raw[c:c + NVN2_KEY_CTL]):
+            nc, nk = struct.unpack_from('<I', raw, c + 0x30)[0], struct.unpack_from('<I', raw, c + 0x44)[0]
+            if nc < NVN2_KEY_CTL or nc & 3 or not nk or c + nc + nk > len(raw): continue
+            ctl, code = raw[c:c + nc], raw[c + nc:c + nc + nk]
+            st = nvn2_stage(ctl, code)
+            if st and not check(where, st, ctl, code): out.append((f'{where}:{c:#x}', st, ctl, code))
+            continue
         if c + 0x708 > len(raw): continue
         nc, nk = struct.unpack_from('<I', raw, c + 0x20)[0], struct.unpack_from('<I', raw, c + 0x704)[0]
         if nc < 0x760 or nc & 3 or nk < 0x34 or c + nc + nk > len(raw): continue
@@ -1026,6 +1035,122 @@ def snowdrop_objects(raw, where):
         st = glslc_stage(ctl, code)
         if st and not check(where, st, ctl, code): out.append((f'{where}:{c:#x}', st, ctl, code))
     return out
+
+
+def snowdrop_sdf_toc(path, label):
+    """Parse a Snowdrop v43+ WEST .sdftoc radix tree and return the .mcache entries grouped by package ID."""
+    with open(path, 'rb') as f: toc = f.read()
+    if len(toc) < 0x60 or toc[:4] != SNOWDROP_TOC: return {}
+    ver, raw_sz, comp_sz = struct.unpack_from('<3I', toc, 4)
+    if ver < 0x2b: return {}
+    start = len(toc) - comp_sz - 0x30
+    if start < 0x60 or toc[-0x30:-0x28] != b'massive\0' or toc[-8:] != b'ubisoft\0':
+        red(f'{label}: unexpected Snowdrop WEST v{ver} TOC layout')
+    try: data = zlib.decompress(toc[start:start + comp_sz])
+    except zlib.error as e: red(f'{label}: corrupt Snowdrop WEST TOC stream: {e}')
+    if len(data) != raw_sz: red(f'{label}: Snowdrop WEST TOC length {len(data)} != {raw_sz}')
+    by_pkg = {}
+    stack = [(0, '')]
+    while stack:
+        pos, prefix = stack.pop()
+        if pos >= len(data): continue
+        b = data[pos]
+        if b == 0: continue
+        if 1 <= b <= 0x1f:
+            stack.append((pos + 1 + b, prefix + data[pos + 1:pos + 1 + b].decode('latin1')))
+        elif 0x41 <= b <= 0x5a:
+            v = b - 0x41; has_sfx = v > 10; nparts = (v - 11) if has_sfx else v; p = pos + 1; parts = []
+            if nparts > 0:
+                p += 4; dlen = data[p] & 3; p += 1
+                if dlen: p += dlen + 8
+                for _ in range(nparts):
+                    fl = data[p]; p += 1
+                    rlen = (fl & 3) + 1
+                    rsize = int.from_bytes(data[p:p + rlen], 'little'); p += rlen
+                    if fl & 0x20:
+                        ctype = data[p]; sb_ = data[p + 1]; p += 2
+                        cl1, cl2 = sb_ & 0xf, sb_ >> 4
+                        csize = int.from_bytes(data[p:p + cl1], 'little') if cl1 else 0; p += cl1 + cl2
+                    else:
+                        ctype, csize = 0, rsize
+                    streamed = (fl >> 6) & 1; olen = (fl >> 2) & 7
+                    off = int.from_bytes(data[p:p + olen], 'little') if olen else 0; p += olen
+                    pkg = struct.unpack_from('<H', data, p)[0]; p += 2
+                    blks = ()
+                    if ctype != 0 and not streamed and rsize > 0x10000:
+                        nb = (rsize + 0xffff) >> 16
+                        if nb > 1: blks = struct.unpack_from(f'<{nb}H', data, p); p += nb * 2
+                    parts.append((pkg, off, rsize, csize, ctype, blks))
+            name = prefix
+            if has_sfx:
+                sn = data[p]; p += 1
+                name = prefix + data[p:p + sn].decode('latin1'); p += sn
+            if name.endswith('.mcache'):
+                for pkg, off, rsize, csize, ctype, blks in parts:
+                    by_pkg.setdefault(pkg, []).append((off, rsize, csize, ctype, blks, name))
+        else:
+            right = struct.unpack_from('<I', data, pos + 1)[0]
+            stack.append((right, prefix))
+            stack.append((pos + 5, prefix))
+    return by_pkg
+
+
+def snowdrop_sdf_jobs(files, heads):
+    """Snowdrop v43+ WEST .sdftoc archives (Star Wars Outlaws): read only indexed .mcache shader entries from sibling BERG .sdfdata slices."""
+    jobs, taken = [], set()
+    by_dir = {}
+    for p, r in files: by_dir.setdefault(os.path.dirname(p), []).append((p, r))
+    for p, r in files:
+        h = heads[p]
+        if not p.endswith('.sdftoc') or len(h) < 8 or h[:4] != SNOWDROP_TOC or struct.unpack_from('<I', h, 4)[0] < 0x2b:
+            continue
+        by_pkg = snowdrop_sdf_toc(p, '/' + r)
+        if not by_pkg: continue
+        taken.add(p)
+        pkg_files = {}
+        for sp, sr in by_dir.get(os.path.dirname(p), ()):
+            if sp.endswith('.sdfdata') and heads[sp][:4] == b'BERG':
+                taken.add(sp)
+                m = re.match(r'^sdf-[^-]+-(\d+)', os.path.basename(sp))
+                if m: pkg_files[int(m.group(1))] = (sp, sr)
+        for pkg, items in sorted(by_pkg.items()):
+            if pkg not in pkg_files: red(f'/{r}: missing Snowdrop SDF package {pkg} for .mcache shaders')
+            sp, sr = pkg_files[pkg]
+            items.sort()
+            jobs.append((sp, sr, (SNOWDROP_TOC, items)))
+    return jobs, taken
+
+
+def snowdrop_sdf_shaders(path, rel, items, found):
+    """Extract NVN2 shader objects from indexed Snowdrop v43 .mcache entries (stored or Oodle-compressed)."""
+    with open(path, 'rb') as f:
+        for off, rsize, csize, ctype, blks, name in items:
+            where = f'/{rel}#SNOWDROP@{name}'
+            f.seek(off)
+            if ctype == 0:
+                raw = f.read(rsize)
+            elif ctype == 2:
+                if blks:
+                    parts, done = [], 0
+                    for bsz in blks:
+                        want = min(0x10000, rsize - done)
+                        parts.append(f.read(want) if bsz == 0 else oodle(f.read(bsz), want))
+                        done += want
+                    raw = b''.join(parts)
+                else:
+                    raw = oodle(f.read(csize), rsize)
+            else:
+                red(f'{where}: unsupported Snowdrop SDF compression type {ctype}')
+            if len(raw) != rsize: red(f'{where}: decoded {len(raw)} bytes, expected {rsize}')
+            if raw[:4] == SNOWDROP_NVN2:
+                if len(raw) < 20: red(f'{where}: truncated Snowdrop cache header')
+                nraw, nstored = struct.unpack_from('<II', raw, 12)
+                if not nstored or 20 + nstored > len(raw): red(f'{where}: stored bytes out of bounds')
+                body = zlib.decompress(raw[20:20 + nstored])
+                if len(body) != nraw: red(f'{where}: expected {nraw} raw bytes, got {len(body)}')
+                found.extend(snowdrop_objects(body, where))
+            else:
+                found.extend(snowdrop_shaders(raw, where, wrapped=False))
 
 
 SNOWDROP_CACHE = b'\xd4\x00\xcd\xab'   # 0xabcd00d4: the decoded head of a bare cache record (.mcache), then its kind, 0 and twice the length of what follows its 20-byte header
@@ -1535,7 +1660,7 @@ def ipk_shaders(path, rel, out):
     with open(path, 'rb') as f:
         h = f.read(0x30)
         if len(h) < 0x30: red(f'{label}: {len(h)} bytes, shorter than a UbiArt IPK header (0x30)')
-        ver, _plat, base, n = struct.unpack_from('>IIII', h, 4)
+        ver, plat, base, n = struct.unpack_from('>IIII', h, 4)
         if ver not in (5, 7): red(f'{label}: UbiArt IPK version {ver} (only versions 5 and 7 are read)')
         hdr_len = 0x30 if ver == 5 else 0x38
         if hdr_len > 0x30:
@@ -1543,7 +1668,9 @@ def ipk_shaders(path, rel, out):
             if len(h) < hdr_len: red(f'{label}: {len(h)} bytes, shorter than a UbiArt IPK header ({hdr_len:#x})')
         t = f.read(max(base - hdr_len, 0))
         if base < hdr_len or len(t) != base - hdr_len: red(f'{label}: the IPK header puts its data at {base:#x}, outside the file')
-        p = 0
+        # Version 7 on platform 12 (Valiant Hearts) repeats the file count at +0x38
+        # instead of +0x34. Check the platform too: a single entry's offset count can also be 1.
+        p = 4 if ver == 7 and plat == 12 and h[0x34:] == bytes(4) and t[:4] == h[0x10:0x14] else 0
         for i in range(n):
             try:
                 noff, size, csize = struct.unpack_from('>III', t, p); p += 20
@@ -5747,16 +5874,23 @@ def vfs2_shaders(d, label):
     if len(d) < start + 12 or (not v3 and d[:4] != VFS2): red(f'{label}: truncated VFS2 header ({len(d)} bytes)')
     with memoryview(d) as mv:
         align = field(mv, '<I', 4, label)[0] if v3 else 1
-        if align not in (1, 16): red(f'{label}: invalid VFS alignment {align}')
+        if align not in (1, 16, 32): red(f'{label}: invalid VFS alignment {align}')
         ndir, = field(mv, '<I', start, f'{label} VFS2 header')
         if ndir > (len(mv) - start - 12) // 20: red(f'{label}: VFS2 directory table ({ndir} entries) lies outside the {len(mv):#x} bytes there are')
         file_count_at = start + 4 + ndir * 20
         nfile, = field(mv, '<I', file_count_at, f'{label} VFS2 file count')
         file_off = file_count_at + 4
         if nfile > (len(mv) - file_off - 4) // 24: red(f'{label}: VFS2 file table ({nfile} entries) lies outside the {len(mv):#x} bytes there are')
-        names_off_at = file_off + nfile * 24
-        names_off, = field(mv, '<I', names_off_at, f'{label} VFS2 name table offset')
-        data_start = (names_off_at + 4 + align - 1) & -align
+        # Both VFS3 layouts use 16-byte alignment. Identify 40-byte records by the
+        # 64-bit pointer after them and the matching count at the name table.
+        wide_at = file_off + nfile * 40
+        wide = False
+        if v3 and wide_at + 8 <= len(mv):
+            ptr, = struct.unpack_from('<Q', mv, wide_at)
+            wide = wide_at + 8 <= ptr <= len(mv) - 4 and struct.unpack_from('<I', mv, ptr)[0] == nfile
+        names_off_at = wide_at if wide else file_off + nfile * 24
+        names_off, = field(mv, '<Q' if wide else '<I', names_off_at, f'{label} VFS name table offset')
+        data_start = (names_off_at + (8 if wide else 4) + align - 1) & -align
         data_end = names_off if names_off else len(mv)
         if names_off and not data_start <= names_off <= len(mv):
             red(f'{label}: VFS2 name table offset {names_off:#x} lies outside [{data_start:#x}, {len(mv):#x}]')
@@ -5794,7 +5928,9 @@ def vfs2_shaders(d, label):
             return res
         found = []
         data_span = data_end - data_start
-        for i, (_, _, flg, dir_idx, off, sz) in enumerate(struct.iter_unpack('<6I', mv[file_off:names_off_at])):
+        for i, record in enumerate(struct.iter_unpack('<QQQ4I' if wide else '<6I', mv[file_off:names_off_at])):
+            if wide: off, sz, raw, _, _, flg, dir_idx = record
+            else: _, _, flg, dir_idx, off, sz = record
             if ndir and dir_idx >= ndir: red(f'{label}: VFS2 entry #{i} names directory {dir_idx} of {ndir}')
             if fnames is not None and dnames is not None:
                 dn = dir_path(dir_idx, dnames) if ndir else ''
@@ -5804,6 +5940,18 @@ def vfs2_shaders(d, label):
             if off > data_span or sz > data_span - off:
                 red(f'{label}: VFS2 entry {where} ({sz:#x} bytes at {off:#x}) lies outside the {data_span:#x}-byte data section')
             at, mode = data_start + off, flg & 7
+            if wide:
+                if not where.lower().endswith(('.vs', '.ps', '.gs', '.cs', '.cache')): continue
+                if not 0 < raw <= 128 << 20: red(f'{label}/{where}: invalid VFS3 decoded length {raw}')
+                if mode == 0 and sz == raw:
+                    body = bytes(mv[at:at + sz])
+                elif mode == 3:
+                    with mv[at:at + sz] as frame:
+                        try: body = zstd_block(frame, raw)
+                        except zstd_mod().ZstdError as e: red(f'{label}/{where}: invalid VFS3 zstd frame ({e})')
+                else: red(f'{label}/{where}: invalid VFS3 encoding {mode} or stored length {sz}')
+                found.extend(glslc_shaders(body, f'{label}/{where}'))
+                continue
             if v3:
                 if not where.endswith('.pac'): continue
                 body = vfs_pack(mv[at:at + sz], mode, f'{label}/{where}')
@@ -7192,8 +7340,14 @@ def scan_file_in(args):
             except ValueError as err: red(str(err))
             scan_blob(d, f'/{rel}#{e[0]}', found)
         return rel, uniq_keys(found), var_pairs(found), trees
+    if len(args) > 2 and args[2][0] == SNOWDROP_TOC:
+        snowdrop_sdf_shaders(path, rel, args[2][1], found)
+        return rel, uniq_keys(found), var_pairs(found), trees
     if len(args) > 2 and args[2][0] == b'ARH':
         arh_shaders(path, rel, args[2][1], found)
+        return rel, uniq_keys(found), var_pairs(found), trees
+    if len(args) > 2 and args[2][0] == BIGANT_BLOB:
+        found = bigant_blob_shaders(path, '/' + rel, *args[2][1:])
         return rel, uniq_keys(found), var_pairs(found), trees
     if head[:4] == NLG_DICT:
         nlg_shaders(path, '/' + rel, found)
@@ -7645,15 +7799,44 @@ def scan_batch(jobs):   # scan_file over a batch of jobs, in a pool worker
 
 def pooled(ex, jobs, total, start=0, chunk=1):
     """scan_file over jobs in the pool, the results in job order, with a 'progress: <done>/<total>' line at most twice a second (the NSP script shows it as
-    the stage's count). The count is of the jobs finished in any order: counted in order it would stall behind one slow archive range while the others finish"""
+    the stage's count). The count is of the jobs finished in any order: counted in order it would stall behind one slow archive range while the others finish.
+    A batch that failed is not counted. A worker that dies (macOS kills a process that runs the Mac out of memory) fails every batch not finished with
+    BrokenProcessPool: counted, they showed every job done ('progress: 535/535') and the traceback named no file (GitHub issue #3946). The batches that were
+    running or next in line are the first unfinished ones in submission order, as the pool hands them out: a red line names their unique files, largest first"""
     batches = [jobs[i:i + chunk] for i in range(0, len(jobs), chunk)]
-    futures = {ex.submit(scan_batch, b): len(b) for b in batches}
+    futures, broken = {}, None
+    for b in batches:
+        try: futures[ex.submit(scan_batch, b)] = b
+        except cf.BrokenExecutor as e: broken = e; break
     done, pending, shown = start, set(futures), 0.0
     while pending:
         finished, pending = cf.wait(pending, timeout=0.5)
-        done += sum(futures[f] for f in finished)
+        done += sum(len(futures[f]) for f in finished if not f.cancelled() and f.exception() is None)
         if not pending or time.monotonic() - shown >= 0.5: print(f'progress: {done}/{total}', flush=True); shown = time.monotonic()
-    return [r for f in futures for r in f.result()]
+    lost = [b for f, b in futures.items() if not f.cancelled() and isinstance(f.exception(), cf.BrokenExecutor)]
+    if lost: print(f'[RED] {lost_files(lost[:getattr(ex, "_max_workers", 1) + 1])}', flush=True)
+    res = [r for f in futures for r in f.result()]
+    if broken is not None: raise broken
+    return res
+
+
+def lost_files(batches, most=8):
+    """The red line for a pool that broke: the unique files of the batches a dead worker could have held, largest first with their sizes (a job is (path, relative path, …))"""
+    by_rel = {}
+    for b in batches:
+        for job in b:
+            path, rel = (job[0], job[1]) if isinstance(job, tuple) and len(job) > 1 else (None, str(job))
+            if rel in by_rel: continue
+            try: size = os.path.getsize(path) if isinstance(path, str) else -1
+            except OSError: size = -1
+            by_rel[rel] = size
+    sized = sorted(by_rel.items(), key=lambda x: -x[1])
+    names = ', '.join(f'{rel} ({size / 2**20:.1f} MB)' if size >= 0 else rel for rel, size in sized[:most])
+    more = f' and {len(sized) - most} more' if len(sized) > most else ''
+    subject = names if len(sized) == 1 else f'one of these {len(sized)} files: {names}{more}'
+    tail = '' if len(sized) == 1 else ', and the largest file here is the likeliest one'
+    return (f'a worker of the split pool ended abruptly while scanning {subject}. macOS kills a process that runs the Mac '
+            f"out of memory (Console's crash or jetsam report for the Python process says so){tail}")
 
 
 def file_heads(paths):   # the five archive finders share one read per path
@@ -7684,6 +7867,117 @@ def diesel_jobs(files):
         except (OSError, ValueError, struct.error, zlib.error) as e:
             red(f'{rel}: {e}')
     return jobs, packs
+
+
+BIGANT_BLOB = b'BLOB'
+BIGANT_SHADERS_HASH = 0xe45e4095ee55f1e2   # lowercase FNV-1a 64-bit hash of "shaders.blob" (Cricket 24 main 0xb92c0)
+
+
+def bigant_unchunk(buf, expect, where):
+    """Big Ant blob stream: stored raw or a sequence of [u32 chunk_size (including the 4-byte prefix)][zstd frame] chunks."""
+    if len(buf) == expect and not (len(buf) >= 8 and buf[4:8] == ZSTD_MAGIC):
+        return bytes(buf)
+    pos, out, zstd = 0, bytearray(), zstd_mod()
+    while pos < len(buf):
+        csz = field(buf, '<I', pos, where)[0]
+        if csz < 8 or pos + csz > len(buf) or buf[pos + 4:pos + 8] != ZSTD_MAGIC:
+            red(f'{where}: invalid chunked zstd frame at {pos:#x} (size {csz:#x})')
+        try:
+            out.extend(zstd.decompress(buf[pos + 4:pos + csz]))
+        except Exception as e:
+            red(f'{where}: chunked zstd decode failed at {pos:#x}: {e}')
+        pos += csz
+    if len(out) != expect:
+        red(f'{where}: decompressed {len(out):#x} bytes, blobset expects {expect:#x}')
+    return bytes(out)
+
+
+def bigant_blob_shaders(path, label, main_comp, main_decomp, vram_comp, vram_decomp):
+    """Big Ant Studios shaders.blob (Cricket 24): two chunked-zstd streams (CPU metadata + NVN control sections, then GPU code pool).
+    Header +0x28 / +0x2c hold signed self-relative offsets to the graphics and compute program tables (u32 count, then 0x80-byte entries)."""
+    with open(path, 'rb') as f:
+        raw = f.read()
+    if len(raw) != main_comp + vram_comp:
+        red(f'{label}: size {len(raw):#x} does not match blobset main {main_comp:#x} + vram {vram_comp:#x}')
+    main_d = bigant_unchunk(raw[:main_comp], main_decomp, f'{label} main')
+    vram_d = bigant_unchunk(raw[main_comp:], vram_decomp, f'{label} vram')
+    out = []
+
+    def read_stage(where, code_off, ctl_at, expect_cs=False):
+        ctl_head = span(main_d, ctl_at, 0x24, where)
+        ctl = span(main_d, ctl_at, ctl_len(ctl_head), where)
+        ncode = field(ctl, '<I', 0x704, where)[0]
+        code = span(vram_d, code_off, ncode, where)
+        st = 'cs' if expect_cs else sph_stage(code)
+        if not st:
+            red(f'{where}: unknown shader stage')
+        why = check(where, st, ctl, code)
+        if why:
+            red(f'{where}: {why}')
+        return st, bytes(ctl), bytes(code)
+
+    g_rel = field(main_d, '<i', 0x28, label)[0]
+    g_at = 0x28 + g_rel
+    g_count = field(main_d, '<I', g_at, f'{label} gfx table')[0]
+    for i in range(g_count):
+        ent = g_at + 4 + i * 0x80
+        nst = field(main_d, '<I', ent, f'{label} gfx[{i}]')[0]
+        if nst > 5:
+            red(f'{label} gfx[{i}]: invalid stage count {nst}')
+        for s in range(nst):
+            where = f'{label} gfx[{i}].{s}'
+            code_off, ctl_rel = field(main_d, '<Ii', ent + 4 + s * 8, where)
+            st, ctl, code = read_stage(where, code_off, ent + 8 + s * 8 + ctl_rel)
+            out.append((f'{label}#var{i}', st, ctl, code))
+
+    c_rel = field(main_d, '<i', 0x2c, label)[0]
+    c_at = 0x2c + c_rel
+    c_count = field(main_d, '<I', c_at, f'{label} cs table')[0]
+    for i in range(c_count):
+        ent = c_at + 4 + i * 0x80
+        where = f'{label} cs[{i}]'
+        code_off, ctl_rel = field(main_d, '<Ii', ent, where)
+        st, ctl, code = read_stage(where, code_off, ent + 4 + ctl_rel, expect_cs=True)
+        out.append((f'{label}#cs{i}', st, ctl, code))
+    return out
+
+
+def bigant_blobset_jobs(files, heads):
+    """Big Ant Studios BLOB index (data-0.blobset.nx): claims its hashed data/<hh>/<14hex> members and schedules shaders.blob only."""
+    jobs, claimed = [], set()
+    by_path = dict(files)
+    for p, rel in files:
+        if heads[p][:4] != BIGANT_BLOB or len(heads[p]) < 8:
+            continue
+        count = struct.unpack_from('<I', heads[p], 4)[0]
+        if not count or os.path.getsize(p) != 8 + 24 * count:
+            continue
+        with open(p, 'rb') as f:
+            data = f.read()
+        hashes = struct.unpack_from(f'<{count}Q', data, 8)
+        hash_set = set(hashes)
+        base_dir = os.path.dirname(p)
+        prefix = base_dir + '/' if base_dir else ''
+        claimed.add(p)
+        for fp, _ in files:
+            if not fp.startswith(prefix):
+                continue
+            sub = fp[len(prefix):]
+            if len(sub) == 17 and sub[2] == '/':
+                try:
+                    h = int(sub[:2] + sub[3:], 16)
+                except ValueError:
+                    continue
+                if h in hash_set:
+                    claimed.add(fp)
+        if BIGANT_SHADERS_HASH in hash_set:
+            idx = hashes.index(BIGANT_SHADERS_HASH)
+            sizes = struct.unpack_from('<4I', data, 8 + 8 * count + 16 * idx)
+            sp = os.path.join(base_dir, f'{BIGANT_SHADERS_HASH >> 56:02x}', f'{BIGANT_SHADERS_HASH & ((1 << 56) - 1):014x}')
+            if sp not in by_path:
+                red(f'{rel}: blobset lists shaders.blob ({sp}) but file is missing')
+            jobs.append((sp, by_path[sp], (BIGANT_BLOB, *sizes)))
+    return jobs, claimed
 
 
 def plan_jobs(files, heads, romfs_v, main_v):
@@ -7725,9 +8019,11 @@ def plan_jobs(files, heads, romfs_v, main_v):
     kt_jobs, kits = kit_jobs(files)   # Unravel TWO's KIT shards: chained LZ4 resources and Phyre effects
     tt_jobs, ttdats = ttdat_jobs(files)   # TT Games' DATs: only indexed .nnx_shaders, Oodle through the game's own decoder
     dn_jobs, datnxs = datnx_jobs(files)   # TT Games / Double Eleven .DATNX archives: raw and LZHAM resources probed with ttdat_programs
+    sd_jobs, sdfs = snowdrop_sdf_jobs(files, heads)   # Snowdrop v43+ WEST .sdftoc archives (Star Wars Outlaws), indexed .mcache shader records (stored or Oodle)
     pk_jobs, pkas = falcom_pka_jobs(starting(FALCOM_PKA))   # PH3/Falcom deduplicated .pka archives (Trails into Reverie)
-    big += vc_work + ea_work + diesel_work + pak_jobs + tr_jobs + ue_jobs + bd_jobs + arc_jobs + pz_jobs + ck_jobs + mv_jobs + d3_jobs + ca_jobs + cr_jobs + zp_jobs + ah_jobs + fb_jobs + fg_jobs + pd_jobs + rp_jobs + ls_jobs + kt_jobs + tt_jobs + dn_jobs + pk_jobs + idcl_jobs(idcl_files)
-    files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in paks and p not in trp and p not in uep and p not in bdts and p not in arcs and p not in pkzs and p not in cpks and p not in mvgls and p not in d3s and p not in cascs and p not in cras and p not in zips and p not in arhs and p not in fbs and p not in forges and p not in pdats and p not in rpfs and p not in lsps and p not in kits and p not in ttdats and p not in datnxs and p not in ea_paths and p not in pkas]
+    ba_jobs, ba_paths = bigant_blobset_jobs(files, heads)   # Big Ant Studios data-0.blobset.nx (Cricket 24): schedules shaders.blob and skips hashed non-shader assets
+    big += ba_jobs + vc_work + ea_work + diesel_work + pak_jobs + tr_jobs + ue_jobs + bd_jobs + arc_jobs + pz_jobs + ck_jobs + mv_jobs + d3_jobs + ca_jobs + cr_jobs + zp_jobs + ah_jobs + fb_jobs + fg_jobs + pd_jobs + rp_jobs + ls_jobs + kt_jobs + tt_jobs + dn_jobs + sd_jobs + pk_jobs + idcl_jobs(idcl_files)
+    files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in ba_paths and p not in paks and p not in trp and p not in uep and p not in bdts and p not in arcs and p not in pkzs and p not in cpks and p not in mvgls and p not in d3s and p not in cascs and p not in cras and p not in zips and p not in arhs and p not in fbs and p not in forges and p not in pdats and p not in rpfs and p not in lsps and p not in kits and p not in ttdats and p not in datnxs and p not in ea_paths and p not in sdfs and p not in pkas]
     return big, files
 
 
@@ -7888,10 +8184,23 @@ def main():
         if TARGET_NVN2 is not None:
             found = [x for x in found if bool(nvn2_ctl(x[2])) == TARGET_NVN2]
         results.append(('main', uniq_keys(found, registered), var_pairs(found), {}))
+    aoc_ued = os.environ.get('DM_AOC_UE_SHADERS')
     for romfs in dlc_v:
         name = os.path.basename(os.path.normpath(romfs))
-        tag = 'aoc/' + (name.removesuffix('.img') if is_image(romfs) else name)
-        files += source_files(romfs, tag)
+        dlc_id = name.removesuffix('.img') if is_image(romfs) else name
+        tag = 'aoc/' + dlc_id
+        dlc_files = source_files(romfs, tag)
+        files += dlc_files
+        dlc_dir = os.path.join(aoc_ued, dlc_id) if aoc_ued else ''
+        names = sorted(f for f in os.listdir(dlc_dir) if f.endswith('.ushaderbytecode') and not f.startswith('._')) if dlc_dir and os.path.isdir(dlc_dir) else []
+        if not names and any(p.endswith(('.pak', '.utoc')) for p, _ in dlc_files) and (uepak.unreal_paks(romfs, inline=False, mains=main_v) or uepak.io_shader_tocs(romfs)):
+            red(f'{tag}: the DLC has Unreal shader code archives, but none were decoded into {dlc_dir or "DM_AOC_UE_SHADERS"} (the NSP script writes them)')
+        if names:
+            found = []
+            for nm in names: found += ue_shaders(open(os.path.join(dlc_dir, nm), 'rb').read(), f'/{tag}/ue_shaders/{nm}')
+            if TARGET_NVN2 is not None:
+                found = [x for x in found if bool(nvn2_ctl(x[2])) == TARGET_NVN2]
+            results.append((f'{tag}/ue_shaders', uniq_keys(found, registered), var_pairs(found), {}))
     sib_roms = sibling_v if TARGET_NVN2 else []
     for romfs in sib_roms:
         name = os.path.basename(os.path.normpath(romfs))
