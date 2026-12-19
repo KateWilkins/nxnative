@@ -4842,6 +4842,7 @@ def _main(args, cleanup):
     shader_files = SHADER_FILES if args.shader_files is None else args.shader_files
     if shader_files and (mac or prepare_xcode): raise BuildError('SHADER_FILES / --shader-files shapes the IPA for install tools that cannot copy a large file: it cannot be combined with ' + (f'--platform {platform}' if mac else '--prepare-xcode, which Xcode installs'))
     gpu_opt = (args.gpu or PSO_GPUS).strip()
+    if not gpu_opt and platform == 'visionos': gpu_opt = 'g17g'
     if gpu_opt and not gamemod.valid_gpu_list(gpu_opt, allow_none=True):
         raise BuildError(f'--gpu / PSO_GPUS takes GPU architectures such as g18p,g17p, or none: {gpu_opt}')
     raw_input = Path(os.path.expanduser(args.nsp_dir or NSP_DIR or ask('NSP folder: ', 'the NSP folder'))).resolve()
