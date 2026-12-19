@@ -162,6 +162,10 @@ struct PlayWindow: View {
         .onChange(of: curvedShowing, initial: true) { _, _ in Engine.showScreen(curved: curvedShowing, stereo: stereoShowing) }
         .onChange(of: stereoShowing, initial: true) { _, _ in Engine.showScreen(curved: curvedShowing, stereo: stereoShowing) }
         .onChange(of: model.stereoDepth, initial: true) { _, depth in Engine.setStereoDepth(Float(depth)) }
+        .onChange(of: model.flatHud, initial: true) { _, on in
+            Engine.setFlatHud(on)
+            Engine.log("stereo portal: flat HUD \(on ? "on" : "off")")
+        }
         // Logged in 10 % steps: logging every 1 % wrote a line per step while the slider was dragged.
         .onChange(of: Int((model.stereoDepth * 10).rounded()) * 10) { _, bucket in Engine.log("stereo portal: depth \(bucket) %") }
         .onChange(of: (model.curveAmount * 100).rounded()) { _, percent in Engine.log("curved: curvature \(Int(percent)) %") }

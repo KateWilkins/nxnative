@@ -11191,6 +11191,9 @@ static dm_present_stereo_fn g_present_stereo;
 static _Atomic int g_stereo_on;
 void dm_present_stereo_set(dm_present_stereo_fn fn) { g_present_stereo = fn; }
 void dm_stereo_set(int on) { atomic_store_explicit(&g_stereo_on, on ? 1 : 0, memory_order_release); }
+static _Atomic int g_stereo_hud_on = 0;   // Settings "Flat HUD", default off
+void dm_stereo_hud_set(int on) { atomic_store_explicit(&g_stereo_hud_on, on ? 1 : 0, memory_order_release); }
+static inline int stereo_hud_flat_on(void) { return atomic_load_explicit(&g_stereo_hud_on, memory_order_acquire); }
 #define SDG_MAX 64
 #define SDEPTH_RING 3
 typedef struct {
@@ -11210,6 +11213,7 @@ static id<MTL4CommandBuffer> g_sdepth_cb[SDEPTH_RING];
 static uint64_t g_sdepth_ev_val[SDEPTH_RING];
 static id<MTLSharedEvent> g_sdepth_ev;
 static uint64_t g_sdepth_seq;
+static _Atomic uint64_t g_sdepth_cmt;   // the last stereo depth snapshot the encode thread has committed (its g_sdepth_seq value)
 static int g_sdepth_next;
 static int stereo_diag_on(void) {
     static int v = -1;
@@ -11414,6 +11418,9 @@ static void stereo_depth_release_ring(void) {
 static id<MTLTexture> stereo_hud_present(id<MTLTexture> src, const int crop[4], id<MTLTexture> dsnap, int k, id<MTL4CommandBuffer> cb);
 static void shud_release(void); static void shud_frame_reset(void);
 static int shud_allocated(void);
+static void shud_pp_check_later(id<MTLBuffer> bp, id<MTLBuffer> bq, uint64_t v);   // DM_STEREO_DIAG one-shot pre/post check
+static void shud_pp_encode(id<MTL4CommandBuffer> cb);
+static id<MTLBuffer> g_shud_pp_pre, g_shud_pp_post; static NSUInteger g_shud_pp_row; static int g_shud_pp_done;
 // Snapshots the winning depth texture on g_q4 before the next frame's render passes overwrite it, signaling g_sdepth_ev.
 static id<MTLTexture> stereo_depth_snapshot(id<MTLTexture> dsrc, uint64_t *out_ev, id<MTLTexture> src, const int crop[4], id<MTLTexture> *out_hud) {
     if (out_ev) *out_ev = 0;
@@ -11421,6 +11428,7 @@ static id<MTLTexture> stereo_depth_snapshot(id<MTLTexture> dsrc, uint64_t *out_e
     if (!g_sdepth_ev) g_sdepth_ev = [g_dev newSharedEvent];
     if (!g_sdepth_ev) return nil;
     int k = g_sdepth_next++ % SDEPTH_RING;
+    if (g_sdepth_ev_val[k] && rec_on() && g_rb_started) rec_note_wait(&g_sdepth_cmt, g_sdepth_ev_val[k]);   // deferred: the slot's previous snapshot must be committed before its allocator is reset
     if (g_sdepth_ev_val[k] && g_sdepth_ev.signaledValue < g_sdepth_ev_val[k]) {
         [g_sdepth_ev waitUntilSignaledValue:g_sdepth_ev_val[k] timeoutMS:50];
     }
@@ -11455,10 +11463,23 @@ static id<MTLTexture> stereo_depth_snapshot(id<MTLTexture> dsrc, uint64_t *out_e
     if (out_hud) *out_hud = stereo_hud_present(src, crop, dst, k, cb);   // flat HUD mask into this slot, same command buffer and event
     cb_end(cb, nil);
     uint64_t v = ++g_sdepth_seq;
-    pthread_mutex_lock(&g_res_commit_mu);
-    [g_q4 commit:&cb count:1];
-    [g_q4 signalEvent:g_sdepth_ev value:v];
-    pthread_mutex_unlock(&g_res_commit_mu);
+    id<MTLBuffer> pp_pre = g_shud_pp_pre, pp_post = g_shud_pp_post;   // DM_STEREO_DIAG: the one-shot pre/post readback encoded on this command buffer, nil otherwise
+    g_shud_pp_pre = nil; g_shud_pp_post = nil;
+    if (rec_on() && g_rb_started) {   // a block of the encode thread's queue, behind the frame's recorded passes and HUD pre/post copies (as snap_take)
+        if (on_sub_thread()) rec_publish();
+        rec_blk *b = rec_own_begin();
+        rec_t *r = rec_own_put(b, RO_COMMIT_REAL, 2); r->a[0] = 0; r->a[1] = rec_obj(cb); r->a[2] = (uintptr_t)"encode thread (stereo depth snapshot)";
+        r = rec_own_put(b, RO_SIGNAL, 1); r->a[0] = rec_obj(g_sdepth_ev); r->a[1] = v;
+        r = rec_own_put(b, RO_NOTE, 0); r->a[0] = (uint64_t)(uintptr_t)&g_sdepth_cmt; r->a[1] = v;
+        rec_own_push(b);
+    } else {
+        pthread_mutex_lock(&g_res_commit_mu);
+        [g_q4 commit:&cb count:1];
+        [g_q4 signalEvent:g_sdepth_ev value:v];
+        pthread_mutex_unlock(&g_res_commit_mu);
+        atomic_store(&g_sdepth_cmt, v);
+    }
+    if (pp_pre && pp_post) shud_pp_check_later(pp_pre, pp_post, v);
     g_sdepth_ev_val[k] = v;
     if (out_ev) *out_ev = v;
     return dst;
@@ -11535,7 +11556,7 @@ static void stereo_diag_present(id<MTLTexture> src, const int crop[4], id<MTLTex
 // OoT (diag3 log): target 2560x1440 RG11B10Float, 61-65 draws, cut 0 or 1 (a 4-draw pass sometimes comes first); then a 2-draw pass on the target,
 // then a 1-draw pass into the presented 2560x1440 RGBA8Unorm_sRGB.
 // A colour-only pass reads what the colour-only pass before it wrote when it begins within SHUD_GAP passes of that pass's end.
-// Next frame: before the target's (cut+1)-th colour-only pass the target is copied to g_shud_pre (the scene before the HUD, if that pass is the HUD
+// Next frame: before each colour-only pass on the learned target after a depth pass (until one is the HUD) the target is copied to g_shud_pre (the scene before the HUD, if that pass is the HUD
 // pass); when a pass that reads the target begins after the HUD began, the target holds the scene with the HUD and is copied to g_shud_post, before
 // anything can reuse it. At present the R8 mask (pixels the HUD changed) is computed from the two copies into the frame's ring slot, on the depth
 // snapshot's command buffer and event. If the learned pass was not a HUD pass this frame, no mask is passed (the HUD is warped as before) for it.
@@ -11557,6 +11578,7 @@ static uint64_t g_shud_hud_pass; static uint32_t g_shud_hud_draws;
 static id<MTLTexture> g_shud_target_tex, g_shud_pre, g_shud_post, g_shud_ring[SDEPTH_RING];
 static id<MTLComputePipelineState> g_shud_pso; static id<MTL4ArgumentTable> g_shud_at; static int g_shud_pso_failed;
 static uint64_t g_shud_frames, g_shud_masked_frames;
+static id<MTLTexture> g_shud_last_mask; static int g_shud_held;   // last mask passed, and whether the previous frame held it
 static int g_shud_last_logged = -1;
 
 static const void *shud_root(id<MTLTexture> t, NSUInteger level, unsigned long *w, unsigned long *h) {
@@ -11588,6 +11610,7 @@ static void shud_release(void) {
     g_shud_pre = nil; g_shud_post = nil; g_shud_target_tex = nil;
     if (rem.count) snap_res_remove_many(rem);
     g_shud_tgt = NULL; g_shud_learned = 0; g_shud_cn = 0; g_shud_prev_tex = NULL; g_shud_last_logged = -1;
+    g_shud_last_mask = nil; g_shud_held = 0;
     if (g_shud_frames && stereo_diag_on()) MLOG("[stereo-diag] hud: released (%llu frames tracked, %llu with a mask)", (unsigned long long)g_shud_frames, (unsigned long long)g_shud_masked_frames);
     g_shud_frames = g_shud_masked_frames = 0;
 }
@@ -11635,9 +11658,14 @@ static void shud_take_post(void) {
 // rp_begin_ex_, before the pass opens (no encoder open)
 static void stereo_hud_pass_begin(MTL4RenderPassDescriptor *pd) {
     g_shud_cur = -1; g_shud_cur_cand = 0;
-    if (!stereo_portal_on() || !pd) return;
+    if (!stereo_portal_on() || !stereo_hud_flat_on() || !pd) return;
     id<MTLTexture> dt = pd.depthAttachment.texture;
-    if (dt && g_pass.dsrc) { g_shud_depth_seen = 1; g_shud_last_depth = g_stat_pass + 1; return; }
+    if (dt && g_pass.dsrc) {
+        g_shud_depth_seen = 1; g_shud_last_depth = g_stat_pass + 1;
+        // A HUD candidate found before this depth pass is not after the frame's last depth pass: drop it, later passes may be the HUD
+        if (g_shud_began || g_shud_copied) { g_shud_began = 0; g_shud_copied = 0; g_shud_post_done = 0; g_shud_hud_pass = 0; g_shud_hud_draws = 0; }
+        return;
+    }
     id<MTLTexture> c0 = pd.colorAttachments[0].texture;
     for (int i = 0; !c0 && i < 8; i++) if (pd.colorAttachments[i].texture) c0 = pd.colorAttachments[i].texture;
     if (!c0) return;
@@ -11653,8 +11681,10 @@ static void stereo_hud_pass_begin(MTL4RenderPassDescriptor *pd) {
     int on_tgt = g_shud_learned && root == g_shud_tgt;
     int chain = 0;
     if (on_tgt) {
-        int g_shud_nth = nth;
-        if (g_shud_nth >= g_shud_cut + 1 && !g_shud_copied && !g_shud_began && g_shud_pw && w == g_shud_pw && h == g_shud_ph && c0.sampleCount == 1 && c0.textureType == MTLTextureType2D) {
+        // No cut: copy before every colour-only pass on the learned target after a depth pass until one of them is the HUD (a pass that is
+        // not the HUD drops the copy again at its end). The cut counted colour-only passes on the target from the start of the frame, also
+        // before the last depth pass, so it changed between frames and the next frame then copied too late (1-frame mask dropouts).
+        if (g_shud_depth_seen && !g_shud_copied && !g_shud_began && g_shud_pw && w == g_shud_pw && h == g_shud_ph && c0.sampleCount == 1 && c0.textureType == MTLTextureType2D) {
             id<MTLTexture> t = (__bridge id<MTLTexture>)(void *)root;
             g_shud_pre = shud_fit(g_shud_pre, t, MTLTextureUsageShaderRead);
             if (g_shud_pre) { shud_copy(t, g_shud_pre); g_shud_copied = 1; g_shud_target_tex = t; g_shud_cur_cand = 1; }
@@ -11700,6 +11730,11 @@ static id<MTLTexture> stereo_hud_present(id<MTLTexture> src, const int crop[4], 
     unsigned long ph = (crop && crop[3] > 0) ? (unsigned long)crop[3] : (src ? (unsigned long)src.height : 0);
     id<MTLTexture> out = nil;
     if (g_shud_cur >= 0) { stereo_hud_pass_end(); }   // a pass still open at present
+    if (!stereo_hud_flat_on()) {   // Flat HUD off: no copies, no mask, and the HUD textures go (as when 3D Portal turns off)
+        if (shud_allocated() || g_shud_last_mask) shud_release();
+        shud_frame_reset();
+        return nil;
+    }
     g_shud_frames++;
     unsigned long sw = pw, sh = ph;
     id<MTLTexture> sroot = src; while (sroot && sroot.parentTexture) sroot = sroot.parentTexture;
@@ -11727,7 +11762,8 @@ static id<MTLTexture> stereo_hud_present(id<MTLTexture> src, const int crop[4], 
         }
     }
     // this frame's mask
-    int have = 0;
+    int have = 0, held = 0;
+    if (dsnap && g_shud_began && g_shud_hud_pass <= g_shud_last_depth) { g_shud_began = 0; g_shud_copied = 0; }   // the candidate came before the last depth pass
     if (dsnap && g_shud_began && g_shud_copied && g_shud_target_tex) {
         if (!g_shud_post_done && (__bridge const void *)g_shud_target_tex == pres) shud_take_post();   // HUD drawn straight onto the presented texture
         if (g_shud_post_done && cb && shud_pipeline()) {
@@ -11747,15 +11783,21 @@ static id<MTLTexture> stereo_hud_present(id<MTLTexture> src, const int crop[4], 
                 [ce barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
                 [ce endEncoding];
                 out = g_shud_ring[k]; have = 1; g_shud_masked_frames++;
+                if (stereo_diag_on() && !g_shud_pp_done && g_shud_masked_frames == 30) shud_pp_encode(cb);   // DM_STEREO_DIAG: one-shot pre/post readback
             }
         }
     }
+    // One 3D frame without a mask right after a masked frame keeps the previous mask, so the HUD does not jump to 3D and back for one frame.
+    // Not when this frame learned no HUD pass (the HUD is gone), and never for two frames in a row.
+    if (have) { g_shud_last_mask = out; g_shud_held = 0; }
+    else if (dsnap && lt && g_shud_last_mask && !g_shud_held) { out = g_shud_last_mask; held = 1; g_shud_held = 1; }
+    else if (!dsnap || !lt) { g_shud_last_mask = nil; g_shud_held = 0; }   // a second missed frame in a row keeps g_shud_held, so the old mask is not held again
     if (stereo_diag_on()) {
-        int state = have ? 2 : (g_shud_began ? 1 : 0);
+        int state = have ? 2 : held ? 3 : (g_shud_began ? 1 : 0);
         if (state != g_shud_last_logged || (have && g_shud_masked_frames % 300 == 1)) {
             g_shud_last_logged = state;
             MLOG("[stereo-diag] hud: %s (learned target %p cut %d; this frame HUD pass %llu draws %u, pre copy %s, post copy %s; %llu of %llu frames masked)",
-                 have ? "mask passed, HUD kept flat" : g_shud_began ? "HUD pass found but no post-HUD copy, no mask" : "no HUD pass, no mask",
+                 have ? "mask passed, HUD kept flat" : held ? "no mask this frame, previous mask held" : g_shud_began ? "HUD pass found but no post-HUD copy, no mask" : "no HUD pass, no mask",
                  g_shud_tgt, g_shud_cut, (unsigned long long)g_shud_hud_pass, g_shud_hud_draws, g_shud_copied ? "yes" : "no", g_shud_post_done ? "yes" : "no",
                  (unsigned long long)g_shud_masked_frames, (unsigned long long)g_shud_frames);
         }
@@ -11767,6 +11809,88 @@ static id<MTLTexture> stereo_hud_present(id<MTLTexture> src, const int crop[4], 
     g_shud_pw = pw; g_shud_ph = ph;
     shud_frame_reset();
     return out;
+}
+
+// DM_STEREO_DIAG=1: one-shot check of the flat HUD pre/post copies on the 30th masked frame (as EngineBridge's hud_mask.png dump).
+// Both copies are read back into shared buffers on the stereo snapshot's command buffer, right after the mask kernel reads them, and compared
+// once g_sdepth_ev reaches that snapshot's value. Nothing is encoded or allocated when DM_STEREO_DIAG is off.
+static id<MTLBuffer> g_shud_pp_pre, g_shud_pp_post;
+static NSUInteger g_shud_pp_row;
+static int g_shud_pp_done;
+static float shud_pp_ufloat(uint32_t bits, int mb) {   // unsigned float: 5 exponent bits, mb mantissa bits
+    uint32_t e = bits >> mb, m = bits & ((1u << mb) - 1);
+    if (e == 0) return ldexpf((float)m, 1 - 15 - mb);
+    if (e == 31) return m ? NAN : INFINITY;
+    return ldexpf(1.0f + (float)m / (float)(1u << mb), (int)e - 15);
+}
+static void shud_pp_encode(id<MTL4CommandBuffer> cb) {
+    g_shud_pp_done = 1;
+    id<MTLTexture> pre = g_shud_pre, post = g_shud_post;
+    if (!cb || !pre || !post || pre.pixelFormat != post.pixelFormat || pre.width != post.width || pre.height != post.height) {
+        MLOG("[stereo-diag] hud pre/post check: skipped, pre %p %lux%lu format %lu, post %p %lux%lu format %lu",
+             pre, pre ? (unsigned long)pre.width : 0, pre ? (unsigned long)pre.height : 0, pre ? (unsigned long)pre.pixelFormat : 0,
+             post, post ? (unsigned long)post.width : 0, post ? (unsigned long)post.height : 0, post ? (unsigned long)post.pixelFormat : 0);
+        return;
+    }
+    size_t bpp = mtl_pf_bytes(pre.pixelFormat);
+    if (!bpp || pre.sampleCount != 1 || pre.textureType != MTLTextureType2D) {
+        MLOG("[stereo-diag] hud pre/post check: skipped, unsupported format %lu / samples %lu / type %lu", (unsigned long)pre.pixelFormat, (unsigned long)pre.sampleCount, (unsigned long)pre.textureType);
+        return;
+    }
+    NSUInteger row = (pre.width * bpp + 255) & ~(NSUInteger)255, len = row * pre.height;
+    id<MTLBuffer> bp = [g_dev newBufferWithLength:len options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bq = [g_dev newBufferWithLength:len options:MTLResourceStorageModeShared];
+    if (!bp || !bq) { MLOG("[stereo-diag] hud pre/post check: skipped, no readback buffer of %lu bytes", (unsigned long)len); return; }
+    id<MTLAllocation> bufs[] = {bp, bq}; snap_res_add_many(bufs, 2);   // Metal 4: resident before the snapshot command buffer runs
+    id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:resource_vis()];
+    [ce copyFromTexture:pre sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(pre.width, pre.height, 1) toBuffer:bp destinationOffset:0 destinationBytesPerRow:row destinationBytesPerImage:len];
+    [ce copyFromTexture:post sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(post.width, post.height, 1) toBuffer:bq destinationOffset:0 destinationBytesPerRow:row destinationBytesPerImage:len];
+    [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
+    [ce endEncoding];
+    g_shud_pp_pre = bp; g_shud_pp_post = bq; g_shud_pp_row = row;
+}
+static void shud_pp_check_later(id<MTLBuffer> bp, id<MTLBuffer> bq, uint64_t v) {
+    id<MTLTexture> pre = g_shud_pre, post = g_shud_post;   // kept until the readback has run
+    NSUInteger row = g_shud_pp_row;
+    static MTLSharedEventListener *listener; if (!listener) listener = [MTLSharedEventListener new];
+    [g_sdepth_ev notifyListener:listener atValue:v block:^(id<MTLSharedEvent> ev, uint64_t value) {
+        (void)ev; (void)value;
+        @autoreleasepool {
+            NSUInteger w = pre.width, h = pre.height; size_t bpp = mtl_pf_bytes(pre.pixelFormat);
+            MTLPixelFormat pf = pre.pixelFormat;
+            int rgb11 = pf == MTLPixelFormatRG11B10Float;
+            int rgba8 = pf == MTLPixelFormatRGBA8Unorm || pf == MTLPixelFormatRGBA8Unorm_sRGB || pf == MTLPixelFormatBGRA8Unorm || pf == MTLPixelFormatBGRA8Unorm_sRGB;
+            const uint8_t *a = bp.contents, *b = bq.contents;
+            uint64_t nz_pre = 0, nz_post = 0, diff = 0; double maxd = 0; int have_max = 0;
+            for (NSUInteger y = 0; y < h; y++) for (NSUInteger x = 0; x < w; x++) {
+                const uint8_t *pa = a + y * row + x * bpp, *pb = b + y * row + x * bpp;
+                int za = 1, zb = 1; for (size_t i = 0; i < bpp; i++) { if (pa[i]) za = 0; if (pb[i]) zb = 0; }
+                nz_pre += !za; nz_post += !zb;
+                if (!memcmp(pa, pb, bpp)) continue;
+                diff++;
+                if (bpp == 4 && (rgb11 || rgba8)) {
+                    uint32_t ua, ub; memcpy(&ua, pa, 4); memcpy(&ub, pb, 4);
+                    for (int c = 0; c < (rgb11 ? 3 : 4); c++) {
+                        double d;
+                        if (rgb11) {
+                            int mb = c == 2 ? 5 : 6, sh = c == 0 ? 0 : c == 1 ? 6 : 17; uint32_t mask = (1u << (5 + mb)) - 1;
+                            d = fabs((double)shud_pp_ufloat((ua >> sh) & mask, mb) - (double)shud_pp_ufloat((ub >> sh) & mask, mb));
+                        } else d = fabs((double)((ua >> (8 * c)) & 255) - (double)((ub >> (8 * c)) & 255));
+                        if (d > maxd || isnan(d)) { maxd = d; }
+                    }
+                    have_max = 1;
+                }
+            }
+            char fb[32], md[64];
+            if (have_max) snprintf(md, sizeof md, ", max channel diff %.5g%s", maxd, rgb11 ? " (linear)" : " (0-255)"); else md[0] = 0;
+            MLOG("[stereo-diag] hud pre/post check (masked frame 30, snapshot event %llu): pre %lux%lu %s, post %lux%lu %s; non-zero pixels pre %llu, post %llu of %llu; pixels where pre != post: %llu%s",
+                 (unsigned long long)v, (unsigned long)w, (unsigned long)h, sdg_fmt_s((uint32_t)pf, fb, sizeof fb),
+                 (unsigned long)post.width, (unsigned long)post.height, sdg_fmt_s((uint32_t)post.pixelFormat, fb, sizeof fb),
+                 (unsigned long long)nz_pre, (unsigned long long)nz_post, (unsigned long long)(w * h), (unsigned long long)diff, md);
+            snap_res_remove_many(@[bp, bq]);   // the readback has run: the temporary buffers go
+        }
+    }];
 }
 #endif
 static int g_unb; static p_set_rt g_unb_rt; static uint64_t g_unb_n;

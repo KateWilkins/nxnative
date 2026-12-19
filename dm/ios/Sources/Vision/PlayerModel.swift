@@ -108,8 +108,12 @@ final class PlayerModel {
         }
     }
 
+    /// Keeps the 2D HUD flat on the glass in the 3D portal.
+    var flatHud: Bool { didSet { if flatHud != oldValue { save() } } }
+
     static let defaultStereo = false
     static let defaultStereoDepth = 0.5
+    static let defaultFlatHud = false
 
     @ObservationIgnored private let guest: GuestControl
     @ObservationIgnored private let defaults: UserDefaults
@@ -123,6 +127,7 @@ final class PlayerModel {
         let envStereo = ProcessInfo.processInfo.environment["DM_STEREO"] == "1"
         stereo = defaults.object(forKey: Keys.stereo) == nil ? (envStereo || Self.defaultStereo) : defaults.bool(forKey: Keys.stereo)
         stereoDepth = defaults.object(forKey: Keys.stereoDepth) == nil ? Self.defaultStereoDepth : Self.clamp(defaults.double(forKey: Keys.stereoDepth), fallback: Self.defaultStereoDepth)
+        flatHud = defaults.object(forKey: Keys.flatHud) == nil ? Self.defaultFlatHud : defaults.bool(forKey: Keys.flatHud)
     }
 
     // The game presented its first frame.
@@ -177,6 +182,7 @@ final class PlayerModel {
         defaults.set(curveAmount, forKey: Keys.curveAmount)
         defaults.set(stereo, forKey: Keys.stereo)
         defaults.set(stereoDepth, forKey: Keys.stereoDepth)
+        defaults.set(flatHud, forKey: Keys.flatHud)
     }
 
     private static func clamp(_ value: Double, fallback: Double) -> Double {
@@ -190,5 +196,6 @@ final class PlayerModel {
         static let curveAmount = "vision.curveAmount"
         static let stereo = "vision.stereo"
         static let stereoDepth = "vision.stereoDepth"
+        static let flatHud = "vision.flatHud"
     }
 }

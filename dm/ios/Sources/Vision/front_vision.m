@@ -1295,6 +1295,7 @@ void vision_stereo_set(int on) {
     dm_present_stereo_set(on ? vision_stereo_bridge : NULL);
     dm_stereo_set(on ? 1 : 0);
 }
+void vision_stereo_hud_set(int on) { dm_stereo_hud_set(on ? 1 : 0); }
 void vision_picture_hidden(int hidden) {
     if (!g_game) return;
     g_game.alpha = hidden ? 0 : 1;

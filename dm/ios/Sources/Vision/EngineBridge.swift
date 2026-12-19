@@ -72,6 +72,10 @@ enum Engine {
         VisionStereoMirror.shared.setDepthStrength(strength)
     }
 
+    static func setFlatHud(_ on: Bool) {
+        vision_stereo_hud_set(on ? 1 : 0)
+    }
+
     static func focus(_ phase: ScenePhase) {
         switch phase {
         case .inactive: vision_focus(0)
@@ -436,6 +440,11 @@ final class VisionStereoMirror: @unchecked Sendable {
     @MainActor private var lastMode3D: Bool?
     @MainActor private var frameCount: UInt64 = 0
 
+    // DM_STEREO_DIAG=1 only: one-shot dump of the flat HUD mask to Documents/hud_mask.png (touched only on the main actor).
+    @MainActor private let hudMaskDumpWanted: Bool = ProcessInfo.processInfo.environment["DM_STEREO_DIAG"] == "1"
+    @MainActor private var hudMaskFrames = 0
+    @MainActor private var hudMaskDumpDone = false
+
     func setDepthStrength(_ value: Float) {
         let clamped = value.isFinite ? min(max(value, 0), 1) : 0.5
         lock.lock()
@@ -571,6 +580,11 @@ final class VisionStereoMirror: @unchecked Sendable {
         }
         encoder.endEncoding()
 
+        if hudMaskDumpWanted, !hudMaskDumpDone, use3D, let hudTex = frame.hud {
+            hudMaskFrames += 1
+            if hudMaskFrames >= 30 { dumpHudMask(hudTex, device: frame.color.device, in: buffer) }
+        }
+
         struct Keep: @unchecked Sendable { let c: AnyObject; let d: AnyObject?; let h: AnyObject? }
         let keep = Keep(c: frame.color, d: frame.depth, h: frame.hud)
         buffer.addCompletedHandler { _ in
@@ -586,6 +600,73 @@ final class VisionStereoMirror: @unchecked Sendable {
                 vision_log("stereo portal: active 3D (color \(frame.color.width)x\(frame.color.height), depth \(d.width)x\(d.height), \(frame.reversedZ ? "reversed-Z" : "forward-Z"))")
             } else {
                 vision_log("stereo portal: flat 2D pass-through (color \(frame.color.width)x\(frame.color.height))")
+            }
+        }
+    }
+
+    // DM_STEREO_DIAG=1: copies the R8Unorm HUD mask (private storage) into a shared buffer on this frame's command buffer and, once the GPU is done,
+    // writes it as an 8-bit grayscale PNG to Documents/hud_mask.png with coverage stats in the log. Once per launch; the PNG work runs off the render path.
+    @MainActor
+    private func dumpHudMask(_ mask: MTLTexture, device: MTLDevice, in buffer: MTLCommandBuffer) {
+        guard mask.pixelFormat == .r8Unorm, mask.textureType == .type2D else {
+            hudMaskDumpDone = true
+            vision_log("stereo-diag hud mask: skipped, unexpected mask format \(mask.pixelFormat.rawValue) / type \(mask.textureType.rawValue)")
+            return
+        }
+        let w = mask.width, h = mask.height
+        let rowBytes = (w + 255) & ~255
+        guard let out = device.makeBuffer(length: rowBytes * h, options: .storageModeShared),
+              let blit = buffer.makeBlitCommandEncoder() else {
+            vision_log("stereo-diag hud mask: could not create the readback buffer or blit encoder, retrying next masked frame")
+            return
+        }
+        blit.copy(from: mask, sourceSlice: 0, sourceLevel: 0,
+                  sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0), sourceSize: MTLSize(width: w, height: h, depth: 1),
+                  to: out, destinationOffset: 0, destinationBytesPerRow: rowBytes, destinationBytesPerImage: rowBytes * h)
+        blit.endEncoding()
+        hudMaskDumpDone = true
+        let frames = hudMaskFrames
+        struct DumpKeep: @unchecked Sendable { let mask: MTLTexture; let out: MTLBuffer }
+        let dumpKeep = DumpKeep(mask: mask, out: out)
+        buffer.addCompletedHandler { _ in
+            DispatchQueue.global(qos: .utility).async {
+                let mask = dumpKeep.mask, out = dumpKeep.out
+                withExtendedLifetime(mask) {}
+                let bytes = out.contents().assumingMemoryBound(to: UInt8.self)
+                var packed = [UInt8](repeating: 0, count: w * h)
+                var above12 = 0, above127 = 0, maxValue = 0
+                for y in 0..<h {
+                    for x in 0..<w {
+                        let v = Int(bytes[y * rowBytes + x])
+                        packed[y * w + x] = UInt8(v)
+                        if v > 12 { above12 += 1 }
+                        if v > 127 { above127 += 1 }
+                        if v > maxValue { maxValue = v }
+                    }
+                }
+                let total = w * h
+                func pct(_ n: Int) -> String { String(format: "%.2f", total > 0 ? 100.0 * Double(n) / Double(total) : 0) }
+                let stats = "\(w)x\(h) R8Unorm, \(total) pixels: >12 (0.05) \(above12) (\(pct(above12))%), >127 (0.5) \(above127) (\(pct(above127))%), max \(maxValue), after \(frames) masked frames"
+                guard let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+                    vision_log("stereo-diag hud mask: \(stats); no Documents directory")
+                    return
+                }
+                let url = dir.appendingPathComponent("hud_mask.png")
+                let data = Data(packed)
+                guard let provider = CGDataProvider(data: data as CFData),
+                      let image = CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: w,
+                                          space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+                                          provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent),
+                      let png = UIImage(cgImage: image).pngData() else {
+                    vision_log("stereo-diag hud mask: \(stats); could not build the PNG")
+                    return
+                }
+                do {
+                    try png.write(to: url, options: .atomic)
+                    vision_log("stereo-diag hud mask: \(stats); saved \(url.path)")
+                } catch {
+                    vision_log("stereo-diag hud mask: \(stats); could not write \(url.path): \(error.localizedDescription)")
+                }
             }
         }
     }
@@ -607,6 +688,16 @@ final class VisionStereoMirror: @unchecked Sendable {
         float3 lo = c / 12.92;
         float3 hi = pow(max((c + 0.055) / 1.055, 0.0), 2.4);
         return select(hi, lo, c <= 0.04045);
+    }
+
+    // Where the flat HUD applies: 1 around the outer edges and corners (hearts, buttons, minimap, counters), fading smoothly to 0
+    // toward the middle of the screen (world-anchored overlays such as Navi's glow and NPC prompts stay in 3D with the world).
+    static inline float hud_zone(float2 p) {
+        float dx = min(p.x, 1.0 - p.x);
+        float dy = min(p.y, 1.0 - p.y);
+        float topBot = 1.0 - smoothstep(0.16, 0.26, dy);
+        float corner = (1.0 - smoothstep(0.20, 0.30, dx)) * (1.0 - smoothstep(0.24, 0.34, dy));
+        return max(topBot, corner);
     }
 
     // Maps raw hardware depth to normalized behind-the-glass portal depth in [0, 1].
@@ -648,7 +739,7 @@ final class VisionStereoMirror: @unchecked Sendable {
         float maxS = p.maxShift;
 
         // Flat 2D HUD: a HUD pixel stays where it is drawn, on the glass plane, with its exact presented colour and no stereo shift.
-        float hudHere = p.hasHud ? hudMask.sample(s_lin, uv).r : 0.0;
+        float hudHere = p.hasHud ? hudMask.sample(s_lin, uv).r * hud_zone(uv) : 0.0;
         if (hudHere >= 0.999) {
             float4 hc = colorTex.sample(s_lin, uv);
             outTex.write(float4(to_linear(hc.rgb, p.decodeSRGB), 1.0), gid);
@@ -687,7 +778,7 @@ final class VisionStereoMirror: @unchecked Sendable {
                 float err = pred - t;
 
                 // A sample under the HUD would drag HUD pixels into the warped scene: it is not used as the background.
-                bool candHud = p.hasHud && hudMask.sample(s_near, float2(uCand, uv.y)).r > 0.5;
+                bool candHud = p.hasHud && hudMask.sample(s_near, float2(uCand, uv.y)).r * hud_zone(float2(uCand, uv.y)) > 0.5;
                 if (d > bgD && !candHud) {
                     bgD = d;
                     bgU = uCand;
@@ -700,7 +791,7 @@ final class VisionStereoMirror: @unchecked Sendable {
                         float frac = denom > 1e-6 ? clamp(errPrev / denom, 0.0, 1.0) : 0.5;
                         float tHit = mix(tPrev, t, frac);
                         float hitU = uv.x - p.eye * tHit;
-                        if (!(p.hasHud && hudMask.sample(s_near, float2(hitU, uv.y)).r > 0.5)) {
+                        if (!(p.hasHud && hudMask.sample(s_near, float2(hitU, uv.y)).r * hud_zone(float2(hitU, uv.y)) > 0.5)) {
                             bestU = hitU;
                             hit = true;
                             break;
@@ -715,16 +806,18 @@ final class VisionStereoMirror: @unchecked Sendable {
 
         float sampleU = hit ? bestU : bgU;
         float4 c = colorTex.sample(s_lin, float2(sampleU, uv.y));
-        if (p.hasHud && hudMask.sample(s_near, float2(sampleU, uv.y)).r > 0.5) c = colorTex.sample(s_lin, uv);   // never paint a HUD pixel into the scene
-        // Black portal frame: with no hit, the background this eye sees at uv.x is at uv.x - eye * bgD * maxS. When that lies outside
-        // the picture, the eye is looking past the edge of the rendered view (left eye near the right edge, right eye near the left edge),
-        // so fade to black over about 3 px instead of stretching the edge column. A foreground hit found before the search left the
-        // picture is real content and stays.
+        if (p.hasHud && hudMask.sample(s_near, float2(sampleU, uv.y)).r * hud_zone(float2(sampleU, uv.y)) > 0.5) c = colorTex.sample(s_lin, uv);   // never paint a HUD pixel into the scene
+        // Black portal frame: on each eye's occluded side (right edge for left eye, left edge for right eye), fade real unstretched
+        // pixels smoothly to black as sampleU approaches the picture border, so alpha reaches 0 before any out-of-picture stretched
+        // strip begins. Out-of-picture pixels (!hit && exited) stay solid black.
+        float px = 1.0 / float(outTex.get_width());
+        float fadeW = clamp(maxS * 0.75, 8.0 * px, 48.0 * px);
         float alpha = 1.0;
         if (!hit && exited) {
-            float bgSrc = uv.x - p.eye * bgD * maxS;
-            float oob = max(-bgSrc, bgSrc - 1.0);
-            alpha = 1.0 - smoothstep(0.0, 3.0 / float(outTex.get_width()), oob);
+            alpha = 0.0;
+        } else {
+            float distIn = (p.eye < 0.0) ? (1.0 - sampleU) : sampleU;
+            alpha = smoothstep(0.0, fadeW, distIn);
         }
         float3 rgb = to_linear(c.rgb, p.decodeSRGB) * alpha;
         if (hudHere > 0.0) {   // translucent HUD or anti-aliased HUD edge: blend the flat HUD over the warped scene

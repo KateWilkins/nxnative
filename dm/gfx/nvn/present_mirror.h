@@ -28,3 +28,4 @@ typedef struct {
 typedef void (*dm_present_stereo_fn)(void *color_texture, void *color_event, uint64_t color_value, const dm_stereo_depth_info *depth);
 void dm_present_stereo_set(dm_present_stereo_fn fn);
 void dm_stereo_set(int on);
+void dm_stereo_hud_set(int on);   // flat 2D HUD in the 3D portal (Settings "Flat HUD", default off); off skips the HUD copies and frees their textures

@@ -57,6 +57,8 @@ struct SettingsView: View {
                             .labelsHidden()
                             .accessibilityIdentifier("settings.stereoDepth")
                         }
+                        Toggle("Flat HUD", isOn: $model.flatHud)
+                            .accessibilityIdentifier("settings.flatHud")
                     }
                 } footer: {
                     Text("Renders 3D scenes behind the game window as a stereo portal. Menus and 2D screens stay flat.")
@@ -109,7 +111,7 @@ struct SettingsView: View {
     }
 
     private static let sheetWidth: CGFloat = 560
-    private static let sheetHeight: CGFloat = 720
+    private static let sheetHeight: CGFloat = 860
 
     private static var gameName: String {
         (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
