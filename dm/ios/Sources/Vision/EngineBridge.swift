@@ -918,8 +918,13 @@ final class VisionStereoMirror: @unchecked Sendable {
         float dx = min(p.x, 1.0 - p.x);
         float dy = min(p.y, 1.0 - p.y);
         float topBot = 1.0 - smoothstep(0.16, 0.26, dy);
-        float corner = (1.0 - smoothstep(0.20, 0.30, dx)) * (1.0 - smoothstep(0.24, 0.34, dy));
+        float corner = (1.0 - smoothstep(0.20, 0.30, dx)) * (1.0 - smoothstep(0.36, 0.44, dy));
         return max(topBot, corner);
+    }
+
+    // A sample the flat HUD covers, even faintly (mask x edge zone above 0.05): not used as warped scene background.
+    static inline bool is_hud_sample(texture2d<float, access::sample> hudMask, sampler smp, float2 p) {
+        return hudMask.sample(smp, p).r * hud_zone(p) > 0.05;
     }
 
     // Maps raw hardware depth to normalized behind-the-glass portal depth in [0, 1].
@@ -986,8 +991,12 @@ final class VisionStereoMirror: @unchecked Sendable {
         bool hit = (predPrev <= 0.5 * stepT);
         // The search left the picture: u_cand = uv.x - eye * t moves one way only as t grows, so every later step is outside too.
         bool exited = false;
-        float bgD = d0;
+        // On a partial HUD rim (0.05 < hudHere < 0.999) uv itself is a HUD pixel: start below any depth so a clean
+        // non-HUD pixel along the ray can become the background instead of staying stuck on u0.
+        float bgD = (hudHere > 0.05) ? -1.0 : d0;
         float bgU = u0;
+        // A valid depth hit was rejected only because it landed on a HUD pixel.
+        bool hudBlocked = false;
 
         if (!hit) {
             for (int i = 1; i <= STEPS; i++) {
@@ -1000,7 +1009,7 @@ final class VisionStereoMirror: @unchecked Sendable {
                 float err = pred - t;
 
                 // A sample under the HUD would drag HUD pixels into the warped scene: it is not used as the background.
-                bool candHud = p.hasHud && hudMask.sample(s_near, float2(uCand, uv.y)).r * hud_zone(float2(uCand, uv.y)) > 0.5;
+                bool candHud = p.hasHud && is_hud_sample(hudMask, s_lin, float2(uCand, uv.y));
                 if (d > bgD && !candHud) {
                     bgD = d;
                     bgU = uCand;
@@ -1013,11 +1022,12 @@ final class VisionStereoMirror: @unchecked Sendable {
                         float frac = denom > 1e-6 ? clamp(errPrev / denom, 0.0, 1.0) : 0.5;
                         float tHit = mix(tPrev, t, frac);
                         float hitU = uv.x - p.eye * tHit;
-                        if (!(p.hasHud && hudMask.sample(s_near, float2(hitU, uv.y)).r * hud_zone(float2(hitU, uv.y)) > 0.5)) {
+                        if (!(p.hasHud && is_hud_sample(hudMask, s_lin, float2(hitU, uv.y)))) {
                             bestU = hitU;
                             hit = true;
                             break;
                         }
+                        hudBlocked = true;
                     }
                 }
                 tPrev = t;
@@ -1028,20 +1038,22 @@ final class VisionStereoMirror: @unchecked Sendable {
 
         float sampleU = hit ? bestU : bgU;
         float4 c = colorTex.sample(s_lin, float2(sampleU, uv.y));
-        if (p.hasHud && hudMask.sample(s_near, float2(sampleU, uv.y)).r * hud_zone(float2(sampleU, uv.y)) > 0.5) c = colorTex.sample(s_lin, uv);   // never paint a HUD pixel into the scene
+        if (p.hasHud && is_hud_sample(hudMask, s_lin, float2(sampleU, uv.y))) c = colorTex.sample(s_lin, uv);   // never paint a HUD pixel into the scene
+        float3 sceneRgb = to_linear(c.rgb, p.decodeSRGB);
         // Black portal frame: on each eye's occluded side (right edge for left eye, left edge for right eye), fade real unstretched
         // pixels smoothly to black as sampleU approaches the picture border, so alpha reaches 0 before any out-of-picture stretched
         // strip begins. Out-of-picture pixels (!hit && exited) stay solid black.
         float px = 1.0 / float(outTex.get_width());
         float fadeW = clamp(maxS * 0.75, 8.0 * px, 48.0 * px);
         float alpha = 1.0;
-        if (!hit && exited) {
+        // A ray blocked by the HUD falls back to bgU instead of painting a black silhouette next to the HUD.
+        if (!hit && !hudBlocked && exited) {
             alpha = 0.0;
         } else {
             float distIn = (p.eye < 0.0) ? (1.0 - sampleU) : sampleU;
             alpha = smoothstep(0.0, fadeW, distIn);
         }
-        float3 rgb = to_linear(c.rgb, p.decodeSRGB) * alpha;
+        float3 rgb = sceneRgb * alpha;
         if (hudHere > 0.0) {   // translucent HUD or anti-aliased HUD edge: blend the flat HUD over the warped scene
             float3 flatC = to_linear(colorTex.sample(s_lin, uv).rgb, p.decodeSRGB);
             rgb = mix(rgb, flatC, hudHere);

@@ -6,7 +6,7 @@
 # Usage: xros_shaders.py <mac-lib> <out-dir>
 #   mac-lib  sh/cache/b-<chain>, sh/vk, or sh/gl (the folder, or the path whose .img shader_lib.view reads)
 #   out-dir  sh/xros/b-<chain>, sh/xros/vk, or sh/xros/gl
-import json, os, shutil, subprocess, sys, tempfile
+import json, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -17,7 +17,7 @@ sys.path.insert(0, os.path.join(HERE, '../../gfx/tools'))
 import threading
 import ios_metal
 import shader_lib
-import dmsh_pull, dmsh_side
+import dmsh_pull, dmsh_side, dmsh_vin
 
 XROS_TARGET = 'air64-apple-xros27.0'
 FLAGS = [f for f in ios_metal.IOS_FLAGS if f != ios_metal.IOS_MIN_FLAG] + ['-O1', '-fpreserve-invariance', '-fwrapv', *ios_metal.DEPTH]
@@ -60,36 +60,88 @@ def compile_one(name, data, out_dir):
     return None
 
 
-# The pulling vertex libraries <key>_bp (dmsh_pull.py), as dmsh_build.py vs_libraries makes the iOS ones: the vertex source with its pulling entry points (dmsh_side.vs_unit), compiled
-# once for visionOS and cut (dmsh_side.cut) into <key>_b and <key>_bp. Only for a shader whose reflection (the Mac's, copied here) names them, with the names it gives; the shadow-input
-# entry points stay out of the unit, so <key>_b holds what the plain compile gives. DMSH_IOS_PULL=0 (the NSP script's ios_wants_pulling) leaves them out, as for the iPhone.
+# A vertex shader's libraries, as dmsh_build.py vs_libraries makes the Mac and iOS ones: the vertex source with its pulling entry points (dmsh_pull.py), its shadow-input entry points
+# (dmsh_vin.py) and its bias-clamp depth entry points (dm_bc_out, main0_bc) in one unit (dmsh_side.vs_unit, with_bias=True), compiled once for visionOS and cut (dmsh_side.cut) into
+# <key>_b, the pulling library <key>_bp, the shadow-input library <key>_bv and the bias-clamp depth library <key>_bd, each only where the unit has its entry points. A shader with layer
+# entry points keeps its shadow-input library a compile of its own, from dmsh_vin.variant's source, as on the Mac. Only for a shader whose reflection (the Mac's, copied here) names
+# them, with the names it gives. DMSH_IOS_PULL=0 (the NSP script's ios_wants_pulling) leaves <key>_bp out, as for the iPhone; the unit is then built without the pulling entry points,
+# and <key>_bv and <key>_bd are still made. A shader whose unit does not build gets <key>_b from the plain source and, as on the Mac, no <key>_bd, with a red line.
 PULL = os.environ.get('DMSH_IOS_PULL') != '0'
-PULL_STATS, PULL_LOCK = {'made': 0, 'no unit': 0}, threading.Lock()
+VS_STATS, VS_LOCK = {'bp': 0, 'bv': 0, 'bd': 0, 'plain': 0}, threading.Lock()
+LAYER = re.compile(r'^vertex \S+ main0_l\(', re.M)   # dmsh_build.py vs_libraries leaves such a shader's shadow-input library a compile of its own
 
 
-def compile_pulling(name, data, refl, out_dir):
-    """A vertex shader whose reflection has 'pull' → out_dir/<stem>.metallib and <stem>p.metallib, cut from one compile. Returns None when made, else False: the caller compiles the plain source"""
-    pull = refl.get('pull') if refl.get('stage') == 'vs' else None
-    if not PULL or not isinstance(pull, dict): return False
+def _count(what):
+    with VS_LOCK: VS_STATS[what] += 1
+
+
+def _shadow_alone(stem, full, refl, out_dir):
+    """The shadow-input library <key>_bv compiled from its own source (a layer shader, or a unit that did not build), when the reflection names 'vin'"""
+    if not isinstance(refl.get('vin'), dict): return
+    v, shadows = dmsh_vin.variant(full)
+    if not v:
+        if shadows != 'no integer input': print(f'[RED] xros_shaders: {stem}: no shadow-input library ({shadows}): its integer inputs keep the CPU conversion', file=sys.stderr)
+        return
+    err = compile_one(stem[:-2] + '_bv.metal', v.encode(), out_dir)
+    if err:
+        print(f'[RED] xros_shaders: {stem}: the shadow-input library does not compile ({err.splitlines()[-1][:120]}): its integer inputs keep the CPU conversion', file=sys.stderr)
+        return
+    _count('bv')
+
+
+def compile_vertex(name, data, refl, out_dir):
+    """A vertex shader's <stem>.metal → its libraries in out_dir. Returns None when <stem>.metallib was written, else False: the caller compiles the plain source"""
+    if refl.get('stage') != 'vs': return False
     stem = name[:-6]
-    want = {v for k, v in pull.items() if k.startswith('entry') and isinstance(v, str)}
-    try:
-        full = data.decode()
-        pv, info = dmsh_pull.variant(full)
-        if not pv: raise ValueError(f'no pulling variant ({info})')
-        src, pn, _ = dmsh_side.vs_unit(full, pv, None)
-        names = set(pn.values())
-        if not want <= names: raise ValueError(f'the unit names {sorted(names)}, the reflection {sorted(want)}')
-        with tempfile.TemporaryDirectory(prefix='xros-u-') as td:
-            err = compile_one(name, src.encode(), td)
-            if err: raise ValueError(err.splitlines()[-1][:160])
-            base, bp = dmsh_side.cut(Path(td, stem + '.metallib').read_bytes(), names)
-        Path(out_dir, stem + '.metallib').write_bytes(base); Path(out_dir, stem + 'p.metallib').write_bytes(bp)
-    except (ValueError, UnicodeDecodeError) as e:
-        with PULL_LOCK: PULL_STATS['no unit'] += 1
-        print(f'[RED] xros_shaders: {stem}: no pulling library ({str(e)[:160]}): the headset builds its pipelines for the draw\'s vertex layout', file=sys.stderr)
-        return False
-    with PULL_LOCK: PULL_STATS['made'] += 1
+    key = stem[:-2]
+    try: full = data.decode()
+    except UnicodeDecodeError: return False
+    pv, pinfo = dmsh_pull.variant(full)
+    has_pull = bool(pv and isinstance(pinfo, dict))
+    layer = bool(LAYER.search(full))
+    made = {}
+    if has_pull or pinfo == 'no stage input':
+        vv, _ = dmsh_vin.variant(full)
+        vu = None if layer else vv
+        try:
+            whole = dmsh_side.vs_unit(full, pv if has_pull else None, vu, with_bias=True)
+            rest = dmsh_side.vs_unit(full, None, vu, with_bias=True) if has_pull and (vu or whole[3]) else None   # rest: without the pulling entry points
+            src, pn, vn, bn = whole if PULL or not has_pull else rest or (None, None, None, None)
+            if src and (pn or vn or bn):
+                pull = refl.get('pull')
+                want = {v for k, v in pull.items() if k.startswith('entry') and isinstance(v, str)} if isinstance(pull, dict) else set()
+                if pn and not want <= set(pn.values()): raise ValueError(f'the unit names {sorted(pn.values())}, the reflection {sorted(want)}')
+                if not pn: want = set()
+                bd = refl.get('bias_depth')
+                want_bd = {v for v in bd.values() if isinstance(v, str)} if isinstance(bd, dict) else set()
+                if bn and want_bd and not want_bd <= set(bn.values()): raise ValueError(f'the unit names {sorted(bn.values())}, the reflection {sorted(want_bd)}')
+                suffixes = ['_b'] + (['_bp'] if pn else []) + (['_bv'] if vn else []) + (['_bd'] if bn else [])
+                groups = [set(n.values()) for n in (pn, vn, bn) if n]
+                with tempfile.TemporaryDirectory(prefix='xros-u-') as td:
+                    err = compile_one(name, src.encode(), td)
+                    if err: raise ValueError(err.splitlines()[-1][:160])
+                    parts = dmsh_side.cut(Path(td, stem + '.metallib').read_bytes(), *groups)
+                for suffix, blob in zip(suffixes, parts):
+                    made[suffix] = blob
+        except ValueError as e:
+            made = {}
+            print(f'[RED] xros_shaders: {stem}: its libraries do not build from one compile ({str(e)[:160]}): the plain source is compiled, without its bias-clamp depth library', file=sys.stderr)
+    if not made:
+        _count('plain')
+        err = compile_one(name, data, out_dir)
+        if err: return err
+        if PULL and isinstance(refl.get('pull'), dict) and has_pull:
+            perr = compile_one(key + '_bp.metal', pv.encode(), out_dir)
+            if perr: print(f'[RED] xros_shaders: {stem}: the pulling library does not compile ({perr.splitlines()[-1][:120]}): the headset builds its pipelines for the draw\'s vertex layout', file=sys.stderr)
+            else: _count('bp')
+        _shadow_alone(stem, full, refl, out_dir)
+        return None
+    for suffix, blob in made.items(): Path(out_dir, key + suffix + '.metallib').write_bytes(blob)
+    for suffix in ('_bp', '_bv', '_bd'):
+        if suffix in made: _count(suffix[1:])
+    if '_bv' not in made: _shadow_alone(stem, full, refl, out_dir)
+    if isinstance(refl.get('bias_depth'), dict) and '_bd' not in made:
+        print(f'[RED] xros_shaders: {stem}: the reflection names a bias-clamp depth library, the unit has none', file=sys.stderr)
     return None
 
 
@@ -109,10 +161,11 @@ def retarget(lib, out_dir):
 
     def one(name):
         data = (shader_lib.view(lib) / name).read_bytes()
-        if PULL and name.endswith('_b.metal'):
+        if name.endswith('_b.metal'):
             try: refl = json.loads((shader_lib.view(lib) / (name[:-6] + '.json')).read_bytes())
             except (OSError, ValueError): refl = {}
-            if compile_pulling(name, data, refl, out_dir) is None: return None
+            done_vs = compile_vertex(name, data, refl, out_dir)
+            if done_vs is not False: return done_vs
         return compile_one(name, data, out_dir)
 
     with ThreadPoolExecutor(max_workers=jobs) as pool:
@@ -127,7 +180,8 @@ def retarget(lib, out_dir):
         raise SystemExit('xros_shaders: ' + errors[0])
     for name, data in tables(lib):
         with open(os.path.join(out_dir, name), 'wb') as f: f.write(data)
-    print(f'xros_shaders: {len(names)} libraries in {out_dir}; pulling libraries (_bp): {PULL_STATS["made"]} made, {PULL_STATS["no unit"]} left out' + ('' if PULL else ' (DMSH_IOS_PULL=0)'), file=sys.stderr)
+    print(f'xros_shaders: {len(names)} libraries in {out_dir}; vertex libraries: pulling (_bp) {VS_STATS["bp"]}, shadow-input (_bv) {VS_STATS["bv"]}, bias-clamp depth (_bd) {VS_STATS["bd"]}; '
+          f'{VS_STATS["plain"]} vertex shaders compiled from the plain source' + ('' if PULL else ' (DMSH_IOS_PULL=0: no _bp)'), file=sys.stderr)
 
 
 def main(argv):
