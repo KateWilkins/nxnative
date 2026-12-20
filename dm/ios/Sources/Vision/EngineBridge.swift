@@ -1010,8 +1010,10 @@ final class VisionStereoMirror: @unchecked Sendable {
 
                 // A sample under the HUD would drag HUD pixels into the warped scene: it is not used as the background.
                 bool candHud = p.hasHud && is_hud_sample(hudMask, s_lin, float2(uCand, uv.y));
-                if (d > bgD && !candHud) {
-                    bgD = d;
+                // Closer samples become the background; on a uniform-depth background (sky, walls, floors) bgU keeps
+                // advancing along the ray up to the true parallax shift pred, without overshooting past it.
+                if (!candHud && (d > bgD + 0.002 || (abs(d - bgD) <= 0.002 && t <= pred + stepT))) {
+                    bgD = max(bgD, d);
                     bgU = uCand;
                 }
 

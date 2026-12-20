@@ -11821,7 +11821,18 @@ static int shud_pipeline(void) {
         "    float3 d = abs(a.rgb - b.rgb);\n"
         "    float m = max(d.r, max(d.g, d.b));\n"
         "    float scale = max(1.0, max(max(abs(a.r), abs(b.r)), max(max(abs(a.g), abs(b.g)), max(abs(a.b), abs(b.b)))));\n"
-        "    mask.write(float4(smoothstep(0.03 * scale, 0.08 * scale, m)), gid);\n"
+        "    float msk = smoothstep(0.004 * scale, 0.02 * scale, m);\n"
+        "    // Transparent darkening scrim (e.g. the dark oval behind Odyssey's Throw Cap tip): post is pre dimmed by one neutral\n"
+        "    // factor and still clearly transparent, so it is 3D scene, not flat HUD. Opaque black outlines/shadows (ratio < 0.25),\n"
+        "    // brightening text/icons and coloured HUD graphics keep their mask.\n"
+        "    float maxA = max(a.r, max(a.g, a.b));\n"
+        "    float maxB = max(b.r, max(b.g, b.b));\n"
+        "    if (maxA > 0.02 && b.r <= a.r + 0.005 && b.g <= a.g + 0.005 && b.b <= a.b + 0.005) {\n"
+        "        float ratio = maxB / maxA;\n"
+        "        float3 dev = abs(b.rgb - a.rgb * ratio);\n"
+        "        if (ratio >= 0.25 && ratio <= 0.99 && max(dev.r, max(dev.g, dev.b)) < 0.03 * scale) msk = 0.0;\n"
+        "    }\n"
+        "    mask.write(float4(msk), gid);\n"
         "}\n";
     NSError *e = nil;
     id<MTLLibrary> lib = [g_dev newLibraryWithSource:src options:nil error:&e];
