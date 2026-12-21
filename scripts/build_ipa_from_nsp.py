@@ -36,7 +36,7 @@
 # another compiler at or above the minimum proceeds with a note; an older compiler stops an NVN game's build before its shader steps, unless ALLOW_OTHER_METAL / --allow-other-metal. Issue #242 reported corruption with another compiler; the cause is still unconfirmed.
 # Python 3.12+ is required for bounded archive mappings inside images. The Python running this file needs lz4, capstone 5.x, fonttools and zbic (and backports.zstd before Python 3.14); also needed: Xcode, xcodegen, zstd. SPIRV-Cross is the in-repo build. A first run takes 2 (Metroid Dread) to 10 minutes (Breath of the Wild: 5 of them the shader split), longer when shader libraries must be compiled; a repeat run with unchanged inputs takes about 20 s (Metroid Dread), mostly packing the IPA. Key values are never printed.
 # The console shows one line per stage ([k/n] stage, with a bar, done/total, percent, elapsed time and ETA where the work can be counted); the tools' own output goes only to logs/ (PROGRESS / --progress). --progress json writes newline-delimited JSON events to stdout.
-import ast, collections, contextlib, ctypes, errno, getpass, hashlib, importlib.util, json, os, re, shlex, shutil, signal, struct, subprocess, sys, tempfile, threading, time, types
+import ast, collections, contextlib, ctypes, errno, getpass, gzip, hashlib, importlib.util, json, os, re, shlex, shutil, signal, struct, subprocess, sys, tempfile, threading, time, types
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dm/games"))
 import game as gamemod   # game profiles and shared iOS PSO GPU selection
@@ -3743,6 +3743,36 @@ def ios_gpus(gpu_option):
         raise BuildError(str(e)) from None
 
 
+def visionos_prewarm_host(repo, work, env, logs, g, gpus, gfx, ipa_env):
+    """PLATFORM 'visionos', an NVN game with shader pairs and a pipeline archive (--gpu not none): the Mac host of this game that build_ipa.sh hands
+    pso_offline.py as --prewarm-host, so the prewarm lists' pipelines are compiled here by metal-tt for each headset GPU (applegpu_g17g, applegpu_g14g) and
+    bundled as pso/<arch>-prewarm-<NN>.mtl4a, instead of being compiled on the headset at its first start. build_ipa.sh takes DM_PSO_HOST, else only a
+    dm/host/gen/<id>/dmhost that already exists; nothing built one for a visionOS build. An explicit DM_PSO_HOST (a host path, or none: no prewarm files) is kept.
+    Returns the host path to pass as DM_PSO_HOST, or None to leave DM_PSO_HOST as it is"""
+    asked = (ipa_env.get('DM_PSO_HOST') or '').strip()
+    if asked: return None
+    if gfx != 'nvn' or gpus in ('', 'none') or not g.table('shader_pairs.tsv').is_file(): return None
+    manifest = g.manifest()
+    rows = 0
+    if manifest.is_file():
+        raw = manifest.read_bytes()
+        text = (gzip.decompress(raw) if raw[:2] == gamemod.GZIP_MAGIC else raw).decode('utf-8', 'replace')
+        rows = sum(1 for ln in text.split('\n') if ln.startswith(('R\t', 'M\t')))
+    if not rows:
+        say(f'prewarm pipelines: none ({manifest.name} has no R or M rows): no Mac host built for them')
+        return None
+    PROG.add(1); PROG.stage('Mac host', step="for the prewarm lists' pipelines (metal-tt compiles them here)")
+    try:
+        host = build_mac_host(repo, work / 'tools/dmhost', env, logs, g)
+    except BuildError as e:
+        PROG.end('failed', warn=True)
+        say(f"[RED] prewarm pipelines: the Mac host of this game was not built ({e}): the headset builds the prewarm lists' pipelines at its first start")
+        return None
+    PROG.end(str(host))
+    say(f"prewarm pipelines: {rows:,} R and M rows of {manifest.name}, made here with {host} (DM_PSO_HOST=none leaves them to the headset's first start)")
+    return str(host)
+
+
 def ios_wants_pulling(g, gpus, prepare_xcode, env):
     """Keep the libraries the device's prebuild and hybrid pipelines need (Metal 4 pipelines are on by default on iOS).
     IOS_PULL=0 opts out, except for an offline archive or Xcode project, which always takes them (as build_ipa.sh does)."""
@@ -5357,6 +5387,9 @@ def _main(args, cleanup):
     ipa_env['DM_SHOW_FPS'] = '1' if show_fps else '0'
     gpus = ios_gpus(gpu_opt)
     ipa_env['DM_PSO_GPUS'] = gpus
+    if platform == 'visionos':   # the offline prewarm compile on this Mac (build_ipa.sh --prewarm-host); iOS builds are left as they are
+        prewarm_host = visionos_prewarm_host(repo, work, env, logs, g, gpus, gfx, ipa_env)
+        if prewarm_host: ipa_env['DM_PSO_HOST'] = prewarm_host
     if gfx == 'nvn': say(f'pipeline archive: {"none, the device builds the bases on its first start (--gpu g18p builds one)" if gpus == "none" else gpus + " (made on this Mac with metal-tt; omit --gpu or pass --gpu none to leave it out)"}')
     if show_fps: say('frame-rate counter: on (DM_SHOW_FPS=0 in the app\'s Documents/env.txt turns it off)')
     if programs:   # one app holding every program of the game (build_ipa.sh PROGRAMS_TSV)
