@@ -13478,7 +13478,7 @@ static int lib_copy_mode(void) {
     return m;
 }
 static int lib_copy_forced(void) { return lib_copy_mode() == 1; }
-static int lib_borrow(void) { int m = lib_copy_mode(); return m == 2 || (m == 0 && TARGET_OS_OSX); }
+static int lib_borrow(void) { int m = lib_copy_mode(); return m == 2 || (m == 0 && (TARGET_OS_OSX || TARGET_OS_VISION)); }
 static id<MTLLibrary> lib_from_slice(dispatch_data_t whole, const void *bytes, size_t off, size_t sz, NSError **err) {
     dispatch_data_t d = dispatch_data_create_subrange(whole, off, sz);
     if (!d) {
