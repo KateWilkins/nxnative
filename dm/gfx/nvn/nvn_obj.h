@@ -78,7 +78,7 @@ typedef struct { uint32_t magic; volatile uint32_t *val; const pool_t *pool; int
 typedef struct { NVNdevice *dev; void *native; int32_t ntex, interval; NVNtexture *tex[4]; int32_t nactive; } win_builder_t;
 FITS(win_builder_t, NVNwindowBuilder);
 // avail[i]: time at which swapchain image i can be acquired again (ns, monotonic clock) = its display time + one present period; pace: target time of this window's present pacer
-typedef struct { uint32_t magic; int32_t origin_ll, ntex, interval, next, crop[4], offscreen; NVNtexture *tex[4]; uint64_t presents, avail[4], pace, ticket[4], next_ticket[4]; int32_t nactive, follow, last_pres; void *pending_acq; } win_t;   // origin_ll: flip at window creation, or -1 without a builder device; ticket[i]: receipt of the most recent present of image i; next_ticket[i]: receipt of the first present after image i's most recent present (Horizon returns image i once that successor present has run); last_pres: idx + 1 of the most recent present (0 = none); nactive as in win_builder_t; follow: see nvn_pace_follow; pending_acq: deferred acquire wait not yet consumed
+typedef struct { uint32_t magic; int32_t origin_ll, ntex, interval; uint8_t lru[4]; int32_t crop[4], offscreen; NVNtexture *tex[4]; uint64_t presents, avail[4], pace, ticket[4], next_ticket[4]; int32_t nactive, follow, last_pres; void *pending_acq; } win_t;   // origin_ll: flip at window creation, or -1 without a builder device; lru: texture indices from least to most recently acquired; ticket[i]: receipt of the most recent present of image i; next_ticket[i]: receipt of the first present after image i's most recent present (Horizon returns image i once that successor present has run); last_pres: idx + 1 of the most recent present (0 = none); nactive as in win_builder_t; follow: see nvn_pace_follow; pending_acq: deferred acquire wait not yet consumed
 FITS(win_t, NVNwindow);
 
 // Command buffer: commands are written into the command memory given by the game (AddCommandMemory), and the list that strings a recording's pieces together into its control memory
@@ -130,10 +130,11 @@ typedef struct { uint32_t op, size; } op_hdr;
 // reports and games size their command memory by (docs/reference/memory.md, "Model heaps sized by the host's command record sizes"). CallCommands copies the called list's
 // pieces into the caller's list, as the driver copies a command set's GPU FIFO entries: the called recording's control memory may be given out again once the call is recorded,
 // its command memory not before the caller has run (Donkey Kong Bananza resets the arena of its control memory twice per arena of command memory).
-//   bits 63-62 kind: CTL_CHUNK records at addr, len bytes; CTL_LINK the list goes on at addr (its control memory ran out). Kinds 0 and 2 are never written.
+//   bits 63-62 kind: CTL_CHUNK records at addr, len bytes; CTL_SYNC FenceSync (CTL_SYNC_FENCE) or WaitSync (CTL_SYNC_WAIT) on NVNsync* at addr; CTL_LINK the list goes on at addr (its control memory ran out). Kind 0 is never written.
 //   bit 61 CTL_LAST: the list ends after this entry (not on a LINK). bits 60-44 len / 8 (CTL_CHUNK: at most CTL_CHUNK_MAX bytes; CTL_ONE = one record, as long as its header says).
 //   bits 43-0 addr / 8 (every address is 8-aligned, below 2^47)
-enum { CTL_CHUNK = 1, CTL_LINK = 3 };
+enum { CTL_CHUNK = 1, CTL_SYNC = 2, CTL_LINK = 3 };
+enum { CTL_SYNC_FENCE = 0, CTL_SYNC_WAIT = 8 };
 #define CTL_LAST (UINT64_C(1) << 61)
 #define CTL_ONE (((UINT64_C(1) << 17) - 1) * 8)
 #define CTL_CHUNK_MAX (CTL_ONE - 8)
@@ -399,9 +400,10 @@ void mtl_tex_movie_drop(const tex_t *t);   // guest WriteTexels took over storag
 void mtl_tex_gpu_written(const tex_t *t);   // a GPU write into the texture's storage is recorded: uncompressed textures over it are no longer taken from storage (tex_cpu_content)
 void mtl_tex_storage_cpu_written(const tex_t *t);   // an explicit CPU write into the texture's storage (WriteTexels / packaged data): clears GPU-written ownership over its range
 int mtl_tex_gpu_owned(uint64_t serial);                                  // its host texture is a render target or shader-writable: GPU content, never re-uploaded from guest memory
-enum { MTL_REWRITE_UPLOADED, MTL_REWRITE_GPU, MTL_REWRITE_GPU_NOW, MTL_REWRITE_ZERO };     // mtl_tex_cpu_rewritten/flushed: uploaded / left to GPU for good / GPU owns storage now / unresolved storage is all zeros
+enum { MTL_REWRITE_UPLOADED, MTL_REWRITE_GPU, MTL_REWRITE_GPU_NOW, MTL_REWRITE_ZERO, MTL_REWRITE_PENDING };     // mtl_tex_cpu_rewritten/flushed: uploaded / left to GPU for good / GPU owns storage now / unresolved storage is all zeros / overlapping GPU write still queued or in flight
 int mtl_tex_cpu_rewritten(const tex_t *t);                               // nvn_ft_poll: the CPU wrote a registered texture's pages after its first use (MTL_REWRITE_*)
 int mtl_tex_cpu_flushed(const tex_t *t);                                 // ft_flush: the CPU flushed a registered texture's range (MTL_REWRITE_*)
+void mtl_gpu_write_wait_tex(const tex_t *t);                             // Wait for queued or in-flight GPU writes overlapping t's storage before CPU reads
 // hle_nvn.c: a texture registered for flush/dirty upload and not resolved yet; what the GPU writes into it is stored into its storage as well (nvn_mtl.m gsb_store)
 int nvn_ft_tracked(uint64_t serial);
 int nvn_ft_written(const tex_t *t);

@@ -13,7 +13,7 @@ sdk_name = os.environ.get('DM_GEN_SDK', 'iphoneos')
 if sdk_name not in ('iphoneos', 'xros', 'macosx'): sys.exit(f'gen_build: DM_GEN_SDK must be iphoneos, xros or macosx: {sdk_name}')
 msl = f'MSL_SDK={sdk_name}'
 subprocess.run(['make', '-s', '-C', host, 'host_headers', msl, f'PYTHON={sys.executable}'], stdout=sys.stderr, check=True)
-cmd = subprocess.run(['make', '-s', '-n', '-B', '-C', host, 'dmhost', msl, f'PYTHON={sys.executable}'], capture_output=True, text=True, check=True).stdout
+cmd = subprocess.run(['make', '-s', '-n', '-B', '-C', host, 'dmhost', msl, 'CCACHE=', f'PYTHON={sys.executable}'], capture_output=True, text=True, check=True).stdout
 # The host's own commands first (its per-source compiles and its link), then the per-file compile commands of the libraries it depends on (libvpx, dav1d, opus, spirv-cross: their objects go to
 # gen/vpx, gen/dav1d, gen/opus and gen/spirv_cross): header paths keep this order, so the host's headers are found first
 lines = [shlex.split(l) for l in cmd.splitlines() if l.lstrip().startswith('clang')]

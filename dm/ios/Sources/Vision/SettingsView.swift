@@ -1,12 +1,12 @@
 // Settings: a sheet inside the Play window (DmVisionApp.swift PlayWindow). It opens over the picture and the game keeps running behind it; Done, or any
 // other close, only closes it (PlayerModel.settingsOpened / settingsClosed). Pausing is the Play button's job. Every control applies at once: the Play
-// window reads the same model. Reset (with a confirmation) flushes the cloud save and ends the app, so the next open starts at the select screen.
+// window reads the same model. Quit Game (with a confirmation) lets an exit-locked game save, flushes the cloud save and ends the app, so the next open starts at the select screen.
 // Layout: a navigation bar with the game title and Done, over a grouped Form; all spacing, insets and row backgrounds are the system's.
 import SwiftUI
 
 struct SettingsView: View {
     @Bindable var model: PlayerModel
-    @State private var confirmReset = false
+    @State private var confirmQuit = false
     @State private var showHudInfo = false
 
     var body: some View {
@@ -87,20 +87,20 @@ struct SettingsView: View {
 
                 Section {
                     Button(role: .destructive) {
-                        Engine.log("settings: Reset asked")
-                        confirmReset = true
+                        Engine.log("settings: Quit Game asked")
+                        confirmQuit = true
                     } label: {
-                        Label("Reset", systemImage: "arrow.counterclockwise")
+                        Label("Quit Game", systemImage: "rectangle.portrait.and.arrow.right")
                     }
-                    .accessibilityIdentifier("settings.reset")
-                    .alert("Reset to the select screen?", isPresented: $confirmReset) {
-                        Button("Reset", role: .destructive) {
-                            Engine.log("settings: Reset confirmed")
-                            Engine.reset()
+                    .accessibilityIdentifier("settings.quit")
+                    .alert("Quit the game?", isPresented: $confirmQuit) {
+                        Button("Quit Game", role: .destructive) {
+                            Engine.log("settings: Quit Game confirmed")
+                            Engine.quit()
                         }
                         Button("Cancel", role: .cancel) {}
                     } message: {
-                        Text("The app will close. Open it again to get back to the nxnative select screen.")
+                        Text("Saves are flushed before the app closes. Open it again to return to the select screen.")
                     }
                 }
             }
@@ -118,7 +118,7 @@ struct SettingsView: View {
                 }
             }
         }
-        // Fixed size: fitting the height to a Form collapses the sheet. Tune sheetHeight if there is a band under Reset or the last row is cut off.
+        // Fixed size: fitting the height to a Form collapses the sheet. Tune sheetHeight if there is a band under Quit Game or the last row is cut off.
         // 3D portal on: 860, the height that showed the title and Done with their normal top margin (930 was taller than the sheet,
         // which centres an oversized frame, so the top of the navigation bar was cut off). Off: 760.
         .frame(width: Self.sheetWidth, height: model.stereo ? Self.sheetHeight : Self.sheetHeight - 100)

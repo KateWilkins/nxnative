@@ -36,8 +36,9 @@ int vision_frame_desc(int *w, int *h, int *hdr);
 // Replace the whole touch set. n = 0 lifts every finger. ids are 0..15. Ignored while the controller prompt is up.
 void vision_touch_replace(const uint32_t *ids, const float *x, const float *y, int n);
 void vision_log(const char *line);
-// Settings' Reset: flush the cloud save and exit (session_events.c ends the session at exit), so the next open starts at the select screen.
-void vision_reset(void);
+// Settings' Quit Game: front_ios_quit (DmGameMenu.h), implemented in front_vision.m: delivers the exit request to an exit-locked game, waits up to 15 s
+// for it to save, flushes the cloud save and shuts the host down, so the next open starts at the select screen.
+void front_ios_quit(void);
 // The frame-rate counter (DM_SHOW_FPS): 1 when it is shown. fps gets the latest rate, -1 before the first second has been counted. front_vision.m posts
 // dm.vision.fpsShown (userInfo on) when the setting changes and dm.vision.fps (userInfo fps) when the rate changes.
 int vision_fps_state(int *fps);

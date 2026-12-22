@@ -24,6 +24,10 @@ void mtl_vbuf_add(const void *buf_obj, const void *pool, const void *mem, uint64
 void mtl_vbuf_del(const void *buf_obj);
 void mtl_vbuf_drop_pool(const void *pool);
 void mtl_vbuf_drop_range(const void *mem, uint64_t size);
+#define MTL_BIG_POOL_MIN (256u << 20)
+void mtl_bbuf_add(const void *buf_obj, const void *pool, const void *mem, uint64_t size);   // live NVNbuffer in a BIG_MIN ordinary pool (bounds MTL_LEN_UNKNOWN without locking g_mu)
+void mtl_bbuf_del(const void *buf_obj);
+void mtl_bbuf_drop_pool(const void *pool);
 void mtl_vtex_drop_pool(const void *pool);
 void mtl_vtouch_add(const void *mem, uint64_t size);   // GPU-buffer touch (gmem_discover, TextureGetTextureAddress on linear/CPU-visible, or first ordinary-pool NVNbuffer)
 void mtl_sparse_alias_delta(int delta);   // active sparse virtual pools with mapped runs (resource_vis MTL4VisibilityOptionResourceAlias)
@@ -93,9 +97,15 @@ void mtl_sub_report_value(uint64_t addr, uint32_t v);                     // Wri
 uint64_t mtl_sub_commit(void);
 int mtl_sub_can_coalesce(int has_write);               // whether another queued NQ_COMMANDS node can continue the open Metal submission without breaking ordering or submission-start syncs
 void mtl_sub_coalesce_step(void);                      // advance per-submit encode caches before executing a coalesced NQ_COMMANDS node
+uint64_t mtl_reg_gen_now(void);                        // current descriptor/pool registration generation (g_reg_gen)
+void mtl_sub_set_reg_gen(uint64_t rg);                 // freeze submission registration floor during nq_worker replay (0 = live)
 
 uint64_t mtl_completed_fence(void);                 // Completed physical submissions, including CPU-visible post effects
 uint64_t mtl_last_fence(void);                       // Fence value of the most recent submit (0 = never submitted)
+uint64_t mtl_active_fence(void);                     // Highest committed or currently encoding submission fence
+uint64_t mtl_gpu_write_fence_since(uint64_t lo, uint64_t len, uint64_t since);   // Highest GPU-write fence > since overlapping [lo, lo+len) (UINT64_MAX if queued in open CB; submit thread only)
+int mtl_gpu_write_pending_range(uint64_t lo, uint64_t len);   // 1 when a queued or in-flight GPU write overlaps [lo, lo+len) (conservative off submit thread)
+void mtl_gpu_write_wait_fence(uint64_t fence);       // Wait for a fence from mtl_gpu_write_fence_since (UINT64_MAX = flush/wait open CB)
 enum { POOL_STATS = 14 };
 void mtl_pool_stats(uint64_t s[POOL_STATS]);              // the pool tables' counts for the power line (nvn_mtl.m mtl_pool_stats)
 int mtl_wait(uint64_t fence, uint64_t timeout_ns);   // Returns 1 when the GPU has completed up to fence, 0 on timeout

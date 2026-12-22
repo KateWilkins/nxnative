@@ -38,6 +38,7 @@
 // g_pkg_share, the image descriptions), and calls the _locked functions under it.
 #pragma once
 #import <Foundation/Foundation.h>
+#include <os/lock.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -59,7 +60,7 @@ static inline void hm_put_id(nvn_hmap *m, const void *k, id o) {   // the map ow
 }
 static inline void hm_del_id(nvn_hmap *m, const void *k) { void *old = nvn_hm_del(m, k); if (old) CFRelease(old); }
 
-extern pthread_mutex_t g_smu;
+extern os_unfair_lock g_smu;
 enum { NGHOST = 512,             // ghost entries kept once idle
        GHOST_IDLE = 16,          // frames without a use that make a ghost entry idle (frames: a game makes many submissions a frame, Ocarina of Time about 25)
        GHOST_IDLE_SUBS = 1024,   // or submissions without one, so a stretch with no present (the frame stands still) does not keep every entry
@@ -166,7 +167,7 @@ void own_prog_pin(uint64_t serial);
 
 // The change generations. g_ser_gen counts texture-serial changes (and generic serial_put/del); g_prog_ser_gen counts program-serial changes (prog_serial_put/del and generic serial_put/del).
 // Both are read directly (atomic loads on the hot paths); only the owner's functions change them
-enum { SER_LOG = 4096, OWN_NOTE_GHOST_EVICT = 1u << 0 };   // notes kept by generation: a cache further behind rebuilds whole
+enum { SER_LOG = 32768, OWN_NOTE_GHOST_EVICT = 1u << 0 };   // notes kept by generation: a cache further behind rebuilds whole
 extern _Atomic uint64_t g_ser_gen;
 extern _Atomic uint64_t g_prog_ser_gen;
 void own_note(uint64_t serial);                                  // what serial stands for changed (the replay layer: a packaged texture's upload replaced); +1

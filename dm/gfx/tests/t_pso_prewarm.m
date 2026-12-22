@@ -90,7 +90,7 @@ static int open_run(NSString *root) {
     int in_bundle[40], in_device[40]; memset(in_bundle, 0, sizeof in_bundle); memset(in_device, 0, sizeof in_device);
     unsigned offs[] = {0, 4, 8, 16, 20, 24, 28}; int named_n = 0;
     for (unsigned o = 0; o < sizeof offs / sizeof offs[0]; o++) {
-        pso_key k = key_at(vs, fs, offs[o]); MTL4RenderPipelineDescriptor *b = pso_desc4(desc_of(&k, vs, fs), 1, !k.border);
+        pso_key k = key_at(vs, fs, offs[o]); MTLRenderPipelineDescriptor *d = desc_of(&k, vs, fs); MTL4RenderPipelineDescriptor *b = pso_desc4(d, !pso_whole_direct(d), !k.border);
         for (id<MTL4Archive> a in g_prewarm_open) if ([a newRenderPipelineStateWithDescriptor:b error:nil]) in_bundle[offs[o]]++;
         for (NSUInteger i = g_arch4.count - 1; i < g_arch4.count; i++) if ([g_arch4[i] newRenderPipelineStateWithDescriptor:b error:nil]) in_device[offs[o]]++;
         uint64_t key = arch_key(b); id<MTL4Archive> named = key ? (__bridge id<MTL4Archive>)nvn_hm_get(&g_arch_ix, &key) : nil;
@@ -196,16 +196,30 @@ int main(int argc, char **argv) { @autoreleasepool {
             EXPECT("sb_checked: prewarm omits FN_OFF_SB for checked row", 0, pso_off(&warm, fs, 0) & FN_OFF_SB);
         }
         vs->sb_live = 0;
-        // sb_note: eligible fitting binding keeps sb_live = 0; size == 0 or unaligned or room < size latches sb_live = 1; ineligible SBUFU/SBUFQ ignores sb_note.
+        // sb_note: eligible fitting binding keeps sb_live = 0; size == 0 or unaligned or room < size latches sb_live = 1.
+        // sb_note_addr (SBUFU / SBUFQ): aligned ordinary whole pool stays fast; sparse/virtual (whole_ord == 0), unaligned, or dummy (!hit) latches sb_live = 1.
         nvn_rbind rb = {.kind = NVN_RB_SBUFP, .reg = 0, .sbx = 1};
+        nvn_rbind rbq = {.kind = NVN_RB_SBUFQ, .reg = 0, .sbx = 1};
         p_bind_buf fit = {.addr = 0x1000, .size = 64}, unaligned = {.addr = 0x1002, .size = 64};
         g_sb_flip = 0; sb_note(vs, &rb, &fit, 64);
         EXPECT("sb_note: fitting aligned SBUFP stays fast", 0, vs->sb_live | g_sb_flip);
         sb_note(vs, &rb, &unaligned, 64);
         EXPECT("sb_note: unaligned SBUFP latches sb_live", 1, vs->sb_live && g_sb_flip);
+        vs->sb_live = 0; g_sb_flip = 0;
+        sb_note_addr(vs, &rbq, 0x1000, 1, 1);
+        EXPECT("sb_note_addr: aligned ordinary whole pool SBUFQ stays fast", 0, vs->sb_live | g_sb_flip);
+        sb_note_addr(vs, &rbq, 0x1000, 1, 0);
+        EXPECT("sb_note_addr: virtual/sparse or chunked SBUFQ latches sb_live", 1, vs->sb_live && g_sb_flip);
+        vs->sb_live = 0; g_sb_flip = 0;
+        sb_note_addr(vs, &rbq, 0x1002, 1, 1);
+        EXPECT("sb_note_addr: unaligned SBUFQ latches sb_live", 1, vs->sb_live && g_sb_flip);
+        vs->sb_live = 0; g_sb_flip = 0;
+        sb_note_addr(vs, &rbq, 0x1000, 0, 1);
+        EXPECT("sb_note_addr: dummy SBUFQ latches sb_live", 1, vs->sb_live && g_sb_flip);
         vs->sb_live = 0; vs->rf.sblen_fits = 0; g_sb_flip = 0;
         sb_note(vs, &rb, NULL, 0);
-        EXPECT("sb_note: ineligible SBUFU/SBUFQ shader never flips", 0, vs->sb_live | g_sb_flip);
+        sb_note_addr(vs, &rbq, 0, 0, 0);
+        EXPECT("sb_note: ineligible shader never flips", 0, vs->sb_live | g_sb_flip);
         vs->rf.sblen = 0;
     }
     // the tool: 5 bases with a period of 2 captures

@@ -18,6 +18,7 @@
 #include <math.h>
 #include <stdatomic.h>
 #include <string.h>
+#include <unistd.h>
 #include "vision_front.h"
 #include "present_mirror.h"
 #include "front.h"
@@ -784,10 +785,45 @@ static void vision_session_end(void) {
         exit(0);
     });
 }
-// Settings' Reset (SettingsView): back to the select screen. There is no in-process relaunch, so the session ends and the person opens the app again.
-void vision_reset(void) {
-    LOG("front end: Reset from Settings; ending the session");
-    vision_session_end();
+// Settings' Quit Game (SettingsView), as the iOS in-game menu's Quit Game (front_ios.m front_ios_quit): when a game holds Horizon's exit lock
+// (nn::oe::EnterExitRequestHandlingSection), deliver AppletMessage 4 (ExitRequest) and wait up to Horizon's 15 s timeout for
+// LeaveExitRequestHandlingSection so buffered saves are written and committed. Then flush any newly committed cloud saves and run
+// dm_host_shutdown() for a clean pipeline archive, session event and exit. There is no in-process relaunch, so the next open starts at the select screen.
+static _Atomic int g_quit_started;
+static _Atomic int g_quit_finishing;
+static void vision_quit_finish(void) {
+    if (atomic_exchange(&g_quit_finishing, 1)) return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (!save_sync_flush(5000))
+            LOG("front end: the save did not reach the cloud before quitting; it goes at the next start");
+        dm_host_shutdown("in-game quit");
+    });
+}
+// Called on the guest thread from LeaveExitRequestHandlingSection once depth returns to 0 after message 4.
+// Never returns to the guest, so the guest cannot start a second teardown while the background queue flushes cloud saves and shuts the host down.
+static _Noreturn void vision_quit_after_unlock(void) {
+    vision_quit_finish();
+    for (;;) pause();
+}
+void front_ios_quit(void) {
+    if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ front_ios_quit(); }); return; }
+    if (!g_layer) return;
+    if (atomic_exchange(&g_quit_started, 1)) return;
+    LOG("front end: Quit Game from Settings");
+    pads_release(); dm_touch_set(NULL, 0);   // held controller buttons and touches lift
+    vision_pause(0);   // a game paused with the Play button runs again, so an exit-locked game can run its save flush instead of timing out
+    if (!dm_oe_request_exit(vision_quit_after_unlock)) {
+        shot_toast(@"Quitting…", 0);   // the Play window's toast, without the screenshot flash
+        vision_quit_finish();
+        return;
+    }
+    shot_toast(@"Saving and quitting…", 0);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15ull * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (atomic_load(&g_quit_finishing)) return;
+        LOG("[RED] oe: the game did not leave the exit request handling section within 15.0 s of message 4: quitting anyway, as Horizon ends it");
+        vision_quit_finish();
+    });
 }
 // Safety net: the Play window's scene was destroyed. In normal use this does not happen: Play is the app's only window (Settings is a sheet inside it),
 // and closing the app's only window backgrounds its scene instead of disconnecting it, so reopening resumes the game. Should the Play scene ever be

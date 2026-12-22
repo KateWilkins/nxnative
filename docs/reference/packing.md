@@ -275,6 +275,13 @@
 - **Fix:** `metallib()` runs from the files' common folder with relative paths and an absolute output path, so the command length no longer depends on the work folder's name.
 - **Found on:** [Super Mario Galaxy](../../dm/games/010099C022B96000/README.md), with its dump in a folder named after both games of the cartridge. Applies to every Vulkan game's shader step.
 
+### Pipeline compilation estimates hours until the merge
+
+- **Symptom:** after 11 of 293 batches the build estimated 2 h 29 min until the merge. The remaining batches took 14 min 36 s, and concurrent compute workers occasionally glued two status lines together, dropping ready counts.
+- **Cause:** `pso_offline.py` numbered the 35 serial render batches (up to 1,000 bases each) and 258 parallel compute batches (up to 16 pipelines each) in one `1..293` sequence, so `Progress._eta` projected the slow render-batch rate across all compute batches; worker threads in `ThreadPoolExecutor` also called unsynchronized `print(..., flush=True)`, interleaving text before newlines.
+- **Fix:** `pso_offline.py` now writes concurrent worker lines atomically under a lock (`_say`) and reports `render batch` and `compute batch` counts separately. `PsoLines` maps them to `<arch>: render` and `<arch>: compute` steps (restarting the count and ETA for compute), and `Progress._line` drops `unit` on narrow terminals before clipping the ETA.
+- **Found on:** [Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game) v131072 on an M5 ([PR #4237](https://github.com/seedds/nxnative/pull/4237)). Checked in `dm/tools/tests/test_pso_offline.py` and `dm/tools/tests/test_nsp_progress.py`.
+
 ### The shader step stands at 99% after the last shader
 
 - **Symptom:** a shader build's progress line stops just short of its total (`42,811 of 42,848` for Ocarina of Time, every shader from the cache) and stays frozen through the late mesh, library-image and table steps before the stage ends, which looks like a hang.
@@ -288,6 +295,14 @@
 - **Cause:** the NSP script joined the RomFS, ExeFS and DLC paths with commas, and the splitter used the same character to separate the paths for each game version.
 - **Fix:** the NSP script sends each path list as a JSON array. The direct splitter CLI still accepts its original comma-separated arguments. A synthetic base, update and DLC under a path with a comma verify that all three shader sources reach the split.
 - **Found on:** [Pokémon: Let's Go, Pikachu!](../../dm/games/010003F003A34000/README.md#found-on-this-game) 1.0.2 (`010003F003A34000`).
+
+### A colon in the build path loses the provisional profile
+
+- **Symptom:** the NSP script surveys a game with no profile, prints the new profile's `mem_reserve` line, then stops with `[RED] no game profile <repository>/dm/games/<title ID>/game.tsv` although it has just written that profile. The NSP folder's name shows a `/` in Finder, as `Tomb Raider IV/V/VI` does.
+- **Cause:** Finder shows a `:` in a file name as `/`, so the folder's path holds a colon. The provisional (or derived) profile folder joined `DM_GAMES_DIR` with `os.pathsep` (`:`), and every `DM_GAMES_DIR` reader split it at `os.pathsep`, searching the fragments and falling back to `dm/games`.
+- **Fix:** `dm/games/game.py` adds `parse_games_dir` (used by `extra_dirs`) and `join_games_dir`, and `build_ipa_from_nsp.py` and `regress.py` go through them (`merge_prewarm_seeds.py` already calls `extra_dirs`; `patch_nso.py` carries the matching self-contained `_extra_games_dirs` parser inside its registry block). `join_games_dir` keeps the usual `os.pathsep`-delimited format for ordinary paths and switches to a JSON array whenever any entry holds `os.pathsep` or starts with `[`; `parse_games_dir` accepts a JSON array, a single existing directory path even when it holds `os.pathsep` (so direct user exports like the bring-up recipe work too), or the legacy `os.pathsep`-separated list.
+- **Check:** `dm/tools/tests/test_game_profile.py` (`GamesDirParsing`), `dm/tools/tests/test_patches.py` (`ExternalRegistry`), and `dm/tools/tests/test_nsp_work_dir.py` (`test_a_profile_folder_with_the_path_separator_loads_the_provisional_profile`).
+- **Found on:** Tomb Raider IV-VI Remastered (`0100BC101C896000`, no profile yet): [issue #4214](https://github.com/seedds/nxnative/issues/4214) (inferred from the code; the issue excerpt stops before the fallback path).
 
 ### The split shader tables differ from a game profile's
 
@@ -646,6 +661,13 @@
 - **Fix:** `main.m` (`romfs_document_images`) lists Documents for `romfs.img` in any letter case, `romfs.img` itself first, and takes the first that is complete and passes the `romfs.id` check; a rejected or incomplete one falls through to the next spelling, then to the folders. The identity report, the backup exclusion and the log lines use the names found. Folder names (`Documents/romfs`) are still matched exactly.
 - **Found on:** [South Park: The Fractured But Whole](../../dm/games/01008F2005154000/README.md) 1.05 on an iPhone 15 Pro Max. The Foundation startup test runs the locator on a case-sensitive APFS disk image. [Issue #582](https://github.com/seedds/nxnative/issues/582).
 
+### An image named after its game is not found on iOS
+
+- **Symptom:** a `--romfs separate` app whose image was copied into Documents under the game's name (`DarkSoulsRemastered.img`, to keep several games' images apart in the Files app) logs `boot: game files not found` and shows "There is no game file image on this device."; renaming it to `romfs.img` makes the game start.
+- **Cause:** `main.m` (`romfs_document_images`) took only `romfs.img`, in any letter case, though a build with `romfs.id` never needs the name to find its image: the identity tells its image from any other.
+- **Fix:** a build with `romfs.id` lists every `*.img` in Documents (extension in any letter case, skipping hidden files), `romfs.img` itself first and the rest in name order, and takes the first that is complete and has its identity; another game's image is skipped with the `[RED]` line naming it. A build without `romfs.id` still takes only `romfs.img`, since nothing would tell a stray image from its own. The identity report, the backup exclusion and the log lines use the names found.
+- **Found on:** [Dark Souls Remastered](../../dm/games/01004AB00A260000/README.md) 1.0.3, a `--romfs separate` build whose image was kept as `DarkSoulsRemastered.img` in the Files app and had to be renamed for the app to find it. The Foundation startup test (`dm/ios/tests/test_romfs_startup.py`) runs the locator with an image of another game beside one named after its own, and without `romfs.id`. [Issue #4276](https://github.com/seedds/nxnative/issues/4276).
+
 ### Building creates a full RomFS tree before packing its image
 
 - **Symptom:** reducing the iPhone transfer to one image still creates thousands of resource files on the Mac, and build scanners require the expanded folder.
@@ -771,6 +793,13 @@
 - **Cause:** once `dmsh_build.py` `commit()` moves a finished shader's files into `cas-<chain>.db` under `stage/` and unlinks them from disk, `cas-<chain>.db` is the sole store of those outputs until `publish_library()`. `shader_cache.py` `_damage()` deleted and recreated the database without signaling a reset, so `dmsh_build.py` kept building the remaining shaders and published the partial result. Separately, `Store._prepare()` requested `PRAGMA journal_mode=WAL` (whose `-shm` memory map and POSIX locks are unsupported over SMB/network shares) with concurrent `_reader()` connections, falling back to `PRAGMA synchronous=OFF`, and `build_ipa_from_nsp.py` `SLOW_SCRATCH_FS` did not move `WORK` scratch files off `smbfs` or `nfs`.
 - **Fix:** `dm/tools/shader_cache.py` increments `Store.resets` in `_damage()` (propagated to forked workers via `Served`/`Remote`), catches malformed `DatabaseError` on `batch()` commit as well, and on network file systems (`smbfs`, `nfs`, `afpfs`, `webdav` via `vol_space.fs_type`) uses single-connection rollback journal (`PRAGMA journal_mode=DELETE`, `PRAGMA synchronous=NORMAL`, no WAL `-shm` or `_reader()` connections). `dm/gfx/tools/dmsh_build.py` records `STAGE_RESETS` before staging begins; if `STORE.resets` advances afterwards, `commit()` keeps its files on disk, `collect()` stops after the current batch, and `publish_library()` refuses to write a stamped `b-<chain>.img` (removing any incomplete image or stamp and exiting with `[RED]`). `scripts/build_ipa_from_nsp.py` adds `smbfs` and `nfs` to `SLOW_SCRATCH_FS`. Tests: `dm/tools/tests/test_shader_cache.py` (`test_network_fs_uses_delete_journal_normal_sync_and_single_connection`, `test_damage_increments_resets_across_batch_and_remote`), `dm/tools/tests/test_shader_toolchain_cache.py` (`test_mid_build_cache_reset_keeps_commit_files_and_refuses_to_publish`, `test_cache_reset_during_image_write_fails_closed`), and `dm/tools/tests/test_nsp_external_drive.py`. Live SMB build confirmation pending.
 - **Found on:** [Super Smash Bros. Ultimate](../../dm/games/01006A800016E000/README.md#found-on-this-game) 13.0.5 built on a Synology SMB share ([PR #3765](https://github.com/seedds/nxnative/pull/3765)). Applies to every game.
+
+### A corrupt stale shader cache generation aborts pruning with "database disk image is malformed"
+
+- **Symptom:** after a shader build completes, pruning old cache generations stops with `sqlite3.DatabaseError: database disk image is malformed` in `shader_cache.Store.take` (called from `drop_generations`), and every subsequent build fails the same way because the corrupt `cas-<chain>.db` is never removed.
+- **Cause:** `drop_generations` only caught `sqlite3.OperationalError` around `store.take()`, letting a corrupt attached older generation (`sqlite3.DatabaseError`, `SQLITE_CORRUPT`) whose damage lies past `_ReadOnly`'s `LIMIT 1` probe abort before the removal loop.
+- **Fix:** `Store.take` in `dm/tools/shader_cache.py` disambiguates corruption errors between the attached older generation (`old`) and the current cache (`main`) by probing `old` alone (including overflow pages via `substr(..., -1, 1)` and `PRAGMA old.quick_check(1)`): damaged `old` files raise `_SourceDamaged` so `drop_generations` logs `[RED] the shader cache … is damaged and is dropped`, skips the file for remaining targets without flipping `links_only`, and removes it at the end; damaged `main` files reset `main` via `_damage()` without detaching on the replaced connection, and `drop_generations` returns early on `store.resets` to preserve healthy older generations. Tests: `dm/tools/tests/test_shader_cache.py` (`test_corrupt_tail_generation_is_dropped_and_older_healthy_generation_supplies_target`, `test_corrupt_current_generation_keeps_older_generations`).
+- **Found on:** scheduled Mac builds with workspaces moved to a NAS over SMB ([issue #4288](https://github.com/seedds/nxnative/issues/4288)). Applies to every game.
 
 ### A work folder holds millions of small files
 

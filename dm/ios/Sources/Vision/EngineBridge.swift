@@ -122,8 +122,9 @@ enum Engine {
         }
     }
 
-    // Settings' Reset: flush the cloud save and exit, so the next open starts at the select screen (front_vision.m vision_reset).
-    static func reset() { vision_reset() }
+    // Settings' Quit Game: delivers the exit request to an exit-locked game, waits up to 15 s for it to save, flushes the cloud save and exits,
+    // so the next open starts at the select screen (front_vision.m front_ios_quit).
+    static func quit() { front_ios_quit() }
 }
 
 // The game's UIKit view controller (front_vision.m DmVisionVC): the launcher first, then the Metal view the guest presents to.
