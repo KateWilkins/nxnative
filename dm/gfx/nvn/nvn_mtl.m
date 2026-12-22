@@ -40,6 +40,9 @@ __asm__(".linker_option \"-lz\"");   // system libz: reads compressed pso_manife
 #include "host_msl.h"
 #include "nvn_dirty.h"
 #include "nvn_depth_clear.h"
+#if TARGET_OS_VISION
+#include "nvn_shud_state.h"   // flat HUD: the pre-HUD copy decision state (tested by dm/gfx/tests/t_shud_state.c)
+#endif
 #include "nvn_dbnd.h"   // depth bounds (OP_DEPTH_BOUNDS)
 #include "nvn_refl.h"
 #include "nvn_border.h"
@@ -12413,14 +12416,13 @@ static void stereo_diag_present(id<MTLTexture> src, const int crop[4], id<MTLTex
 #define SHUD_CPASS_MAX 48
 #define SHUD_CHAIN_MAX 8
 typedef struct { uint64_t pass; const void *tex; const void *src; unsigned long w, h; int load, nth, chain; uint64_t draws0; uint32_t draws; } shud_cp;
-static shud_cp g_shud_c[SHUD_CPASS_MAX]; static int g_shud_cn, g_shud_cur = -1, g_shud_cur_cand;
+static shud_cp g_shud_c[SHUD_CPASS_MAX]; static int g_shud_cn, g_shud_cur = -1;
 static const void *g_shud_prev_tex; static uint64_t g_shud_prev_end; static int g_shud_prev_chain;
 static uint64_t g_shud_last_depth;
-static const void *g_shud_tgt; static int g_shud_cut, g_shud_learned;
+static const void *g_shud_tgt; static int g_shud_cut;
 static unsigned long g_shud_pw, g_shud_ph;
-static int g_shud_depth_seen;
 static const void *g_shud_cnt_tex[24]; static int g_shud_cnt[24], g_shud_cnt_n;   // colour-only passes per target this frame
-static int g_shud_copied, g_shud_began, g_shud_post_done;
+static int g_shud_post_done;
 static uint64_t g_shud_hud_pass; static uint32_t g_shud_hud_draws;
 static id<MTLTexture> g_shud_target_tex, g_shud_pre, g_shud_post, g_shud_ring[SDEPTH_RING];
 static id<MTLComputePipelineState> g_shud_pso; static id<MTL4ArgumentTable> g_shud_at; static int g_shud_pso_failed;
@@ -12448,7 +12450,25 @@ static id<MTLTexture> shud_fit(id<MTLTexture> slot, id<MTLTexture> like, MTLText
     if (slot) snap_res_remove_many(@[slot]);
     return shud_make(like.pixelFormat, like.width, like.height, u);
 }
-static int shud_allocated(void) { return g_shud_pre || g_shud_post || g_shud_ring[0] || g_shud_ring[1] || g_shud_ring[2] || g_shud_learned; }
+#if TARGET_OS_VISION
+static shud_state g_shuds;             // flat HUD decision state (nvn_shud_state.h): written flag, learned serials, mid-pass split, candidate flags
+#define g_shud_tgt_written g_shuds.tgt_written
+#define g_shud_cand_written g_shuds.cand_written
+#define g_shud_tgt_ser g_shuds.tgt_ser
+#define g_shud_learn_tex g_shuds.learn_tex
+#define g_shud_learn_ser g_shuds.learn_ser
+#define g_shud_mid g_shuds.mid
+#define g_shud_mid_split g_shuds.mid_split
+#define g_shud_mid_resume g_shuds.mid_resume
+#define g_shud_mid_lead g_shuds.mid_lead
+#define g_shud_mid_lead_v g_shuds.mid_lead_v
+#define g_shud_copied g_shuds.copied
+#define g_shud_began g_shuds.began
+#define g_shud_cur_cand g_shuds.cur_cand
+#define g_shud_depth_seen g_shuds.depth_seen
+#define g_shud_learned g_shuds.learned
+#endif
+static int shud_allocated(void) { return g_shud_pre || g_shud_post || g_shud_ring[0] || g_shud_ring[1] || g_shud_ring[2] || g_shuds.learned; }
 static void shud_release(void) {
     NSMutableArray<id<MTLAllocation>> *rem = [NSMutableArray array];
     if (g_shud_pre) [rem addObject:g_shud_pre];
@@ -12457,6 +12477,9 @@ static void shud_release(void) {
     g_shud_pre = nil; g_shud_post = nil; g_shud_target_tex = nil;
     if (rem.count) snap_res_remove_many(rem);
     g_shud_tgt = NULL; g_shud_learned = 0; g_shud_cn = 0; g_shud_prev_tex = NULL; g_shud_last_logged = -1;
+#if TARGET_OS_VISION
+    g_shuds.learned = 0; shud_state_release(&g_shuds);   // the learned target's serial and the candidate's attached target go with it
+#endif
     g_shud_last_mask = nil; g_shud_held = 0;
     if (g_shud_frames && stereo_diag_on()) MLOG("[stereo-diag] hud: released (%llu frames tracked, %llu with a mask)", (unsigned long long)g_shud_frames, (unsigned long long)g_shud_masked_frames);
     g_shud_frames = g_shud_masked_frames = 0;
@@ -12523,23 +12546,7 @@ static void shud_take_post(void) {
 // - not written yet: pre is taken inside the pass, before its first draw that is not one of the leading scene draws. A leading scene draw (upscale,
 //   tonemap, bloom) is one of the first SHUD_LEAD_MAX draws, at most 6 vertices (a fullscreen triangle or quad), covering the whole target, writing colour 0, without blending and not indirect.
 //   The pass is ended before that draw (rp_flush, as the same-pass feedback snapshots do), the target is copied, and the draw reopens the pass with load.
-static int g_shud_tgt_written;          // the learned target was written this frame (a pass that wrote it ended, or a copy / clear / image write)
-static int g_shud_cand_written;         // g_shud_tgt_written when the candidate pass began (DM_STEREO_DIAG: our own split sets g_shud_tgt_written later)
-static uint64_t g_shud_tgt_ser;         // serial of the learned target, learned with it
-static const void *g_shud_learn_tex; static uint64_t g_shud_learn_ser;   // target attached by the candidate pass, with its serial
-static int g_shud_mid;                 // the candidate pass is open and pre is still to be taken inside it
-static int g_shud_mid_split;           // we are ending the candidate pass to take pre: its end does not judge it
-static int g_shud_mid_resume;          // the next pass opened on the learned target continues the candidate pass after that split
-static int g_shud_mid_lead;            // leading scene draws seen in the candidate pass
-static uint32_t g_shud_mid_lead_v;     // vertices of the last of them
 static int g_shud_mid_mode = -1;       // DM_STEREO_DIAG: 0 pre at pass begin, 1 pre inside the pass, 2 no pre (nothing taken before the pass ended)
-#define SHUD_LEAD_MAX 4
-static void shud_wrote_ser(uint64_t ser) { if (ser && ser == g_shud_tgt_ser && g_shud_learned) g_shud_tgt_written = 1; }
-// sd_finish (pass end), before it clears g_sd: colour attachments this pass wrote
-static void shud_pass_wrote(void) {
-    if (!g_shud_learned || !g_shud_tgt_ser || g_shud_tgt_written) return;
-    for (int i = 0; i < g_nsd; i++) if (g_sd[i].depth == 0 && g_sd[i].wrote && g_sd[i].ser == g_shud_tgt_ser) { g_shud_tgt_written = 1; return; }
-}
 static void shud_diag_mode(int mode, const char *why) {
     if (!stereo_diag_on() || mode == g_shud_mid_mode) return;
     g_shud_mid_mode = mode;
@@ -12578,8 +12585,10 @@ static void shud_trace_begin(uint64_t pass, int mid_mode) {
 static void shud_trace_flush(void) {
     if (!g_shud_tr_on) return;
     g_shud_tr_on = 0;
-    if (!g_shud_tr_dumped_f0) g_shud_tr_dumped_f0 = 1;
-    else if (g_shud_masked_frames >= 29) g_shud_tr_dumped_f30 = 1;
+    if (shud_state_should_latch_trace(g_shud_tr_total)) {   // a candidate pass without draws does not use up a dump
+        if (!g_shud_tr_dumped_f0) g_shud_tr_dumped_f0 = 1;
+        else if (g_shud_masked_frames >= 29) g_shud_tr_dumped_f30 = 1;
+    }
     char fb[32];
     id<MTLTexture> t = g_shud_target_tex;
     MLOG("[stereo-diag] hud cand trace (frame %llu, masked_so_far %llu, pass %llu, target %p %lux%lu %s, cand_written=%d, pre=%s%s%d, logged %d/%d draws):",
@@ -12630,24 +12639,21 @@ static void stereo_hud_pass_begin(MTL4RenderPassDescriptor *pd, int pre_depth) {
 #endif
     int chain = 0;
     if (on_tgt) {
-#if TARGET_OS_VISION
-        if (g_shud_mid_resume) {   // continues the candidate pass ended to take pre inside it (pre already copied)
-            g_shud_mid_resume = 0;
-            if (g_shud_copied && !g_shud_began && g_shud_depth_seen) g_shud_cur_cand = 1;
-        } else
-#endif
         // No cut: copy before every colour-only pass on the learned target after a depth pass until one of them is the HUD (a pass that is
         // not the HUD drops the copy again at its end). The cut counted colour-only passes on the target from the start of the frame, also
         // before the last depth pass, so it changed between frames and the next frame then copied too late (1-frame mask dropouts).
-        if (g_shud_depth_seen && !g_shud_copied && !g_shud_began && g_shud_pw && w == g_shud_pw && h == g_shud_ph && c0.sampleCount == 1 && c0.textureType == MTLTextureType2D) {
-            id<MTLTexture> t = (__bridge id<MTLTexture>)(void *)root;
+        int eligible = g_shud_depth_seen && !g_shud_copied && !g_shud_began && g_shud_pw && w == g_shud_pw && h == g_shud_ph && c0.sampleCount == 1 && c0.textureType == MTLTextureType2D;
 #if TARGET_OS_VISION
-            g_shud_cand_written = g_shud_tgt_written;
-            if (!g_shud_tgt_written) {   // first writer of the target this frame: pre inside the pass, before the draws after its leading scene draws
-                g_shud_target_tex = t; g_shud_mid = 1; g_shud_mid_lead = 0; g_shud_mid_lead_v = 0;
-                shud_trace_begin(pass, 1);
-            } else
+        // resume of a split candidate, pre inside the pass when the target was not written yet this frame, or pre at the pass begin (nvn_shud_state.h)
+        int act = shud_state_pass_begin(&g_shuds, 0, 1, eligible);
+        if (act == SHUD_BEGIN_MID) {   // first writer of the target this frame: pre inside the pass, before the draws after its leading scene draws
+            g_shud_target_tex = (__bridge id<MTLTexture>)(void *)root;
+            shud_trace_begin(pass, 1);
+        }
+        if (act == SHUD_BEGIN_PRE)
 #endif
+        if (eligible) {
+            id<MTLTexture> t = (__bridge id<MTLTexture>)(void *)root;
             {
             g_shud_pre = shud_fit(g_shud_pre, t, MTLTextureUsageShaderRead);
             if (g_shud_pre) { shud_copy(t, g_shud_pre); g_shud_copied = 1; g_shud_target_tex = t; g_shud_cur_cand = 1;
@@ -12684,13 +12690,13 @@ static void stereo_hud_pass_end(void) {
     g_shud_prev_tex = c->tex; g_shud_prev_end = c->pass;
     if (c->chain && c->draws > 4) { c->chain = 0; g_shud_prev_chain = 0; }   // a reader of the HUD target is a 1-4 draw pass
 #if TARGET_OS_VISION
-    if (g_shud_mid_split) return;   // ended by us to take pre: the continuation is judged at its end
-    if (g_shud_mid) {   // ended before a draw after its leading scene draws: nothing to compare
-        g_shud_mid = 0; g_shud_mid_resume = 0;
-        if (!g_shud_copied) shud_diag_mode(2, "not taken: the candidate pass ended first");
-    }
+    int mid_was = g_shud_mid;
+    int end_act = shud_state_pass_end(&g_shuds, c->draws, c->load == MTLLoadActionLoad);
+    if (end_act == SHUD_END_SPLIT) return;   // ended by us to take pre: the continuation is judged at its end
+    if (mid_was && !g_shud_copied) shud_diag_mode(2, "not taken: the candidate pass ended first");   // ended before a draw after its leading scene draws: nothing to compare
     if (g_shud_tr_on) shud_trace_flush();
-#endif
+    if (end_act == SHUD_END_ACCEPT) { g_shud_hud_pass = c->pass; g_shud_hud_draws = c->draws; }
+#else
     if (g_shud_cur_cand && !g_shud_began) {
         if (c->draws >= SHUD_MIN_DRAWS && g_shud_depth_seen && c->load == MTLLoadActionLoad) {
             g_shud_began = 1; g_shud_hud_pass = c->pass; g_shud_hud_draws = c->draws;
@@ -12698,13 +12704,14 @@ static void stereo_hud_pass_end(void) {
             g_shud_copied = 0;   // not the HUD pass (e.g. a 4-draw post pass): the next pass on the target gets the pre copy
         }
     }
+#endif
 }
 static void shud_frame_reset(void) {
     g_shud_cn = 0; g_shud_cur = -1; g_shud_cur_cand = 0; g_shud_cnt_n = 0;
     g_shud_prev_tex = NULL; g_shud_prev_chain = 0; g_shud_last_depth = 0; g_shud_depth_seen = 0;
     g_shud_copied = g_shud_began = g_shud_post_done = 0; g_shud_hud_pass = 0; g_shud_hud_draws = 0;
 #if TARGET_OS_VISION
-    g_shud_tgt_written = 0; g_shud_mid = 0; g_shud_mid_split = 0; g_shud_mid_resume = 0; g_shud_tr_on = 0;
+    shud_state_frame_reset(&g_shuds); g_shud_tr_on = 0;
 #endif
 }
 // present_enqueue, after the depth snapshot chose ring slot k: returns this frame's mask (ring slot k) or nil
@@ -12788,7 +12795,7 @@ static id<MTLTexture> stereo_hud_present(id<MTLTexture> src, const int crop[4], 
     // next frame's prediction
     if (lt) {
 #if TARGET_OS_VISION
-        if (lt != g_shud_tgt) g_shud_tgt_ser = lt == g_shud_learn_tex ? g_shud_learn_ser : 0;
+        shud_state_learned_target(&g_shuds, lt, g_shud_tgt);
 #endif
         g_shud_tgt = lt; g_shud_cut = lcut < 0 ? 0 : lcut; g_shud_learned = 1; }
     else if (dsnap) g_shud_learned = 0;
@@ -12888,7 +12895,6 @@ static void rp_end_at(const char *fn, int line) { if (g_enc) { AP_B; geo_mesh_fl
 #if TARGET_OS_VISION
     stereo_diag_pass_end();   // DM_STEREO_DIAG: the depth pass record, before sd_finish decides its store action
     stereo_hud_pass_end();   // flat HUD: the pass's draw count
-    shud_pass_wrote();   // flat HUD: did this pass write the learned target
 #endif
     sd_finish(); if (g_enc_mode == 1 && !g_enc_clear_relaxed) m4_end(g_enc); else enc_r_end_pass(g_enc); g_gp_bw_l0 = g_bw_load; g_gp_bw_s0 = g_bw_store;   // the profile's per-pass ledger counts from the previous pass end, profiled or not
     g_enc = nil; g_enc_mode = 0; g_enc_clear_relaxed = 0; g_ad_pd = nil; g_ad_relaxed = 0; g_pass_mesh_table = 0; g_enc_geo_nocolor = 0; g_enc_dual_c0 = 0; g_rt_merged = 0; g_rt_sub = 0; g_rt_sub_ever = 0; g_sm_pass = 0; g_fsp_pass = 0;
@@ -13489,7 +13495,7 @@ static void *rp_begin_ex_(int clear_only) {
     g_ua_rp_draws = g_stat_draw; g_ua_rp_bar = g_fb_bar;
     g_stat_pass++;   // gp_begin records this pass; match the attachment and draw dump labels
 #if TARGET_OS_VISION
-    stereo_hud_pass_begin(pd, pre_depth);   // flat HUD: pre-HUD copy / post-HUD copy between passes
+    if (!clear_only) stereo_hud_pass_begin(pd, pre_depth);   // flat HUD: pre-HUD copy / post-HUD copy between passes; a pass opened only to land clears is not a pass of the game
 #endif
     g_enc = enc_r_begin_pass_ex(pd, clear_only == 1);
     if (g_enc && ds_clear) fb_ds_note_write(ds_clear);
@@ -13531,6 +13537,16 @@ static int scissor_full(const tex_t *t, const view_t *v, int has_v) {
 }
 // Scissored zero clear (see OP_CLEAR_COLOR): land pending clears first, then copy from the zero buffer into the scissor rectangle of the attachment's level / slice in the replay stream's copy encoder. Multisample, 3D, depth / compressed formats are not handled (returns 0 and takes the old path)
 static void fb_snap_invalidate(uint64_t ser);
+#if TARGET_OS_VISION
+static void fb_snap_invalidate_ex(uint64_t ser, int is_clear);
+// Flat HUD: a clear of the learned target replaces its contents with the clear colour but draws nothing of this frame's scene, so it does not
+// count as written; the next candidate pass on the target is still treated as the first writer and takes pre inside the pass, after its leading
+// scene draws. BotW clears its 1920x1080 RGB10A2Unorm target earlier in the frame and then composites the scene and draws the HUD in the candidate
+// pass: counted as written, pre was taken at that pass's begin, on the cleared (all-zero) target, and the mask covered the whole scene.
+static void shud_clear_invalidate(uint64_t ser) { fb_snap_invalidate_ex(ser, 1); }
+#else
+#define shud_clear_invalidate(ser) fb_snap_invalidate(ser)
+#endif
 static int clear_rect_zero(int i) {
     const tex_t *t = R.rt.color[i]; id<MTLTexture> mt = tex_mtl_replay(t); if (!mt) return 0;
     MTLTextureType tt = mt.textureType;
@@ -13559,7 +13575,7 @@ static int clear_rect_zero(int i) {
     { id<MTLTexture> whole = mt; while (whole.parentTexture) whole = whole.parentTexture; gsb_store(t, whole, (unsigned)lv, (unsigned)sl, 1, &rr); }
     if (paired) bcp_after_to(t, &pair, (unsigned)lv, (unsigned)sl, &rr);
     if (lv == 0) ua_note_write(t, mt, ua_whole, ua_whole);
-    fb_snap_invalidate(t->serial);
+    shud_clear_invalidate(t->serial);
     static uint64_t n; if (!n++) MLOG("scissored clear: first case %ldx%ld @%ld,%ld (target %lux%lu level %lu)", x1 - x0, y1 - y0, x0, y0, (unsigned long)mt.width, (unsigned long)mt.height, (unsigned long)lv);
     return 1;
 }
@@ -29247,7 +29263,13 @@ static void sd_finish(void) {
         int dead = (udc_dead || img_dead) && !(ds_store && t->depth && t->fam_tex == ds_tex);
         MTLStoreAction sa = dead ? MTLStoreActionDontCare : MTLStoreActionStore;
         if (t->depth == 1) [g_enc setDepthStoreAction:sa]; else if (t->depth == 2) [g_enc setStencilStoreAction:sa]; else [g_enc setColorStoreAction:sa atIndex:(NSUInteger)t->idx];
+#if TARGET_OS_VISION
+        // Flat HUD: a colour target this pass wrote without any draw was only cleared, which does not count as written (see shud_clear_invalidate).
+        // The snapshot invalidation itself is the same either way
+        if (t->wrote) fb_snap_invalidate_ex(t->ser, shud_state_pass_att_is_clear(t->depth, t->wrote, t->wwhy, g_stat_draw != g_ua_rp_draws));
+#else
         if (t->wrote) fb_snap_invalidate(t->ser);   // a closed pass that wrote this color or depth/stencil target makes any pre-pass snapshot stale (Mario Tennis Fever #4058, Kirby #4115)
+#endif
         if (!dead && t->fam_tex) {
             fam_mark_valid((__bridge id<MTLTexture>)t->fam_tex);
             if (t->depth) fb_pool_note_depth_write((__bridge id<MTLTexture>)t->fam_tex);
@@ -30683,14 +30705,21 @@ static fb_cache_t *fb_snap_live(uint64_t ser, int lv, int sl, const fb_shape_t *
     return NULL;
 }
 static uint64_t g_fb_dsplit_ser, g_fb_dsplit_bar, g_fb_dsplit_sub;   // last (depth serial, texture barrier, submission) where fb_depth_rule ended a pass for a read-only draw
+#if TARGET_OS_VISION
+static void fb_snap_invalidate_ex(uint64_t ser, int is_clear) {
+#else
 static void fb_snap_invalidate(uint64_t ser) {
+#endif
     if (!ser) return;
 #if TARGET_OS_VISION
-    shud_wrote_ser(ser);   // flat HUD: a write to the learned HUD target this frame
+    shud_state_invalidate(&g_shuds, ser, is_clear);   // flat HUD: a write to the learned HUD target this frame (not a clear)
 #endif
     for (int i = 0; i < 8; i++) if (g_fbc[i].ser == ser) { g_fbc[i].bar = ~0ull; g_fbc[i].tbar = ~0ull; }
     if (g_fb_dsplit_ser == ser) g_fb_dsplit_ser = 0;
 }
+#if TARGET_OS_VISION
+static void fb_snap_invalidate(uint64_t ser) { fb_snap_invalidate_ex(ser, 0); }
+#endif
 static fb_cache_t *fb_snap_shape(uint64_t ser, int lv, int sl, const fb_shape_t *k, int force, int sh_cache, int *fresh) {
     fb_cache_t *e = NULL;
     for (int i = 0; i < 8; i++) if (g_fbc[i].snap && g_fbc[i].ser == ser && g_fbc[i].lv == lv && g_fbc[i].sl == sl) {
@@ -34341,17 +34370,17 @@ static int shud_draw_is_full(void) {
 // draw_body, once the draw has opened or joined its pass: the split point of a candidate pass whose target was not written before it
 static int shud_mid_draw(const p_draw *dw, const p_draw_idx *di) {
     if (!g_shud_mid) return 0;
-    if (!stereo_portal_on() || !stereo_hud_flat_on() || g_shud_copied) { g_shud_mid = 0; return 0; }
     const tex_t *c0 = R.has_rt && R.rt.n > 0 ? R.rt.color[0] : NULL;
-    if (!c0 || c0->serial != g_shud_tgt_ser) return 0;   // a draw into another target
     uint32_t nv = (uint32_t)(dw ? dw->count : di ? di->count : 0);
     int indirect = (dw && (dw->ind || dw->mdi_cnt)) || (di && (di->ind || di->mdi_cnt));
     int full = shud_draw_is_full();
     int writes = (S.chmask.mask & 0xf) != 0 && !S.rast_discard;
-    if (!writes) { shud_trace_draw(dw, di, full, "no_write", "chmask0_or_discard"); return 1; }   // draws no colour: not a scene draw and not a HUD draw
     int blend0 = (S.color.blend_en & 1u) != 0;   // RT0 blending, as shud_trace_draw records it (blend0=)
-    if (g_shud_mid_lead < SHUD_LEAD_MAX && !blend0 && !indirect && nv >= 3 && nv <= 6 && full) {
-        g_shud_mid_lead++; g_shud_mid_lead_v = nv;
+    int mid_act = shud_state_mid_draw(&g_shuds, stereo_portal_on() && stereo_hud_flat_on(), c0 && c0->serial == g_shud_tgt_ser, nv, blend0, indirect, full, writes);
+    if (mid_act == SHUD_MID_OFF) return 0;     // portal or Flat HUD off, or pre already copied
+    if (mid_act == SHUD_MID_NONE) return 0;    // a draw into another target
+    if (mid_act == SHUD_MID_NOWRITE) { shud_trace_draw(dw, di, full, "no_write", "chmask0_or_discard"); return 1; }   // draws no colour: not a scene draw and not a HUD draw
+    if (mid_act == SHUD_MID_LEAD) {
         shud_trace_draw(dw, di, full, "lead_cont", "nv3..6_full");
         return 1;
     }
@@ -34363,7 +34392,7 @@ static int shud_mid_draw(const p_draw *dw, const p_draw_idx *di) {
     g_shud_mid = 0;
     if (g_enc) { g_shud_mid_split = 1; rp_flush(); g_shud_mid_split = 0; }   // ends the pass (no copy inside an open encoder); this draw reopens it with load (draw_body)
     shud_take_pre_now();
-    if (g_shud_copied) g_shud_mid_resume = 1;   // the reopened pass is the candidate
+    shud_state_mid_split_done(&g_shuds);   // the reopened pass is the candidate
     shud_diag_mode(1, lead ? "taken inside the candidate pass, before its first draw after the leading scene draws" : "taken before the candidate pass's first colour draw (no leading scene draw)");
     return 1;
 }
@@ -37740,7 +37769,7 @@ static int clear_tex_rect_zero(id<MTLTexture> t, id<MTLTexture> whole, unsigned 
 static void clear_tex(const p_clear_tex *c) {
     if (__builtin_expect(g_nrtmd != 0, 0) && rtmd_overlaps_tex(c->tex)) rt_mirror_drain();
     id<MTLTexture> t = tex_mtl_all(c->tex); sparse_gpu_wrote(c->tex); tu_wrote(t);
-    if (c->tex) fb_snap_invalidate(c->tex->serial);
+    if (c->tex) shud_clear_invalidate(c->tex->serial);
     tex_t pair; int paired = t && bcp_before(c->tex, t, &pair);   // a side of a compressed-alias pair: filled first, the cleared region goes into its other side after
     PD("X ser=%llu view format %#x region %d,%d,%d %dx%dx%d mask %#x %s %g,%g,%g,%g", c->tex ? c->tex->serial : 0ull, c->has_view && c->view.set_format ? c->view.format : -1, c->r.xoffset, c->r.yoffset, c->r.zoffset, c->r.width, c->r.height, c->r.depth, c->mask,
        c->is_uint ? "ui" : "f", c->is_uint ? (double)c->c.u[0] : c->c.f[0], c->is_uint ? (double)c->c.u[1] : c->c.f[1], c->is_uint ? (double)c->c.u[2] : c->c.f[2], c->is_uint ? (double)c->c.u[3] : c->c.f[3]);
@@ -37875,7 +37904,7 @@ static const uint8_t *clear_tex_batch(const uint8_t *p) {
         const p_clear_tex *c = clears[i];
         id<MTLTexture> mt = textures[i];
         sparse_gpu_wrote(c->tex); tu_wrote(mt); fam_mark_valid(mt);
-        fb_snap_invalidate(c->tex->serial);
+        shud_clear_invalidate(c->tex->serial);
         const int zero = c->is_uint ? !(c->c.u[0] || c->c.u[1] || c->c.u[2] || c->c.u[3]) : !(c->c.f[0] || c->c.f[1] || c->c.f[2] || c->c.f[3]);
         ua_note_write(c->tex, mt, 1, zero);
     }
@@ -38132,7 +38161,7 @@ static void clear_color_tri(const p_clear_color *c) {
         else if (kind == 2) { si = !(f == f) ? 0 : f >= 2147483520.f ? INT32_MAX : f <= -2147483648.f ? INT32_MIN : (int32_t)f; memcpy(&v[i], &si, 4); }
         else memcpy(&v[i], &f, 4); }
     clr_tri(en, ps, ds, sc, v, 0, 0, g_pass.tw, g_pass.th); clr_note(at, 0, 0); g_ua_rp_bar = g_fb_bar;
-    fb_snap_invalidate(R.rt.color[at]->serial);
+    shud_clear_invalidate(R.rt.color[at]->serial);
     if (!g_clr_tri[0]++) MLOG("mid-pass / partial-mask / partial-scissor color clear: drawn as a full-pass triangle (first case pass %llu slot %d mask %#x scissor %lu,%lu %lux%lu)", g_stat_pass, at, mask,
                               (unsigned long)sc.x, (unsigned long)sc.y, (unsigned long)sc.width, (unsigned long)sc.height);
     PD("c %llu color clear drawn as a triangle slot%d ser=%llu mask=%#x scissor=%lu,%lu,%lu,%lu color=%g,%g,%g,%g", g_stat_pass, at, (unsigned long long)R.rt.color[at]->serial, mask,
@@ -38714,7 +38743,7 @@ void mtl_exec(const uint8_t *p) {
                     static uint64_t n; static int clog = -1; if (clog < 0) clog = getenv("DM_NVN_CLEARLOG") != NULL; if (clog && n++ < 40) MLOG("color clear drawn as a triangle frame %llu pass %llu target %d ser=%llu %ux%u mid=%d mask=%#x scissor=%d,%d,%d,%d color=%g,%g,%g,%g", (unsigned long long)atomic_load(&g_cur_frame), g_stat_pass, c->index,
                         (unsigned long long)R.rt.color[c->index]->serial, R.rt.color[c->index]->d.width, R.rt.color[c->index]->d.height, g_enc != nil, c->mask, R.sc.x, R.sc.y, R.sc.w, R.sc.h, c->rgba[0], c->rgba[1], c->rgba[2], c->rgba[3]);
                     clear_color_tri(c); break; }
-                fb_snap_invalidate(R.rt.color[c->index]->serial);
+                shud_clear_invalidate(R.rt.color[c->index]->serial);
                 R.clear_c[c->index] = 1; R.clear_c_bar[c->index] = g_fb_bar + 1; R.cc[c->index] = MTLClearColorMake(c->rgba[0], c->rgba[1], c->rgba[2], c->rgba[3]);
                 PD("c %llu color clear recorded slot%d ser=%llu mask=%#x scissor=%d:%d,%d,%d,%d", g_stat_pass, c->index, (unsigned long long)R.rt.color[c->index]->serial, c->mask, R.has_sc, R.sc.x, R.sc.y, R.sc.w, R.sc.h);
                 break;
