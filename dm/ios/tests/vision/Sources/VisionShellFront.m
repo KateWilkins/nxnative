@@ -143,6 +143,8 @@ void vision_lock_drawable(void) {}
 void vision_mirror_set(int on) { shell_log([NSString stringWithFormat:@"mirror %d", on]); g_mirror = on; state_refresh(); }
 void vision_stereo_set(int on) { shell_log([NSString stringWithFormat:@"stereo %d", on]); }
 void vision_stereo_hud_set(int on) { shell_log([NSString stringWithFormat:@"stereo hud %d", on]); }
+void vision_stereo_release_depth(uint64_t token) { (void)token; }
+void vision_stereo_release_color(uint64_t token) { (void)token; }
 void vision_picture_hidden(int hidden) {
     g_game.alpha = hidden ? 0 : 1;
     g_game.superview.backgroundColor = hidden ? UIColor.clearColor : UIColor.blackColor;

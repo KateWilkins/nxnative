@@ -42,6 +42,7 @@ __asm__(".linker_option \"-lz\"");   // system libz: reads compressed pso_manife
 #include "nvn_depth_clear.h"
 #if TARGET_OS_VISION
 #include "nvn_shud_state.h"   // flat HUD: the pre-HUD copy decision state (tested by dm/gfx/tests/t_shud_state.c)
+#include "nvn_sdepth_ring.h"  // stereo depth+HUD and color ring consumer-sync state (tested by dm/gfx/tests/t_sdepth_ring.c)
 #endif
 #include "nvn_dbnd.h"   // depth bounds (OP_DEPTH_BOUNDS)
 #include "nvn_refl.h"
@@ -12059,11 +12060,16 @@ static sdg_cpass g_sdg_c[SDG_CPASS_MAX]; static int g_sdg_cn, g_sdg_cdrop, g_sdg
 static id<MTLTexture> g_sdepth_tex[SDEPTH_RING], g_sdepth_old[SDEPTH_RING];
 static id<MTL4CommandAllocator> g_sdepth_alloc[SDEPTH_RING];
 static id<MTL4CommandBuffer> g_sdepth_cb[SDEPTH_RING];
-static uint64_t g_sdepth_ev_val[SDEPTH_RING];
 static id<MTLSharedEvent> g_sdepth_ev;
+static id<MTLSharedEvent> g_sdepth_cons_ev[SDEPTH_RING];
+static sdepth_ring_t g_sdepth_ring;
+static os_unfair_lock g_sdepth_ring_mu = OS_UNFAIR_LOCK_INIT;
 static uint64_t g_sdepth_seq;
 static _Atomic uint64_t g_sdepth_cmt;   // the last stereo depth snapshot the encode thread has committed (its g_sdepth_seq value)
-static int g_sdepth_next;
+static id<MTLTexture> g_scolor_tex[SDEPTH_RING], g_scolor_old[SDEPTH_RING];
+static id<MTLSharedEvent> g_scolor_cons_ev[SDEPTH_RING];
+static sdepth_ring_t g_scolor_ring;
+static os_unfair_lock g_scolor_ring_mu = OS_UNFAIR_LOCK_INIT;
 static int stereo_diag_on(void) {
     static int v = -1;
     if (v < 0) { const char *e = getenv("DM_STEREO_DIAG"); v = e && !strcmp(e, "1");
@@ -12255,14 +12261,99 @@ static id<MTLTexture> stereo_pick_depth(id<MTLTexture> src, const int crop[4], i
     if (out_rev_z) *out_rev_z = best_rev;
     return (__bridge id<MTLTexture>)g_sdg[best_idx].depth_ref;
 }
+void dm_stereo_release_depth(uint64_t token) {
+    if (!token) return;
+    int slot = -1; uint64_t val = 0; id<MTLSharedEvent> ev = nil;
+    os_unfair_lock_lock(&g_sdepth_ring_mu);
+    if (sdepth_ring_release(&g_sdepth_ring, token, &slot, &val) && slot >= 0) ev = g_sdepth_cons_ev[slot];
+    os_unfair_lock_unlock(&g_sdepth_ring_mu);
+    if (ev && val) ev.signaledValue = val;
+}
+static void sdepth_retain_token(uint64_t token) {
+    if (!token) return;
+    os_unfair_lock_lock(&g_sdepth_ring_mu);
+    sdepth_ring_retain(&g_sdepth_ring, token);
+    os_unfair_lock_unlock(&g_sdepth_ring_mu);
+}
+void dm_stereo_release_color(uint64_t token) {
+    if (!token) return;
+    int slot = -1; uint64_t val = 0; id<MTLSharedEvent> ev = nil;
+    os_unfair_lock_lock(&g_scolor_ring_mu);
+    if (sdepth_ring_release(&g_scolor_ring, token, &slot, &val) && slot >= 0) ev = g_scolor_cons_ev[slot];
+    os_unfair_lock_unlock(&g_scolor_ring_mu);
+    if (ev && val) ev.signaledValue = val;
+}
+static void sdepth_tok_cleanup(uint64_t *tok) { if (*tok) { dm_stereo_release_depth(*tok); *tok = 0; } }
+static void scolor_tok_cleanup(uint64_t *tok) { if (*tok) { dm_stereo_release_color(*tok); *tok = 0; } }
 static void stereo_depth_release_ring(void) {
     NSMutableArray<id<MTLAllocation>> *rem = nil;
     for (int k = 0; k < SDEPTH_RING; k++) {
         if (g_sdepth_tex[k]) { if (!rem) rem = [NSMutableArray array]; [rem addObject:g_sdepth_tex[k]]; g_sdepth_tex[k] = nil; }
         if (g_sdepth_old[k]) { if (!rem) rem = [NSMutableArray array]; [rem addObject:g_sdepth_old[k]]; g_sdepth_old[k] = nil; }
-        g_sdepth_ev_val[k] = 0;
     }
     if (rem) snap_res_remove_many(rem);
+}
+static void stereo_color_release_ring(void) {
+    NSMutableArray<id<MTLAllocation>> *rem = nil;
+    for (int k = 0; k < SDEPTH_RING; k++) {
+        if (g_scolor_tex[k]) { if (!rem) rem = [NSMutableArray array]; [rem addObject:g_scolor_tex[k]]; g_scolor_tex[k] = nil; }
+        if (g_scolor_old[k]) { if (!rem) rem = [NSMutableArray array]; [rem addObject:g_scolor_old[k]]; g_scolor_old[k] = nil; }
+    }
+    if (rem) snap_res_remove_many(rem);
+}
+// Copies the presented drawable texture into a synced stereo color ring slot on the present command buffer (before [dr present])
+// so VisionStereoMirror never reads a presented CAMetalDrawable after Metal can recycle it.
+static id<MTLTexture> stereo_color_copy_on_cb(id<MTL4CommandBuffer> cb, id<MTLTexture> dr_tex, int *out_slot, uint64_t *out_tok) {
+    if (out_slot) *out_slot = -1;
+    if (out_tok) *out_tok = 0;
+    if (!cb || !dr_tex || !g_dev) return nil;
+    for (int i = 0; i < SDEPTH_RING; i++) {
+        if (!g_scolor_cons_ev[i]) g_scolor_cons_ev[i] = [g_dev newSharedEvent];
+        if (!g_scolor_cons_ev[i]) return nil;
+    }
+    uint64_t wait_prod = 0, wait_cons = 0;
+    os_unfair_lock_lock(&g_scolor_ring_mu);
+    uint64_t prod_sig = g_mirror_ev ? g_mirror_ev.signaledValue : 0;
+    uint64_t cons_sig[SDEPTH_RING];
+    for (int i = 0; i < SDEPTH_RING; i++) cons_sig[i] = g_scolor_cons_ev[i].signaledValue;
+    int k = sdepth_ring_choose(&g_scolor_ring, prod_sig, cons_sig, &wait_prod, &wait_cons);
+    os_unfair_lock_unlock(&g_scolor_ring_mu);
+    if (wait_prod && g_mirror_ev && ![g_mirror_ev waitUntilSignaledValue:wait_prod timeoutMS:2]) {
+        static uint64_t cprod_to;
+        if (++cprod_to <= 5 || !(cprod_to % 120)) MLOG("[stereo-color] slot %d producer busy (timeout #%llu), skipping stereo copy", k, (unsigned long long)cprod_to);
+        return nil;
+    }
+    if (wait_cons && ![g_scolor_cons_ev[k] waitUntilSignaledValue:wait_cons timeoutMS:2]) {
+        static uint64_t ccons_to;
+        if (++ccons_to <= 5 || !(ccons_to % 120)) MLOG("[stereo-color] slot %d consumer busy (timeout #%llu), skipping stereo copy", k, (unsigned long long)ccons_to);
+        return nil;
+    }
+    os_unfair_lock_lock(&g_scolor_ring_mu);
+    uint64_t tok = sdepth_ring_commit_acquire(&g_scolor_ring, k, g_mirror_ev ? g_mirror_ev.signaledValue : 0, g_scolor_cons_ev[k].signaledValue);
+    os_unfair_lock_unlock(&g_scolor_ring_mu);
+    if (!tok) return nil;
+    id<MTLTexture> dst = g_scolor_tex[k];
+    if (!dst || dst.width != dr_tex.width || dst.height != dr_tex.height || dst.pixelFormat != dr_tex.pixelFormat) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:dr_tex.pixelFormat width:dr_tex.width height:dr_tex.height mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> nt = [g_dev newTextureWithDescriptor:td];
+        if (!nt) { dm_stereo_release_color(tok); return nil; }
+        if (g_scolor_old[k]) snap_res_remove_many(@[g_scolor_old[k]]);
+        g_scolor_old[k] = dst;
+        dst = nt;
+        snap_res_add(dst);
+        g_scolor_tex[k] = dst;
+    }
+    id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    if (!ce) { dm_stereo_release_color(tok); return nil; }
+    [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:resource_vis()];
+    [ce copyFromTexture:dr_tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(dr_tex.width, dr_tex.height, 1) toTexture:dst destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
+    [ce endEncoding];
+    if (out_slot) *out_slot = k;
+    if (out_tok) *out_tok = tok;
+    return dst;
 }
 static id<MTLTexture> stereo_hud_present(id<MTLTexture> src, const int crop[4], id<MTLTexture> dsnap, int k, id<MTL4CommandBuffer> cb);
 static void shud_release(void); static void shud_frame_reset(void);
@@ -12271,22 +12362,49 @@ static void shud_pp_check_later(id<MTLBuffer> bp, id<MTLBuffer> bq, uint64_t v);
 static void shud_pp_encode(id<MTL4CommandBuffer> cb);
 static id<MTLBuffer> g_shud_pp_pre, g_shud_pp_post; static NSUInteger g_shud_pp_row; static int g_shud_pp_done;
 // Snapshots the winning depth texture on g_q4 before the next frame's render passes overwrite it, signaling g_sdepth_ev.
-static id<MTLTexture> stereo_depth_snapshot(id<MTLTexture> dsrc, uint64_t *out_ev, id<MTLTexture> src, const int crop[4], id<MTLTexture> *out_hud) {
+// Waits for BOTH producer copy completion (g_sdepth_ev) and consumer stereo_warp completion (g_sdepth_cons_ev[k]) before reusing slot k.
+static id<MTLTexture> stereo_depth_snapshot(id<MTLTexture> dsrc, uint64_t *out_ev, uint64_t *out_tok, id<MTLTexture> src, const int crop[4], id<MTLTexture> *out_hud) {
     if (out_ev) *out_ev = 0;
+    if (out_tok) *out_tok = 0;
     if (!dsrc || !g_q4 || !g_dev) return nil;
     if (!g_sdepth_ev) g_sdepth_ev = [g_dev newSharedEvent];
     if (!g_sdepth_ev) return nil;
-    int k = g_sdepth_next++ % SDEPTH_RING;
-    if (g_sdepth_ev_val[k] && rec_on() && g_rb_started) rec_note_wait(&g_sdepth_cmt, g_sdepth_ev_val[k]);   // deferred: the slot's previous snapshot must be committed before its allocator is reset
-    if (g_sdepth_ev_val[k] && g_sdepth_ev.signaledValue < g_sdepth_ev_val[k]) {
-        [g_sdepth_ev waitUntilSignaledValue:g_sdepth_ev_val[k] timeoutMS:50];
+    for (int i = 0; i < SDEPTH_RING; i++) {
+        if (!g_sdepth_cons_ev[i]) g_sdepth_cons_ev[i] = [g_dev newSharedEvent];
+        if (!g_sdepth_cons_ev[i]) return nil;
     }
+    uint64_t wait_prod = 0, wait_cons = 0;
+    os_unfair_lock_lock(&g_sdepth_ring_mu);
+    uint64_t prod_sig = g_sdepth_ev.signaledValue;
+    uint64_t cons_sig[SDEPTH_RING];
+    for (int i = 0; i < SDEPTH_RING; i++) cons_sig[i] = g_sdepth_cons_ev[i].signaledValue;
+    int k = sdepth_ring_choose(&g_sdepth_ring, prod_sig, cons_sig, &wait_prod, &wait_cons);
+    os_unfair_lock_unlock(&g_sdepth_ring_mu);
+    if (wait_prod) {
+        if (rec_on() && g_rb_started) rec_note_wait(&g_sdepth_cmt, wait_prod);   // deferred: the slot's previous snapshot must be committed before its allocator is reset
+        if (![g_sdepth_ev waitUntilSignaledValue:wait_prod timeoutMS:50]) {
+            static uint64_t dprod_to;
+            if (++dprod_to <= 5 || !(dprod_to % 120)) MLOG("[stereo-depth] slot %d producer busy (timeout #%llu), skipping snapshot", k, (unsigned long long)dprod_to);
+            return nil;
+        }
+    }
+    if (wait_cons) {
+        if (![g_sdepth_cons_ev[k] waitUntilSignaledValue:wait_cons timeoutMS:50]) {
+            static uint64_t dcons_to;
+            if (++dcons_to <= 5 || !(dcons_to % 120)) MLOG("[stereo-depth] slot %d consumer busy (timeout #%llu), skipping snapshot", k, (unsigned long long)dcons_to);
+            return nil;
+        }
+    }
+    os_unfair_lock_lock(&g_sdepth_ring_mu);
+    uint64_t tok = sdepth_ring_commit_acquire(&g_sdepth_ring, k, g_sdepth_ev.signaledValue, g_sdepth_cons_ev[k].signaledValue);
+    os_unfair_lock_unlock(&g_sdepth_ring_mu);
+    if (!tok) return nil;
     if (!g_sdepth_alloc[k]) {
         NSError *ae = nil; MTL4CommandAllocatorDescriptor *ad = [MTL4CommandAllocatorDescriptor new];
         ad.label = [NSString stringWithFormat:@"nvn-mtl stereo depth allocator %d", k];
         g_sdepth_alloc[k] = [g_dev newCommandAllocatorWithDescriptor:ad error:&ae];
         g_sdepth_cb[k] = [g_dev newCommandBuffer];
-        if (!g_sdepth_alloc[k] || !g_sdepth_cb[k]) return nil;
+        if (!g_sdepth_alloc[k] || !g_sdepth_cb[k]) { dm_stereo_release_depth(tok); return nil; }
     }
     id<MTLTexture> dst = g_sdepth_tex[k];
     if (!dst || dst.width != dsrc.width || dst.height != dsrc.height || dst.pixelFormat != dsrc.pixelFormat) {
@@ -12294,7 +12412,7 @@ static id<MTLTexture> stereo_depth_snapshot(id<MTLTexture> dsrc, uint64_t *out_e
         td.storageMode = MTLStorageModePrivate;
         td.usage = MTLTextureUsageShaderRead;
         id<MTLTexture> nt = [g_dev newTextureWithDescriptor:td];
-        if (!nt) return nil;
+        if (!nt) { dm_stereo_release_depth(tok); return nil; }
         if (g_sdepth_old[k]) snap_res_remove_many(@[g_sdepth_old[k]]);
         g_sdepth_old[k] = dst;
         dst = nt;
@@ -12329,14 +12447,18 @@ static id<MTLTexture> stereo_depth_snapshot(id<MTLTexture> dsrc, uint64_t *out_e
         atomic_store(&g_sdepth_cmt, v);
     }
     if (pp_pre && pp_post) shud_pp_check_later(pp_pre, pp_post, v);
-    g_sdepth_ev_val[k] = v;
+    os_unfair_lock_lock(&g_sdepth_ring_mu);
+    sdepth_ring_set_prod_val(&g_sdepth_ring, k, v);
+    os_unfair_lock_unlock(&g_sdepth_ring_mu);
     if (out_ev) *out_ev = v;
+    if (out_tok) *out_tok = tok;
     return dst;
 }
 // present_enqueue: the frame's passes are recorded; log diagnostic block if enabled, pick & snapshot depth if 3D Portal is on, then reset the frame's table
-static void stereo_diag_present(id<MTLTexture> src, const int crop[4], id<MTLTexture> *out_depth, uint64_t *out_depth_ev, int *out_rev_z, id<MTLTexture> *out_hud) {
+static void stereo_diag_present(id<MTLTexture> src, const int crop[4], id<MTLTexture> *out_depth, uint64_t *out_depth_ev, uint64_t *out_depth_tok, int *out_rev_z, id<MTLTexture> *out_hud) {
     if (out_depth) *out_depth = nil;
     if (out_depth_ev) *out_depth_ev = 0;
+    if (out_depth_tok) *out_depth_tok = 0;
     if (out_rev_z) *out_rev_z = 0;
     if (out_hud) *out_hud = nil;
     int portal = stereo_portal_on();
@@ -12386,9 +12508,10 @@ static void stereo_diag_present(id<MTLTexture> src, const int crop[4], id<MTLTex
     int rev_z = 0;
     id<MTLTexture> dsrc = stereo_pick_depth(src, crop, &rev_z);
     if (portal && dsrc) {
-        uint64_t dev = 0;
-        id<MTLTexture> snap = stereo_depth_snapshot(dsrc, &dev, src, crop, out_hud);
-        if (snap && out_depth) { *out_depth = snap; if (out_depth_ev) *out_depth_ev = dev; if (out_rev_z) *out_rev_z = rev_z; }
+        uint64_t dev = 0, dtok = 0;
+        id<MTLTexture> snap = stereo_depth_snapshot(dsrc, &dev, &dtok, src, crop, out_hud);
+        if (snap && out_depth) { *out_depth = snap; if (out_depth_ev) *out_depth_ev = dev; if (out_depth_tok) *out_depth_tok = dtok; if (out_rev_z) *out_rev_z = rev_z; }
+        else if (dtok) dm_stereo_release_depth(dtok);
         if (!snap && portal) { (void)stereo_hud_present(src, crop, nil, 0, nil); }   // flat HUD: learn from this frame even without a snapshot
     } else if (portal) {
         (void)stereo_hud_present(src, crop, nil, 0, nil);   // flat HUD: 2D frame, nothing to mask; keeps the learned HUD pass and presented size
@@ -34643,7 +34766,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     else if (g_dss_dirty || cur_ds_pass != g_pass.serial) { cur_ds = dss_get(eff_hd, eff_hs); cur_ds_pass = g_pass.serial; g_dss_dirty = 0; }
     if (cur_ds != g_enc_dss) { enc_r_dss(en, cur_ds); g_enc_dss = cur_ds; }
 #if TARGET_OS_VISION
-    stereo_diag_draw(S.ds.dt, (unsigned)S.ds.df, S.ds.dw);   // DM_STEREO_DIAG
+    if (eff_hd) stereo_diag_draw(S.ds.dt, (unsigned)S.ds.df, S.ds.dw);   // DM_STEREO_DIAG
 #endif
     NSUInteger tw = g_pass.tw, th = g_pass.th;
     {
@@ -40223,9 +40346,13 @@ static void present_ring_free(void) {   // caller drained g_pq_inflight (every c
 }
 static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint64_t frame, uint64_t ticket, const int crop[4], uint64_t ev_val, unsigned flags, id<CAMetalDrawable> supplied, double target_ts, double latch_ts, uint64_t snap_v, uint64_t pin_serial, int *pin_handed
 #if TARGET_OS_VISION
-                       , id<MTLTexture> sdepth, uint64_t sdepth_ev, int sdepth_rev, id<MTLTexture> shud
+                       , id<MTLTexture> sdepth, uint64_t sdepth_ev, uint64_t sdepth_tok, int sdepth_rev, id<MTLTexture> shud
 #endif
 ) {
+#if TARGET_OS_VISION
+    uint64_t owned_sdepth_tok __attribute__((cleanup(sdepth_tok_cleanup))) = sdepth_tok;
+    uint64_t owned_scolor_tok __attribute__((cleanup(scolor_tok_cleanup))) = 0;
+#endif
     t_present_vi = (flags & PRESENT_VI_HDR) != 0;
     t_present_origin_ll = (flags & PRESENT_ORIGIN_LL) != 0;
     if (g_present_stall_ns) { struct timespec ts = {0, (long)g_present_stall_ns}; nanosleep(&ts, NULL); }
@@ -40388,6 +40515,12 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
         [q signalDrawable:dr]; return 0;
     }
     int fx_kind = kind == PRESENT_METALFX;
+#if TARGET_OS_VISION
+    id<MTLTexture> scolor = nil; int scolor_slot = -1;
+    dm_present_stereo_fn stereo_fn = g_present_stereo;
+    if (stereo_fn && dr.texture) scolor = stereo_color_copy_on_cb(cb, dr.texture, &scolor_slot, &owned_scolor_tok);
+    else if (!stereo_fn && (g_scolor_tex[0] || g_scolor_tex[1] || g_scolor_tex[2])) stereo_color_release_ring();
+#endif
     cb_end(cb, drs);
     int on_pq = q == g_pq4;
     uint64_t pq_ev = on_pq && snap_v ? ++g_pres_ev_seq : 0;
@@ -40410,8 +40543,7 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
     // The mirror's copy runs on its own queue: it waits for this signal, after the render into dr.texture just committed (present_mirror.h)
     dm_present_mirror_fn mirror = g_present_mirror; uint64_t mirror_v = 0;
 #if TARGET_OS_VISION
-    dm_present_stereo_fn stereo_fn = g_present_stereo;
-    int need_mirror_ev = mirror != NULL || stereo_fn != NULL;
+    int need_mirror_ev = mirror != NULL || scolor != nil;
 #else
     int need_mirror_ev = mirror != NULL;
 #endif
@@ -40419,6 +40551,13 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
         if (!g_mirror_ev) g_mirror_ev = [g_dev newSharedEvent];
         if (g_mirror_ev) { mirror_v = ++g_mirror_seq; [q signalEvent:g_mirror_ev value:mirror_v]; }
     }
+#if TARGET_OS_VISION
+    if (scolor && scolor_slot >= 0 && mirror_v) {
+        os_unfair_lock_lock(&g_scolor_ring_mu);
+        sdepth_ring_set_prod_val(&g_scolor_ring, scolor_slot, mirror_v);
+        os_unfair_lock_unlock(&g_scolor_ring_mu);
+    }
+#endif
     if (target_ts > 0 && !g_fg_owing) {
         static double leads[300], e2e[300];   // e2e: game enqueue -> system-scheduled present (including the time waiting in the queue for the display-link callback), the full span of input latency that our side can read
         static uint64_t lead_n;
@@ -40491,10 +40630,15 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
     // After a successful present only. A format mismatch returned above and must not be copied. The texture stays valid for this call; the hook retains it if it keeps the frame.
     if (mirror && mirror_v && dr.texture) mirror((__bridge void *)dr.texture, (__bridge void *)g_mirror_ev, mirror_v);
 #if TARGET_OS_VISION
-    if (stereo_fn && mirror_v && dr.texture) {
+    if (stereo_fn && mirror_v && scolor) {
         dm_stereo_depth_info di = {0};
-        if (sdepth) { di.depth_texture = (__bridge void *)sdepth; di.depth_event = (__bridge void *)g_sdepth_ev; di.depth_value = sdepth_ev; di.reversed_z = sdepth_rev; di.hud_mask = shud ? (__bridge void *)shud : NULL; }
-        stereo_fn((__bridge void *)dr.texture, (__bridge void *)g_mirror_ev, mirror_v, sdepth ? &di : NULL);
+        if (sdepth) {
+            di.depth_texture = (__bridge void *)sdepth; di.depth_event = (__bridge void *)g_sdepth_ev; di.depth_value = sdepth_ev;
+            di.reversed_z = sdepth_rev; di.hud_mask = shud ? (__bridge void *)shud : NULL;
+            di.depth_token = owned_sdepth_tok; owned_sdepth_tok = 0;
+        }
+        di.color_token = owned_scolor_tok; owned_scolor_tok = 0;
+        stereo_fn((__bridge void *)scolor, (__bridge void *)g_mirror_ev, mirror_v, &di);
     }
 #endif
     return 1;
@@ -40508,7 +40652,7 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
 #define PQ 8
 typedef struct { tex_t t; void *src; double period; uint64_t frame; int crop[4]; double t_in; uint64_t ev_val, snap_v, sub_v, gen; void *gen_src; unsigned flags;
 #if TARGET_OS_VISION
-    void *sdepth; uint64_t sdepth_ev; int sdepth_rev; void *shud;
+    void *sdepth; uint64_t sdepth_ev; uint64_t sdepth_tok; int sdepth_rev; void *shud;
 #endif
 } pq_item;   // src: CFBridgingRetain'ed MTLTexture resolved at enqueue; gen/gen_src: frame generation's synthesized picture (0/NULL = none); flags: the frame's HDR answer and origin; snap_v: its snapshot copy (snap_commit_wait); sub_v: the submissions a present of the game's own texture follows (sub_commit_wait); t_in: the time the game queued the frame (CACurrentMediaTime); ev_val: see g_ext_ev
 static void pq_drop_item(pq_item *it) {
@@ -40519,6 +40663,7 @@ static void pq_drop_item(pq_item *it) {
 #if TARGET_OS_VISION
     void *sd = it->sdepth; it->sdepth = NULL; if (sd) CFRelease(sd);
     void *sh = it->shud; it->shud = NULL; if (sh) CFRelease(sh);
+    uint64_t sdt = it->sdepth_tok; it->sdepth_tok = 0; if (sdt) dm_stereo_release_depth(sdt);
 #endif
 }
 // External producer (the Vulkan layer, dm/gfx/vk) renders on its own queue and signals this event when a frame's rendering is done: the present of that frame waits for the value on g_q4
@@ -40536,6 +40681,11 @@ static int g_fg_steady, g_fg_starved; static uint64_t g_fg_paused_late, g_fg_pau
 static void fg_owe_clear_locked(void) {
     void *s = g_fg_owe.src; g_fg_owe.src = NULL; g_fg_owed = 0;
     if (s) CFRelease(s);
+#if TARGET_OS_VISION
+    void *sd = g_fg_owe.sdepth; g_fg_owe.sdepth = NULL; if (sd) CFRelease(sd);
+    void *sh = g_fg_owe.shud; g_fg_owe.shud = NULL; if (sh) CFRelease(sh);
+    uint64_t sdt = g_fg_owe.sdepth_tok; g_fg_owe.sdepth_tok = 0; if (sdt) dm_stereo_release_depth(sdt);
+#endif
 }
 static void link_slow_note(const char *what, uint64_t snap, uint64_t present, uint64_t alloc) {
     static uint64_t n;
@@ -40694,12 +40844,16 @@ static struct timespec link_deadline(uint64_t ns);
 #if TARGET_OS_VISION
                 id<MTLTexture> osd = ow.sdepth ? CFBridgingRelease(ow.sdepth) : nil; ow.sdepth = NULL;
                 id<MTLTexture> osh = ow.shud ? CFBridgingRelease(ow.shud) : nil; ow.shud = NULL;
+                uint64_t ost = ow.sdepth_tok; ow.sdepth_tok = 0;
 #endif
                 if (!atomic_load(&g_present_suspended) && osrc) present_now(osrc, ow.t.serial, 0, ow.frame, tk, ow.crop, ow.ev_val, ow.flags, update.drawable, update.targetPresentationTimestamp, 0, ow.snap_v, 0, NULL
 #if TARGET_OS_VISION
-                    , osd, ow.sdepth_ev, ow.sdepth_rev, osh
+                    , osd, ow.sdepth_ev, ost, ow.sdepth_rev, osh
 #endif
                 );
+#if TARGET_OS_VISION
+                else if (ost) dm_stereo_release_depth(ost);
+#endif
             }
             g_fg_owing = 0;
             pthread_mutex_lock(&g_pq_mu);
@@ -40762,7 +40916,7 @@ static struct timespec link_deadline(uint64_t ns);
     if (fifo && !slow_screen && ticket > first) ticket = ticket - first >= 2 ? g_pq_in - 1 : first;
     pq_item *slot = &g_pq[(ticket - 1) % PQ]; pq_item it = *slot; slot->src = NULL; slot->gen_src = NULL; g_link_it_tin = it.t_in;
 #if TARGET_OS_VISION
-    slot->sdepth = NULL; slot->shud = NULL;
+    slot->sdepth = NULL; slot->shud = NULL; slot->sdepth_tok = 0;
 #endif
     const double pres_gpu = g_present_gpu_s;
     {   // Frame generation pauses while frames drop (FG_STEADY): a late present or one taken over dropped older presents shows its own picture until FG_STEADY consecutive presents arrive on time.
@@ -40809,13 +40963,22 @@ static struct timespec link_deadline(uint64_t ns);
         if (!gen) it.sdepth = NULL;
         id<MTLTexture> show_sh = gen ? (__bridge id<MTLTexture>)it.shud : (it.shud ? CFBridgingRelease(it.shud) : nil);
         if (!gen) it.shud = NULL;
+        uint64_t show_st = it.sdepth_tok;
+        if (gen) sdepth_retain_token(show_st); else it.sdepth_tok = 0;
 #endif
         uint64_t pin_ser = it.t.serial < EXT_SERIAL ? it.t.serial : 0; int pin_handed = 0;
-        submitted = !atomic_load(&g_present_suspended) && show_src && present_now(show_src, gen ? it.gen : it.t.serial, it.period, it.frame, ticket, it.crop, it.ev_val, it.flags, update.drawable, update.targetPresentationTimestamp, latched_now ? update.targetTimestamp : 0, it.snap_v, pin_ser, &pin_handed
+        if (!atomic_load(&g_present_suspended) && show_src) {
+            submitted = present_now(show_src, gen ? it.gen : it.t.serial, it.period, it.frame, ticket, it.crop, it.ev_val, it.flags, update.drawable, update.targetPresentationTimestamp, latched_now ? update.targetTimestamp : 0, it.snap_v, pin_ser, &pin_handed
 #if TARGET_OS_VISION
-            , show_sd, it.sdepth_ev, it.sdepth_rev, show_sh
+                , show_sd, it.sdepth_ev, show_st, it.sdepth_rev, show_sh
 #endif
-        );
+            );
+        } else {
+            submitted = 0;
+#if TARGET_OS_VISION
+            if (show_st) dm_stereo_release_depth(show_st);
+#endif
+        }
         if (pin_ser && !pin_handed) mtl_tex_unpin(pin_ser);
     }
     g_link_latch_health.prev = submitted && latched_now;
@@ -40823,7 +40986,7 @@ static struct timespec link_deadline(uint64_t ns);
     g_link_hold_tick = g_link_hold_until > 0 ? tick + (uint64_t)hold_ticks : 0;
     void *drop_src = NULL;
 #if TARGET_OS_VISION
-    void *drop_sdepth = NULL, *drop_shud = NULL;
+    void *drop_sdepth = NULL, *drop_shud = NULL; uint64_t drop_st = 0;
 #endif
     pthread_mutex_lock(&g_pq_mu);
     atomic_fetch_sub(&g_link_presenting, 1);
@@ -40836,6 +40999,7 @@ static struct timespec link_deadline(uint64_t ns);
 #if TARGET_OS_VISION
             drop_sdepth = it.sdepth; it.sdepth = NULL;
             drop_shud = it.shud; it.shud = NULL;
+            drop_st = it.sdepth_tok; it.sdepth_tok = 0;
 #endif
         }
     }
@@ -40847,6 +41011,7 @@ static struct timespec link_deadline(uint64_t ns);
 #if TARGET_OS_VISION
     if (drop_sdepth) CFRelease(drop_sdepth);
     if (drop_shud) CFRelease(drop_shud);
+    if (drop_st) dm_stereo_release_depth(drop_st);
 #endif
     link_slow_note(gen ? "a generated frame" : "a present", p0 - s0, now_ns() - p0, g_present_alloc_wait_ns - a0);
 }
@@ -41101,7 +41266,7 @@ static void *present_main(void *arg) {
         }
         pq_item *slot = &g_pq[(ticket - 1) % PQ]; pq_item it = *slot; slot->src = NULL; slot->gen_src = NULL;
 #if TARGET_OS_VISION
-        slot->sdepth = NULL; slot->shud = NULL;
+        slot->sdepth = NULL; slot->shud = NULL; slot->sdepth_tok = 0;
 #endif
         g_classic_busy = 1;
         fg_owe_clear_locked();   // frame generation: a picture the display link owed before it fell silent is older than this one
@@ -41114,13 +41279,21 @@ static void *present_main(void *arg) {
 #if TARGET_OS_VISION
             id<MTLTexture> sd = it.sdepth ? CFBridgingRelease(it.sdepth) : nil; it.sdepth = NULL;
             id<MTLTexture> sh = it.shud ? CFBridgingRelease(it.shud) : nil; it.shud = NULL;
+            uint64_t st = it.sdepth_tok; it.sdepth_tok = 0;
 #endif
             uint64_t pin_ser = it.t.serial < EXT_SERIAL ? it.t.serial : 0; int pin_handed = 0;
-            submitted = !atomic_load(&g_present_suspended) && src && present_now(src, it.t.serial, it.period, it.frame, ticket, it.crop, it.ev_val, it.flags, nil, 0, 0, it.snap_v, pin_ser, &pin_handed
+            if (!atomic_load(&g_present_suspended) && src) {
+                submitted = present_now(src, it.t.serial, it.period, it.frame, ticket, it.crop, it.ev_val, it.flags, nil, 0, 0, it.snap_v, pin_ser, &pin_handed
 #if TARGET_OS_VISION
-                , sd, it.sdepth_ev, it.sdepth_rev, sh
+                    , sd, it.sdepth_ev, st, it.sdepth_rev, sh
 #endif
-            );
+                );
+            } else {
+                submitted = 0;
+#if TARGET_OS_VISION
+                if (st) dm_stereo_release_depth(st);
+#endif
+            }
             if (pin_ser && !pin_handed) mtl_tex_unpin(pin_ser);
         }
         pthread_mutex_lock(&g_pq_mu);
@@ -41670,8 +41843,8 @@ static uint64_t present_enqueue(const tex_t *t, double period, const int crop[4]
     }
     if (!src) { pres_seen_frame(atomic_load(&g_cur_frame)); return 0; }
 #if TARGET_OS_VISION
-    id<MTLTexture> sdepth = nil; uint64_t sdepth_ev = 0; int sdepth_rev = 0; id<MTLTexture> shud = nil;
-    stereo_diag_present(src, crop, &sdepth, &sdepth_ev, &sdepth_rev, &shud);   // 3D portal depth picker + snapshot + DM_STEREO_DIAG
+    id<MTLTexture> sdepth = nil; uint64_t sdepth_ev = 0; uint64_t sdepth_tok = 0; int sdepth_rev = 0; id<MTLTexture> shud = nil;
+    stereo_diag_present(src, crop, &sdepth, &sdepth_ev, &sdepth_tok, &sdepth_rev, &shud);   // 3D portal depth picker + snapshot + DM_STEREO_DIAG
 #endif
     static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, present_start);
     link_sync();
@@ -41707,11 +41880,14 @@ static uint64_t present_enqueue(const tex_t *t, double period, const int crop[4]
         }
         pthread_mutex_unlock(&g_pq_mu);
         if (t->serial < EXT_SERIAL) mtl_tex_unpin(t->serial);
+#if TARGET_OS_VISION
+        if (sdepth_tok) dm_stereo_release_depth(sdepth_tok);
+#endif
         return 0;
     }
     pq_item *it = &g_pq[g_pq_in % PQ]; *it = (pq_item){*t, (void *)CFBridgingRetain(src), period, atomic_load(&g_cur_frame), {0}, CACurrentMediaTime(), ev_val, ss ? g_snap[slot].ev : 0, !ss && !ev_val && on_sub_thread() ? g_fence : 0, 0, NULL, flags};
 #if TARGET_OS_VISION
-    it->sdepth = sdepth ? (void *)CFBridgingRetain(sdepth) : NULL; it->sdepth_ev = sdepth_ev; it->sdepth_rev = sdepth_rev; it->shud = shud ? (void *)CFBridgingRetain(shud) : NULL;
+    it->sdepth = sdepth ? (void *)CFBridgingRetain(sdepth) : NULL; it->sdepth_ev = sdepth_ev; it->sdepth_tok = sdepth_tok; it->sdepth_rev = sdepth_rev; it->shud = shud ? (void *)CFBridgingRetain(shud) : NULL;
 #endif
     if (crop && !(ss && whole)) memcpy(it->crop, crop, sizeof it->crop);   // (a snapshot that holds the crop alone is shown whole) The current frame's state is enqueued with the ticket number, rather than reading the mutable window late on the present thread
     if (ss && g_snap[slot].gen_ok && g_snap[slot].gen) { it->gen = g_snap[slot].gen_serial; it->gen_src = (void *)CFBridgingRetain(g_snap[slot].gen); }

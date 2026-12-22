@@ -23,9 +23,13 @@ typedef struct {
     uint64_t depth_value;   // shared event value for depth_event
     int reversed_z;         // 1 if reversed-Z (near=1, far=0), 0 if forward-Z (near=0, far=1)
     void *hud_mask;         // id<MTLTexture> R8Unorm mask of the flat 2D HUD pixels (same ring slot and event as the depth snapshot); NULL if none
+    uint64_t depth_token;   // consumer-sync release token for the depth/HUD ring slot (0 if none; release once via dm_stereo_release_depth)
+    uint64_t color_token;   // consumer-sync release token for the stereo color ring slot (0 if none; release once via dm_stereo_release_color)
 } dm_stereo_depth_info;
 
 typedef void (*dm_present_stereo_fn)(void *color_texture, void *color_event, uint64_t color_value, const dm_stereo_depth_info *depth);
 void dm_present_stereo_set(dm_present_stereo_fn fn);
 void dm_stereo_set(int on);
 void dm_stereo_hud_set(int on);   // flat 2D HUD in the 3D portal (Settings "Flat HUD", default off); off skips the HUD copies and frees their textures
+void dm_stereo_release_depth(uint64_t token);
+void dm_stereo_release_color(uint64_t token);

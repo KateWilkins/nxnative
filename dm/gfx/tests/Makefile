@@ -334,6 +334,8 @@ t_gpu_keep: t_gpu_keep.c ../nvn/nvn_gpu_keep.h
 	clang -O1 -Wall -o $@ t_gpu_keep.c
 t_shud_state: t_shud_state.c ../nvn/nvn_shud_state.h
 	clang -O1 -Wall -Wextra -Werror -std=c11 -o $@ t_shud_state.c
+t_sdepth_ring: t_sdepth_ring.c ../nvn/nvn_sdepth_ring.h
+	clang -O1 -Wall -Wextra -Werror -std=c11 -o $@ t_sdepth_ring.c
 t_present_history: t_present_history.c ../nvn/nvn_present_history.h
 	clang -O2 -Wall -Wextra -Werror -o $@ t_present_history.c
 t_present_history_tsan: t_present_history.c ../nvn/nvn_present_history.h

@@ -51,7 +51,7 @@ bool front_ios_hud_enabled_from_saved_choice(void);
 bool dm_show_launcher(void *view_controller, void (*done)(void));
 void dm_prewarm_upload_schedule(void);
 extern void vision_present_mirror(void *texture, void *event, uint64_t value);   // EngineBridge.swift
-extern void vision_present_stereo(void *texture, void *event, uint64_t value, void *depth_texture, void *depth_event, uint64_t depth_value, int reversed_z, void *hud_mask);   // EngineBridge.swift
+extern void vision_present_stereo(void *texture, void *event, uint64_t value, void *depth_texture, void *depth_event, uint64_t depth_value, int reversed_z, void *hud_mask, uint64_t depth_token, uint64_t color_token);   // EngineBridge.swift
 void mtl_present_edr(float potential, float live);   // nvn_mtl.h
 int mtl_warm_budget_pct(void);   // nvn_mtl.m (visionOS): the prewarm memory budget used, 0..100, or -1 when no budget is active
 
@@ -1307,13 +1307,17 @@ static void vision_stereo_bridge(void *color_texture, void *color_event, uint64_
                           depth ? depth->depth_event : NULL,
                           depth ? depth->depth_value : 0,
                           depth ? depth->reversed_z : 0,
-                          depth ? depth->hud_mask : NULL);
+                          depth ? depth->hud_mask : NULL,
+                          depth ? depth->depth_token : 0,
+                          depth ? depth->color_token : 0);
 }
 void vision_stereo_set(int on) {
     dm_present_stereo_set(on ? vision_stereo_bridge : NULL);
     dm_stereo_set(on ? 1 : 0);
 }
 void vision_stereo_hud_set(int on) { dm_stereo_hud_set(on ? 1 : 0); }
+void vision_stereo_release_depth(uint64_t token) { dm_stereo_release_depth(token); }
+void vision_stereo_release_color(uint64_t token) { dm_stereo_release_color(token); }
 void vision_picture_hidden(int hidden) {
     if (!g_game) return;
     g_game.alpha = hidden ? 0 : 1;

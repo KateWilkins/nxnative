@@ -28,6 +28,9 @@ void vision_mirror_set(int on);
 void vision_stereo_set(int on);
 // Flat 2D HUD inside the 3D portal (Settings "Keep HUD in 2D").
 void vision_stereo_hud_set(int on);
+// Consumer-to-producer ring release hooks for the stereo depth/HUD and color snapshot rings (present_mirror.h).
+void vision_stereo_release_depth(uint64_t token);
+void vision_stereo_release_color(uint64_t token);
 // The flat picture keeps presenting (the mirror copies from it) but is not shown, and takes no touches. Alpha 0, not hidden.
 void vision_picture_hidden(int hidden);
 int vision_controller_connected(void);

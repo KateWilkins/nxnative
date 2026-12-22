@@ -429,6 +429,13 @@ final class VisionStereoMirror: @unchecked Sendable {
         let depthValue: UInt64
         let reversedZ: Bool
         let hud: MTLTexture?
+        let depthToken: UInt64
+        let colorToken: UInt64
+    }
+
+    private static func releaseTokens(_ frame: PendingFrame) {
+        if frame.depthToken != 0 { vision_stereo_release_depth(frame.depthToken) }
+        if frame.colorToken != 0 { vision_stereo_release_color(frame.colorToken) }
     }
 
     private struct StereoParams {
@@ -502,10 +509,12 @@ final class VisionStereoMirror: @unchecked Sendable {
         right = nil
         lastMode3D = nil
         lock.lock()
+        let dropped = pending
         pending = nil
         let shotLost = spatialShotRequested
         spatialShotRequested = false
         lock.unlock()
+        if let dropped { Self.releaseTokens(dropped) }
         if shotLost {
             vision_log("spatial screenshot: not taken, the 3D portal closed before the next stereo frame")
             Engine.screenshotFeedback("Screenshot not saved")
@@ -514,14 +523,18 @@ final class VisionStereoMirror: @unchecked Sendable {
     }
 
     func enqueue(color: MTLTexture, colorEvent: MTLSharedEvent?, colorValue: UInt64,
-                 depth: MTLTexture?, depthEvent: MTLSharedEvent?, depthValue: UInt64, reversedZ: Bool, hud: MTLTexture?) {
+                 depth: MTLTexture?, depthEvent: MTLSharedEvent?, depthValue: UInt64, reversedZ: Bool, hud: MTLTexture?,
+                 depthToken: UInt64, colorToken: UInt64) {
         let frame = PendingFrame(color: color, colorEvent: colorEvent, colorValue: colorValue,
-                                 depth: depth, depthEvent: depthEvent, depthValue: depthValue, reversedZ: reversedZ, hud: hud)
+                                 depth: depth, depthEvent: depthEvent, depthValue: depthValue, reversedZ: reversedZ, hud: hud,
+                                 depthToken: depthToken, colorToken: colorToken)
         lock.lock()
+        let dropped = pending
         pending = frame
         let shouldSchedule = !drainScheduled
         if shouldSchedule { drainScheduled = true }
         lock.unlock()
+        if let dropped { Self.releaseTokens(dropped) }
         if shouldSchedule {
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated { self?.drainOnMain() }
@@ -559,7 +572,11 @@ final class VisionStereoMirror: @unchecked Sendable {
         if !busy && frame != nil { inFlight += 1 }
         lock.unlock()
 
-        guard let frame, !busy else { return }
+        guard let frame else { return }
+        if busy {
+            Self.releaseTokens(frame)
+            return
+        }
         let releaseFlight = { [weak self] in
             guard let self else { return }
             self.lock.lock()
@@ -573,6 +590,7 @@ final class VisionStereoMirror: @unchecked Sendable {
               let warpPipeline,
               let flatPipeline,
               let buffer = commands.makeCommandBuffer() else {
+            Self.releaseTokens(frame)
             releaseFlight()
             return
         }
@@ -584,6 +602,7 @@ final class VisionStereoMirror: @unchecked Sendable {
         let lDst = left.replace(using: buffer)
         let rDst = right.replace(using: buffer)
         guard let encoder = buffer.makeComputeCommandEncoder() else {
+            Self.releaseTokens(frame)
             releaseFlight()
             return
         }
@@ -640,8 +659,12 @@ final class VisionStereoMirror: @unchecked Sendable {
 
         struct Keep: @unchecked Sendable { let c: AnyObject; let d: AnyObject?; let h: AnyObject? }
         let keep = Keep(c: frame.color, d: frame.depth, h: frame.hud)
+        let depthToken = frame.depthToken
+        let colorToken = frame.colorToken
         buffer.addCompletedHandler { done in
             withExtendedLifetime(keep) {}
+            if depthToken != 0 { vision_stereo_release_depth(depthToken) }
+            if colorToken != 0 { vision_stereo_release_color(colorToken) }
             releaseFlight()
             if let shot {
                 let status = done.status
@@ -996,6 +1019,9 @@ final class VisionStereoMirror: @unchecked Sendable {
         // non-HUD pixel along the ray can become the background instead of staying stuck on u0.
         float bgD = (hudHere > 0.05) ? -1.0 : d0;
         float bgU = u0;
+        float bgT = 0.0;
+        bool hasOcc = false;
+        float occLo = 0.0, occHi = 0.0, occBgD = 0.0;
         // A valid depth hit was rejected only because it landed on a HUD pixel.
         bool hudBlocked = false;
 
@@ -1011,11 +1037,12 @@ final class VisionStereoMirror: @unchecked Sendable {
 
                 // A sample under the HUD would drag HUD pixels into the warped scene: it is not used as the background.
                 bool candHud = p.hasHud && is_hud_sample(hudMask, s_lin, float2(uCand, uv.y));
-                // Closer samples become the background; on a uniform-depth background (sky, walls, floors) bgU keeps
+                // Farther samples become the background; on a uniform-depth background (sky, walls, floors) bgU keeps
                 // advancing along the ray up to the true parallax shift pred, without overshooting past it.
                 if (!candHud && (d > bgD + 0.002 || (abs(d - bgD) <= 0.002 && t <= pred + stepT))) {
                     bgD = max(bgD, d);
                     bgU = uCand;
+                    bgT = t;
                 }
 
                 if (errPrev > 0.0 && err <= 0.0) {
@@ -1031,11 +1058,63 @@ final class VisionStereoMirror: @unchecked Sendable {
                             break;
                         }
                         hudBlocked = true;
+                    } else {
+                        hasOcc = true;
+                        occLo = tPrev;
+                        occHi = t;
+                        occBgD = predPrev / max(maxS, 1e-5);
                     }
                 }
                 tPrev = t;
                 predPrev = pred;
                 errPrev = err;
+            }
+        }
+
+        // Disocclusion fallback: refine the occluder edge to remove the mod-stepT aliasing sawtooth,
+        // then back off into clean background away from foreground FXAA/bloom/rim-light halos and
+        // nearest-depth staircases.
+        if (!hit && !exited && maxS > 1e-5) {
+            if (!hasOcc && bgT + stepT <= maxS) {
+                float uHi = uv.x - p.eye * (bgT + stepT);
+                if (uHi >= 0.0 && uHi <= 1.0) {
+                    float dHi = portal_depth(depthTex.sample(s_near, float2(uHi, uv.y)).r, p.reversedZ);
+                    if (dHi < bgD - 0.02) {
+                        hasOcc = true;
+                        occLo = bgT;
+                        occHi = bgT + stepT;
+                        occBgD = bgD;
+                    }
+                }
+            }
+            if (hasOcc && occBgD >= bgD - 0.02) {
+                float tLo = occLo, tHi = occHi;
+                for (int b = 0; b < 5; b++) {
+                    float tMid = 0.5 * (tLo + tHi);
+                    float uMid = uv.x - p.eye * tMid;
+                    float dMid = portal_depth(depthTex.sample(s_near, float2(uMid, uv.y)).r, p.reversedZ);
+                    if (dMid < occBgD - 0.02) tHi = tMid;
+                    else tLo = tMid;
+                }
+                float uEdge = clamp(uv.x - p.eye * tLo, 0.0, 1.0);
+                float dPx = 1.0 / float(max(depthTex.get_width(), 1u));
+                float cPx = 1.0 / float(max(colorTex.get_width(), 1u));
+                float backoff = max(3.5 * dPx, 5.0 * cPx);
+                bool backed = false;
+                for (int s = 3; s >= 1; s--) {
+                    float uTry = clamp(uEdge + p.eye * (backoff * (float(s) / 3.0)), 0.0, 1.0);
+                    float dTry = portal_depth(depthTex.sample(s_near, float2(uTry, uv.y)).r, p.reversedZ);
+                    bool hudTry = p.hasHud && is_hud_sample(hudMask, s_lin, float2(uTry, uv.y));
+                    if (!hudTry && dTry >= occBgD - 0.025) {
+                        bgU = uTry;
+                        backed = true;
+                        break;
+                    }
+                }
+                if (!backed) {
+                    bool hudEdge = p.hasHud && is_hud_sample(hudMask, s_lin, float2(uEdge, uv.y));
+                    if (!hudEdge) bgU = uEdge;
+                }
             }
         }
 
@@ -1085,15 +1164,21 @@ final class VisionStereoMirror: @unchecked Sendable {
 @_cdecl("vision_present_stereo")
 func vision_present_stereo(_ colorRaw: UnsafeMutableRawPointer?, _ colorEventRaw: UnsafeMutableRawPointer?, _ colorValue: UInt64,
                            _ depthRaw: UnsafeMutableRawPointer?, _ depthEventRaw: UnsafeMutableRawPointer?, _ depthValue: UInt64,
-                           _ reversedZ: Int32, _ hudRaw: UnsafeMutableRawPointer?) {
-    let hudTex = hudRaw.flatMap { Unmanaged<AnyObject>.fromOpaque($0).takeUnretainedValue() as? MTLTexture }
-    guard let colorRaw else { return }
+                           _ reversedZ: Int32, _ hudRaw: UnsafeMutableRawPointer?,
+                           _ depthToken: UInt64, _ colorToken: UInt64) {
+    let releaseBoth = {
+        if depthToken != 0 { vision_stereo_release_depth(depthToken) }
+        if colorToken != 0 { vision_stereo_release_color(colorToken) }
+    }
+    guard let colorRaw else { releaseBoth(); return }
     let color = Unmanaged<AnyObject>.fromOpaque(colorRaw).takeUnretainedValue()
-    guard let colorTex = color as? MTLTexture else { return }
+    guard let colorTex = color as? MTLTexture else { releaseBoth(); return }
+    let hudTex = hudRaw.flatMap { Unmanaged<AnyObject>.fromOpaque($0).takeUnretainedValue() as? MTLTexture }
     let colorEvent = colorEventRaw.flatMap { Unmanaged<AnyObject>.fromOpaque($0).takeUnretainedValue() as? MTLSharedEvent }
     let depthTex = depthRaw.flatMap { Unmanaged<AnyObject>.fromOpaque($0).takeUnretainedValue() as? MTLTexture }
     let depthEvent = depthEventRaw.flatMap { Unmanaged<AnyObject>.fromOpaque($0).takeUnretainedValue() as? MTLSharedEvent }
     VisionStereoMirror.shared.enqueue(color: colorTex, colorEvent: colorEvent, colorValue: colorValue,
                                       depth: depthTex, depthEvent: depthEvent, depthValue: depthValue,
-                                      reversedZ: reversedZ != 0, hud: hudTex)
+                                      reversedZ: reversedZ != 0, hud: hudTex,
+                                      depthToken: depthToken, colorToken: colorToken)
 }
