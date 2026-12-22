@@ -1,6 +1,6 @@
 // visionOS player: one window and one model.
 // Play (Window "play") shows the game, flat in its UIKit Metal view or curved on a RealityKit mesh inside the same window (CurvedScreen.swift).
-// A leading ornament holds Play/Pause, 3D and Settings (ModeOrnament.swift). Settings is a sheet inside the Play window, so Play is always the app's only
+// A leading ornament holds Play/Pause, 3D, Screenshot and Settings (ModeOrnament.swift). Settings is a sheet inside the Play window, so Play is always the app's only
 // window: closing it backgrounds the scene, and reopening resumes the game where it was (a separate Settings window made closing Play destroy its scene).
 // The game keeps running behind the sheet, and only the Play button pauses (PlayerModel). There is no immersive space: dimming is the window's
 // preferredSurroundingsEffect.

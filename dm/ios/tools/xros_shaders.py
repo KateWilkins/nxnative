@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 # Retarget a Mac shader library to visionOS metallibs. Not part of the shader chain: it decides no chain output and does not call ios_metal.compile.
 # Walks the Mac library (a folder, or the shader_lib image beside it) for .metal sources, compiles each for visionOS, and writes a metallib whose stem matches the source.
+# Beside each shader it builds the side libraries the Mac reflection names, as dmsh_build.py does for the Mac and iOS: the vertex libraries <key>_bp (pulling), <key>_bv (shadow inputs)
+# and <key>_bd (bias-clamp depth), and the pixel libraries <key>_bx (alpha test, logic operation, typed outputs), <key>_bf (readable tile) and <key>_bpv (pre-Apple10 per-vertex attributes).
+# An NVN output folder b-<chain> is then packed into one file, b-<chain>.img (shader_lib.pack), and the folder removed.
 # Copies inputs.tsv and the other .tsv and .json tables the host reads (not *_b_build.json). Does not copy a Mac .metallib or the .metal source: a Mac or iOS metallib does not load on visionOS.
 # A library with no .metal sources fails. NVN libraries ship the translated source beside each variant. A Vulkan or GL library is often one metallib with no source, and this pack stops rather than ship that file.
 # Usage: xros_shaders.py <mac-lib> <out-dir>

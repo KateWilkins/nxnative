@@ -11751,7 +11751,8 @@ static void stereo_diag_present(id<MTLTexture> src, const int crop[4], id<MTLTex
 // then a 1-draw pass into the presented 2560x1440 RGBA8Unorm_sRGB.
 // A colour-only pass reads what the colour-only pass before it wrote when it begins within SHUD_GAP passes of that pass's end.
 // Next frame: before each colour-only pass on the learned target after a depth pass (until one is the HUD) the target is copied to g_shud_pre (the scene before the HUD, if that pass is the HUD
-// pass); when a pass that reads the target begins after the HUD began, the target holds the scene with the HUD and is copied to g_shud_post, before
+// pass; on visionOS, a candidate pass that is the first writer of its target this frame takes pre inside the pass instead, see below);
+// when a pass that reads the target begins after the HUD began, the target holds the scene with the HUD and is copied to g_shud_post, before
 // anything can reuse it. At present the R8 mask (pixels the HUD changed) is computed from the two copies into the frame's ring slot, on the depth
 // snapshot's command buffer and event. If the learned pass was not a HUD pass this frame, no mask is passed (the HUD is warped as before) for it.
 // Memory while 3D is on, 2560x1440: pre copy 14.75 MB + post copy 14.75 MB + 3 ring masks 11.06 MB = 40.6 MB; 0 when 3D is off.
@@ -11868,7 +11869,7 @@ static void shud_take_post(void) {
 // - the learned target was already written this frame before the candidate pass (OoT: a 4-draw pass on the target comes before the HUD pass): pre at the
 //   pass begin, exactly as before;
 // - not written yet: pre is taken inside the pass, before its first draw that is not one of the leading scene draws. A leading scene draw (upscale,
-//   tonemap, bloom) is one of the first SHUD_LEAD_MAX draws, at most 6 vertices (a fullscreen triangle or quad), covering the whole target, writing colour 0.
+//   tonemap, bloom) is one of the first SHUD_LEAD_MAX draws, at most 6 vertices (a fullscreen triangle or quad), covering the whole target, writing colour 0, without blending and not indirect.
 //   The pass is ended before that draw (rp_flush, as the same-pass feedback snapshots do), the target is copied, and the draw reopens the pass with load.
 static int g_shud_tgt_written;          // the learned target was written this frame (a pass that wrote it ended, or a copy / clear / image write)
 static int g_shud_cand_written;         // g_shud_tgt_written when the candidate pass began (DM_STEREO_DIAG: our own split sets g_shud_tgt_written later)
@@ -13462,8 +13463,8 @@ static id<MTLLibrary> lib_mark_file(id<MTLLibrary> lib, NSString *path) {
 }
 // Metal retains a library's input data while its functions live. Borrowing one file mapping per library kept tens of thousands of separate VM regions in #2965's restricted iOS task
 // map. For packed shader images (b-<chain>.img), msl_image_whole_init maps the image once when the task map fits it plus a 2 GiB reserve and hands Metal dispatch_data subranges:
-// one VM mapping and clean reclaimable file pages on both macOS and iOS. Loose files (--shader-files, partial rebuilds) and images that do not fit whole follow lib_borrow: on iOS,
-// give Metal owned bytes and unmap immediately; on macOS, borrow the per-file mapping and unmap in the destructor. DM_MSL_LIB_COPY=1 forces owned copies everywhere (no whole-image
+// one VM mapping and clean reclaimable file pages on macOS, iOS and visionOS. Loose files (--shader-files, partial rebuilds) and images that do not fit whole follow lib_borrow: on iOS,
+// give Metal owned bytes and unmap immediately; on macOS and visionOS, borrow the per-file mapping and unmap in the destructor. DM_MSL_LIB_COPY=1 forces owned copies everywhere (no whole-image
 // mapping or borrowing); =0 borrows loose files on iOS too.
 // The descriptor is closed promptly too: newLibraryWithURL keeps one open per library and exceeded iOS's soft limit of 256. The digest still names the original library bytes.
 // 0 = default, 1 = DM_MSL_LIB_COPY=1 (forced copy), 2 = DM_MSL_LIB_COPY=0 (borrow loose files on iOS too)
@@ -32635,7 +32636,7 @@ static dispatch_queue_t progpf_queue(void) {
 // with the drive idle and up to 4 s with it busy. A draw that comes before its library has loaded loads it itself, as before. DM_NVN_PREFETCH=0 turns it off
 static _Atomic uint64_t g_progpf_loaded;
 static _Atomic int g_progpf_on = -1;
-// Default on only when shader libraries borrow reclaimable file mappings (macOS, or DM_MSL_LIB_COPY=0). When libraries
+// Default on only when shader libraries borrow reclaimable file mappings (macOS and visionOS, or DM_MSL_LIB_COPY=0). When libraries
 // are copied into malloc (iOS default, #2965), eager program-creation prefetch loads thousands of never-drawn shaders
 // into permanent dirty memory (#3561); DM_NVN_PREFETCH=1/0 overrides explicitly.
 static int prefetch_on(void) {

@@ -1,4 +1,4 @@
-// The Play window's leading ornament: Play (Pause while the game runs), 3D (toggles the 3D portal) and Settings, always present and always tappable.
+// The Play window's leading ornament: Play (Pause while the game runs), 3D (toggles the 3D portal), Screenshot and Settings, always present and always tappable.
 // Gaze expansion is a system hover effect: the app is never told where the person looks, so nothing here reads hover state.
 // The tray lays out icon plus label at full width; while no one looks at it, a clip shows only the icon column next to the window,
 // and the labels are transparent. Looking at any part of the tray activates the whole group, which widens the clip and fades the labels in.

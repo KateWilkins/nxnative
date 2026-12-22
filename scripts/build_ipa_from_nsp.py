@@ -13,7 +13,7 @@
 #   names another path): the launcher dm/mac/launcher.c, the Mac host, the RomFS (APFS clones on the build's volume), the Mac shader libraries, the DLC and the rewritten modules inside it; the save
 #   in ~/Library/Application Support/nxnative/<title ID>/, the log in ~/Library/Logs/nxnative/<title ID>.log. Signed ad-hoc, or with MAC_SIGN / --mac-sign; no hardened runtime, no notarization.
 # PLATFORM = 'visionos' / --platform visionos: the same steps as ios, including the iOS shader libraries (the chain is one), then each Mac library's .metal sources compiled again for visionOS (dm/ios/tools/xros_shaders.py).
-#   The IPA and the --prepare-xcode project build the DmVision target: one glass window on visionOS 27. The pipeline archive as ios (pso_mtl4 on), made for the headsets' applegpu_g17g (M5) and applegpu_g14g (M2) unless --gpu / --default-gpu say otherwise; xros_shaders.py makes the pulling (_bp) libraries as the iOS build does. A Vulkan or OpenGL library with no .metal sources stops the pack.
+#   The IPA and the --prepare-xcode project build the DmVision target: one glass window on visionOS 27. The pipeline archive as ios (pso_mtl4 on), made for the M5 Vision Pro's applegpu_g17g unless --gpu / PSO_GPUS says otherwise (--gpu none leaves it out); when an archive is made, the script builds this game's Mac host and passes it as DM_PSO_HOST, so the prewarm lists' pipelines are compiled here too (visionos_prewarm_host). xros_shaders.py makes the vertex (_bp, _bv, _bd) and pixel (_bx, _bf, _bpv) side libraries as the iOS build does, and packs an NVN library into b-<chain>.img. A Vulkan or OpenGL library with no .metal sources stops the pack.
 # SEEN_SHADERS / --seen-shaders, with PLATFORM 'mac' or 'mac-app': only the shaders the profile's shader_seen.tsv lists and the last runs' logs reported missing, in minutes instead of hours; the rest do not draw (build_shaders).
 # Two ways to run it: open this file in Spyder and press F5 (it uses the values under "Settings" below; an empty NSP folder or prod.keys is asked for at run time);
 #   or in a terminal: python3 scripts/build_ipa_from_nsp.py <NSP folder> -k <prod.keys> [options] (values given on the command line override "Settings", -h lists every option;
@@ -98,6 +98,7 @@ PREBAKE = True                          # PLATFORM 'mac-app', NVN games: also ma
 PSO_GPUS = ''                           # NVN games: GPU architectures the app gets the shader pairs' pipeline bases for, made on this Mac (metal-tt, comma-separated: 'g18p' = A19 / A19 Pro of the iPhone 17 family;
                                         #   another device's name is in its log when the app has none for it), so the device does not build them on its first start; each adds about 650 MB to the app (Breath of the Wild) and minutes to a first build;
                                         #   empty or 'none' on iOS = no archive (the device builds its bases on its first start);
+                                        #   PLATFORM 'visionos': empty = 'g17g' (the M5 Vision Pro), 'none' = no archive;
                                         #   PLATFORM 'mac-app': the Mac app's archive (Resources/pso), empty = this Mac's GPU (e.g. 'g14s' for an M2 Max), 'none' = the app builds its bases on its first start
 SHOW_FPS = True                         # True shows the game's frame rate on the iPhone (frames on screen per second, top left); DM_SHOW_FPS=0 / 1 in the app's Documents/env.txt changes it without a rebuild
 MOTION = True                           # True passes a gyro controller's motion (on iOS also the phone's own) to games that read it; False builds with DM_MOTION=0, for when motion misbehaves (DM_MOTION=1 in the app's Documents/env.txt turns it back on without a rebuild)
@@ -3745,7 +3746,7 @@ def ios_gpus(gpu_option):
 
 def visionos_prewarm_host(repo, work, env, logs, g, gpus, gfx, ipa_env):
     """PLATFORM 'visionos', an NVN game with shader pairs and a pipeline archive (--gpu not none): the Mac host of this game that build_ipa.sh hands
-    pso_offline.py as --prewarm-host, so the prewarm lists' pipelines are compiled here by metal-tt for each headset GPU (applegpu_g17g, applegpu_g14g) and
+    pso_offline.py as --prewarm-host, so the prewarm lists' pipelines are compiled here by metal-tt for each GPU in the archive's GPU list (applegpu_g17g by default) and
     bundled as pso/<arch>-prewarm-<NN>.mtl4a, instead of being compiled on the headset at its first start. build_ipa.sh takes DM_PSO_HOST, else only a
     dm/host/gen/<id>/dmhost that already exists; nothing built one for a visionOS build. An explicit DM_PSO_HOST (a host path, or none: no prewarm files) is kept.
     Returns the host path to pass as DM_PSO_HOST, or None to leave DM_PSO_HOST as it is"""
@@ -4600,7 +4601,7 @@ def parse_args(argv):
     ap.add_argument('--acnh-speedfix', type=Path, metavar='DIR', help='opt in to Animal Crossing 60 fps on iOS using a checkout of tmouh/acnh-60fps v1.4.6')
     ap.add_argument('--romfs-overlay', action='append', metavar='DIR', help='mod folder(s) of game files (each a RomFS root, as DM_ROMFS_OVERLAY takes one) layered over the game\'s RomFS, in priority order: the first wins (repeatable or :-separated; packed into the iPhone or Mac app, or set in the Mac run command)')
     ap.add_argument('--exefs-patches', action='append', metavar='DIR', help='folder(s) of Atmosphère/IPSwitch ExeFS code patches (*.ips, *.pchtxt) to bake into modules before rewriting, in priority order (repeatable or :-separated; default: EXEFS_PATCHES / DM_EXEFS_PATCHES)')
-    ap.add_argument('--platform', choices=('ios', 'mac', 'mac-app', 'visionos'), help='ios = the IPA (or the Xcode project); visionos = the same for a Vision Pro window on visionOS 27 (Mac .metal sources retargeted; the pipeline archive as ios, for applegpu_g17g and applegpu_g14g by default); mac = for development: build only what running the game on this Mac needs (the Mac shaders and the Mac host, '
+    ap.add_argument('--platform', choices=('ios', 'mac', 'mac-app', 'visionos'), help='ios = the IPA (or the Xcode project); visionos = the same for a Vision Pro window on visionOS 27 (Mac .metal sources retargeted; the pipeline archive as ios, for applegpu_g17g by default); mac = for development: build only what running the game on this Mac needs (the Mac shaders and the Mac host, '
                     'no iOS shaders, Xcode project or IPA), keep the extracted files and print the command that runs the game; mac-app = what mac builds, then a self-contained, double-clickable '
                     'Mac app of the game (default: <game name>.app in the NSP folder, -o names another) (default: the PLATFORM setting, ios)')
     ap.add_argument('--icon', help='the app icon, a JPEG or PNG of any size (default: the ICON setting, else the game\'s icon from its control data; a dump or NUP may have none)')
@@ -4617,7 +4618,7 @@ def parse_args(argv):
                     '(default: the BUILD_ROOT setting, else the NSP folder); the survey goes there too, and the IPA or app beside the build folder unless -o names it; --work-dir overrides it')
     ap.add_argument('--env-file', help='environment switches for a diagnostic build (one KEY=VALUE per line)')
     ap.add_argument('--gpu', help='NVN games: GPU architectures the app gets its pipeline archive for, made on this Mac with metal-tt, comma-separated: g18p (A19 / A19 Pro), or the name a device\'s log gives when the app has no archive for its GPU; '
-                    'none = no archive, the device builds the bases on its first start (default on iOS: the PSO_GPUS setting, else none). '
+                    'none = no archive, the device builds the bases on its first start (default on iOS: the PSO_GPUS setting, else none; on visionOS: the PSO_GPUS setting, else g17g). '
                     'With --platform mac-app: the Mac app\'s archive, by default for this Mac\'s GPU (none: the app builds the bases on its first start)')
     ap.add_argument('--prebake', action=argparse.BooleanOptionalAction, help='--platform mac-app, NVN games: also make the pipelines of the prewarm list (pso_manifest.tsv) here on this Mac with the host\'s prebuild tool, '
                     'and bundle them with the app after the pipeline archive, so its first start builds none (Ocarina of Time: about 6,400 bases, 450-475 s on an M5 Max at the first start); minutes to hours when its inputs changed and '

@@ -9,6 +9,8 @@ This app compiles the production visionOS player sources (`dm/ios/Sources/Vision
 
 XCUITest on the visionOS simulator delivers a tap aimed at an ornament to the window behind it, so the UI tests tap a copy of the tray that only this harness compiles (`VISION_SHELL`), in a strip under the picture, and check that the real ornament's buttons exist and show the current mode.
 
+The tray's Screenshot button is not tested here: its 2D screenshot is `front_vision.m`'s `front_screenshot_take`, which the stub does not define, so the button finds nothing to call. The Spatial Photo it takes in the 3D portal needs the game's stereo frames. Check both on a headset.
+
 The simulator cannot check the gaze expansion (it has no eyes; the pointer hover is a stand-in) or how the curved screen looks from an angle. Check those on a headset.
 
 From the repository root:

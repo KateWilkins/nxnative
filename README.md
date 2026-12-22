@@ -159,7 +159,7 @@ python3 scripts/build_ipa_from_nsp.py ~/Games/MarioWonder -k ~/keys/prod.keys --
 
 This generates `<title ID>_build/xcode/DmIOS.xcodeproj` in the game's folder and adds it to the shared workspace, by default `NxNative.xcworkspace` beside the game's folder (`--xcode-workspace` names another). Open the workspace in Xcode, select the game's scheme, named **Game name (title ID)**, choose your team and the Vision Pro as the run destination, and press **Run** to build and install the `DmVision` target on the headset. See [Build and run on a device with Xcode](docs/development.md#build-and-run-on-a-device-with-xcode).
 
-On visionOS, the game runs in a glass window with a Play/Pause and Settings tray. Settings offers a curved screen with adjustable curvature and room dimming. PlayStation VR2 Sense controllers, an fps counter in the picture's top-left corner and cloud saves through an iCloud Drive folder are supported. See [Vision Pro](docs/playing.md#vision-pro).
+On visionOS, the game runs in a glass window with a tray holding Play/Pause, 3D Enable, Screenshot and Settings. Settings offers a curved screen with adjustable curvature, room dimming and a 3D portal with a depth slider and Flat HUD. The tray's Screenshot button saves a Spatial Photo while the 3D portal shows, and an ordinary screenshot otherwise. PlayStation VR2 Sense controllers, an fps counter in the picture's top-left corner and cloud saves through an iCloud Drive folder are supported. See [Vision Pro](docs/playing.md#vision-pro).
 
 ### Install
 
