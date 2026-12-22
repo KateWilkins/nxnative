@@ -26,7 +26,7 @@ void vision_lock_drawable(void);
 void vision_mirror_set(int on);
 // Register the 3D portal stereo hook (vision_present_stereo, defined in Swift) and toggle scene depth capture in nvn_mtl.m.
 void vision_stereo_set(int on);
-// Flat 2D HUD inside the 3D portal (Settings "Flat HUD").
+// Flat 2D HUD inside the 3D portal (Settings "Keep HUD in 2D").
 void vision_stereo_hud_set(int on);
 // The flat picture keeps presenting (the mirror copies from it) but is not shown, and takes no touches. Alpha 0, not hidden.
 void vision_picture_hidden(int hidden);

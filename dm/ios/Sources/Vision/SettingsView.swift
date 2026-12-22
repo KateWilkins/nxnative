@@ -7,6 +7,7 @@ import SwiftUI
 struct SettingsView: View {
     @Bindable var model: PlayerModel
     @State private var confirmReset = false
+    @State private var showHudInfo = false
 
     var body: some View {
         NavigationStack {
@@ -57,8 +58,28 @@ struct SettingsView: View {
                             .labelsHidden()
                             .accessibilityIdentifier("settings.stereoDepth")
                         }
-                        Toggle("Flat HUD", isOn: $model.flatHud)
-                            .accessibilityIdentifier("settings.flatHud")
+                        Toggle(isOn: $model.flatHud) {
+                            HStack(spacing: 6) {
+                                Text("Keep HUD in 2D")
+                                Button {
+                                    showHudInfo.toggle()
+                                } label: {
+                                    Image(systemName: "info.circle")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("About Keep HUD in 2D")
+                                .accessibilityIdentifier("settings.flatHud.info")
+                                .popover(isPresented: $showHudInfo) {
+                                    Text("Keeps on-screen HUD elements like hearts, maps, and button prompts flat on the glass while the 3D world sits behind them. Because overlays are detected automatically, large HUD elements can sometimes show mild edge smearing at higher depth — turn this off if you'd rather they move with the scene.")
+                                        .font(.callout)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .frame(width: 320)
+                                        .padding()
+                                }
+                            }
+                        }
+                        .accessibilityIdentifier("settings.flatHud")
                     }
                 } footer: {
                     Text("Renders 3D scenes behind the game window as a stereo portal. Menus and 2D screens stay flat.")
