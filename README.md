@@ -6,7 +6,18 @@ Play your own Nintendo Switch and Switch 2 games natively on Apple silicon Macs,
 
 It is not an emulator: the game's own code runs directly on the Apple chip, with Switch graphics rebuilt on Metal. Nothing from any game is in this repository, and the project is not affiliated with Nintendo or any game publisher.
 
-[Games](#games) · [Community front ends](#community-front-ends) · [Requirements](#requirements) · [How to play](#how-to-play) · [Discussions](#discussions) · [For developers](#for-developers)
+[Apple Vision Pro](#apple-vision-pro) · [Games](#games) · [Community front ends](#community-front-ends) · [Requirements](#requirements) · [How to play](#how-to-play) · [Discussions](#discussions) · [For developers](#for-developers)
+
+## Apple Vision Pro
+
+What this fork adds for visionOS on top of upstream:
+
+- **Real-time 3D Portal** — depth-based stereo rendering behind the glass window, with an adjustable Depth slider and **Keep HUD in 2D** to keep menus and overlays flat on the glass.
+- **Spatial Photo screenshots** — captures a native two-eye Spatial Photo straight to Photos while 3D Portal is on (or a standard 2D screenshot when off).
+- **Curved screen & room dimming** — adjustable screen curvature and surround dimming in a native visionOS window.
+- **PlayStation VR2 Sense controllers** — supported alongside standard gamepads.
+
+See [Building for visionOS](#visionos) and [Playing on Vision Pro](docs/playing.md#vision-pro).
 
 ## Games
 
