@@ -17,7 +17,7 @@ What this fork adds for visionOS on top of upstream:
 - **Curved screen & room dimming** — adjustable screen curvature and surround dimming in a native visionOS window.
 - **PlayStation VR2 Sense controllers** — supported alongside standard gamepads.
 
-See [Building for visionOS](#visionos) and [Playing on Vision Pro](docs/playing.md#vision-pro).
+See [Installing on Apple Vision Pro](AVP-INSTALL.md), [Building for visionOS](#visionos) and [Playing on Vision Pro](docs/playing.md#vision-pro).
 
 ## Games
 
@@ -169,7 +169,7 @@ The first build takes 30–60 minutes and needs about twice the game's size plus
 
 ### visionOS
 
-Build for Apple Vision Pro from Xcode with `--prepare-xcode`:
+Build for Apple Vision Pro from Xcode with `--prepare-xcode` (for a full step-by-step setup guide, see [AVP-INSTALL.md](AVP-INSTALL.md)):
 
 ```
 python3 scripts/build_ipa_from_nsp.py ~/Games/MarioWonder -k ~/keys/prod.keys --platform visionos --prepare-xcode --keep-extracted [--bundle-id …] [--team-id …]
