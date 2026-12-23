@@ -2144,7 +2144,8 @@ class IpaFallback(unittest.TestCase):
             if host_game:
                 host = Path(d) / f'dm/host/gen/{host_game}/dmhost'; host.parent.mkdir(parents=True); host.write_text('#!/bin/sh\nexit 0\n'); host.chmod(0o755)
                 make = Path(d) / 'bin/make'; make.write_text('#!/bin/sh\nprintf "%s\\n" "$*" > "$W/make.args"\nexit ' + str(make_exit) + '\n'); make.chmod(0o755)
-            env = dict({k: v for k, v in os.environ.items() if k not in ('DM_PSO_HOST', 'DM_PYTHON')}, PATH=f'{d}/bin:{os.environ["PATH"]}', W=d, GD=d, GAME='G', DM='dm', MSL_IOS='m', V='0', GPUS='g18p', GFXAPI='nvn', **extra)
+            env = dict({k: v for k, v in os.environ.items() if k not in ('DM_PSO_HOST', 'DM_PYTHON')}, PATH=f'{d}/bin:{os.environ["PATH"]}', W=d, GD=d, GAME='G', DM='dm', MSL_IOS='m', V='0', GPUS='g18p', GFXAPI='nvn')
+            env.update(extra)   # a test may override GPUS (e.g. g17g for visionOS)
             if selected_python is not None:
                 selected = Path(d) / 'selected python'
                 selected.write_text('#!/bin/sh\n' + selected_python)
@@ -2158,6 +2159,12 @@ class IpaFallback(unittest.TestCase):
         out = self.step('mkdir -p "$W/build/ios/pso/bundle"; echo half; exit 1\n')
         self.assertIn('[RED] pipeline archive: pso_offline.py failed', out); self.assertIn('PSO=[]', out); self.assertNotIn('folder', out); self.assertIn('went on', out)
         self.assertNotIn('FAIL', out)
+
+    def test_failed_archive_fails_on_visionos(self):
+        out = self.step('mkdir -p "$W/build/ios/pso/bundle"; echo half; exit 1\n', DM_PLATFORM='visionos', GPUS='g17g')
+        self.assertIn('FAIL: pipeline archive: pso_offline.py failed', out)
+        self.assertNotIn('folder', out)
+        self.assertNotIn('went on', out)
 
     def test_archive_uses_the_packagers_python(self):
         out = self.step('echo system Python; exit 1\n',

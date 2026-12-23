@@ -214,9 +214,13 @@ if [ "$GFXAPI" = nvn ] && [ -n "$GPUS" ] && [ "$GPUS" != none ] && [ -f "$GD/sha
   t "pipeline archive for $GPUS ($PP, metal-tt; minutes when its inputs changed)"
   "${DM_PYTHON:-python3}" "$DM/gfx/tools/pso_offline.py" --game "$GAME" --msl "$MSL_IOS/b-$V" --out "$PSO" --work "$W/build/ios/pso/work" --gpu "$GPUS" --platform "$PP" ${DM_PSO_IOS_MIN:+--os-min "$DM_PSO_IOS_MIN"} \
     ${PH:+--prewarm-host "$PH"} | while IFS= read -r ln; do t "$ln"; done
-  if [ "${PIPESTATUS[0]}" != 0 ]; then   # an optimization: the device builds the bases on its first start without it
-    t "[RED] pipeline archive: pso_offline.py failed (its output is above); the app is built without one and the device builds its pipeline bases on its first start (DM_PSO_GPUS=none skips this step)"
+  if [ "${PIPESTATUS[0]}" != 0 ]; then
     rm -rf "$PSO"; PSO=
+    if [ "$PP" = visionos ]; then
+      die "pipeline archive: pso_offline.py failed (its output is above); refusing to build a Vision Pro app without its offline pipeline archive (--gpu none skips this step)"
+    fi
+    # iOS: an optimization, the device builds the bases on its first start without it
+    t "[RED] pipeline archive: pso_offline.py failed (its output is above); the app is built without one and the device builds its pipeline bases on its first start (DM_PSO_GPUS=none skips this step)"
   fi
 else [ "$GFXAPI" != nvn ] || t "no pipeline archive ($([ -n "${DM_PSO_GPUS+set}" ] && echo "DM_PSO_GPUS=${GPUS:-empty}" || echo "DM_PSO_GPUS unset; DM_PSO_GPUS=g18p builds one")$([ -f "$GD/shader_pairs.tsv" ] || echo ', no shader_pairs.tsv'))"; fi
 # The packed language (DMLanguage) is the Game language row's default, which settings.py makes the game's first language when it lacks DM_LANG: the screen and DM_LAUNCHER=0 then agree
