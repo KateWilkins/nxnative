@@ -388,7 +388,15 @@ t_vc_lifetime: $(OBJ_DIR)/t/t_vc_lifetime.m.o $(MTL_T_NOHLE_OBJ)
 check_t_vc_lifetime: RUN_ENV = MTL_DEBUG_LAYER=1
 t_read_owner: $(OBJ_DIR)/t/t_read_owner.m.o $(MTL_T_NOHLE_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
-check_t_read_owner: RUN_ENV = MTL_DEBUG_LAYER=1
+.PHONY: check_t_read_owner
+check_t_read_owner: t_read_owner
+	MTL_DEBUG_LAYER=1 DM_NVN_WAITS=1 ./t_read_owner
+t_tess_hoist: $(OBJ_DIR)/t/t_tess_hoist.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_tess_hoist
+check_t_tess_hoist: t_tess_hoist
+	MTL_DEBUG_LAYER=1 DM_NVN_TESS_HOIST=1 ./t_tess_hoist
+	MTL_DEBUG_LAYER=1 DM_NVN_TESS_HOIST=0 ./t_tess_hoist
 # DM_NVN_CAPTURE: the replayer (a tool, not a test: it needs a capture, docs/agents/05-debugging.md) and the CPU-only test of the capture format and record relocation
 nvn_replay: $(OBJ_DIR)/t/nvn_replay.m.o $(MTL_T_NOHLE_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
@@ -1456,6 +1464,13 @@ check_t_invalidate_sync: t_invalidate_sync
 	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_INVALIDATE_WAIT=1 DM_NVN_SB_SNAP=1 ./t_invalidate_sync
 	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_INVALIDATE_WAIT=1 DM_NVN_SB_SNAP=0 ./t_invalidate_sync
 	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_INVALIDATE_WAIT=0 DM_NVN_SB_SNAP=1 ./t_invalidate_sync
+
+# DM_NVN_MTLQ2 async-compute second Metal 4 queue: fence2, out-of-order rc_gpu_fence, g_rp_wrote_buf, SUB_MERGE=1, rec_publish
+t_mtlq2: $(OBJ_DIR)/t/t_mtlq2.m.o $(MTL_T_NOHLE_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_mtlq2
+check_t_mtlq2: t_mtlq2
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 DM_NVN_SUB_MERGE=1 ./t_mtlq2
 
 # Pre-Apple10 LDTRAM per-vertex mesh fallback: dmsh_pvm + per_vertex_prim + mdx.metal indirect grid on Metal 3 and Metal 4 (issues #3102, #4199)
 t_pv_mesh: t_pv_mesh.m ../tools/dmsh_pvm.py ../tools/dmsh_rewrite.py ../msl/mdx.metal
