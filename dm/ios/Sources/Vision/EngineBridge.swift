@@ -617,15 +617,16 @@ final class VisionStereoMirror: @unchecked Sendable {
             encoder.setComputePipelineState(warpPipeline)
             encoder.setTexture(frame.color, index: 0)
             encoder.setTexture(depthTex, index: 1)
+            encoder.setTexture(lDst, index: 2)
             let hudTex = frame.hud
             encoder.setTexture(hudTex ?? frame.color, index: 3)   // unused when hasHud == 0
-            for (idx, dst) in [(0, lDst), (1, rDst)] {
-                var params = StereoParams(eye: idx == 0 ? -1.0 : 1.0, maxShift: maxShift,
-                                          reversedZ: frame.reversedZ ? 1 : 0, decodeSRGB: decodeSRGB, hasHud: hudTex != nil ? 1 : 0)
-                encoder.setTexture(dst, index: 2)
-                encoder.setBytes(&params, length: MemoryLayout<StereoParams>.size, index: 0)
-                encoder.dispatchThreads(MTLSize(width: dst.width, height: dst.height, depth: 1), threadsPerThreadgroup: tg)
-            }
+            encoder.setTexture(rDst, index: 4)
+            var params = StereoParams(eye: 0, maxShift: maxShift,
+                                      reversedZ: frame.reversedZ ? 1 : 0, decodeSRGB: decodeSRGB, hasHud: hudTex != nil ? 1 : 0)
+            encoder.setBytes(&params, length: MemoryLayout<StereoParams>.size, index: 0)
+            let warpTg = MTLSize(width: 64, height: 1, depth: 1)
+            encoder.dispatchThreads(MTLSize(width: min(lDst.width, rDst.width), height: min(lDst.height, rDst.height), depth: 1),
+                                    threadsPerThreadgroup: warpTg)
         } else {
             encoder.setComputePipelineState(flatPipeline)
             encoder.setTexture(frame.color, index: 0)
@@ -974,29 +975,69 @@ final class VisionStereoMirror: @unchecked Sendable {
         outTex.write(float4(to_linear(c.rgb, p.decodeSRGB), 1.0), gid);
     }
 
-    kernel void stereo_warp(
-        texture2d<float, access::sample> colorTex [[texture(0)]],
-        texture2d<float, access::sample> depthTex [[texture(1)]],
-        texture2d<float, access::write> outTex [[texture(2)]],
-        texture2d<float, access::sample> hudMask [[texture(3)]],
-        constant StereoParams &p [[buffer(0)]],
-        uint2 gid [[thread_position_in_grid]])
+    static inline float hud_zone_row(float u, float topBot, float dyCorner) {
+        float dx = min(u, 1.0 - u);
+        float corner = (1.0 - smoothstep(0.20, 0.30, dx)) * dyCorner;
+        return max(topBot, corner);
+    }
+
+    static inline bool is_hud_sample_row(texture2d<float, access::sample> hudMask, sampler smp, float u, float uvY, float topBot, float dyCorner) {
+        float hz = hud_zone_row(u, topBot, dyCorner);
+        if (hz <= 0.05) return false;
+        return hudMask.sample(smp, float2(u, uvY)).r * hz > 0.05;
+    }
+
+    // Exact smooth-tile solver: guaranteed hit with no occlusion jump (tileMaxD - tileMinD <= 2.49 / STEPS),
+    // no HUD in tile, and interior uv.x (ray cannot exit [0, 1]). Skips steps i < floor(tileMinD * STEPS)
+    // where err = pred - t > 0 is guaranteed.
+    static inline float3 warp_eye_smooth(
+        float eye, float2 uv, float maxS, float d0, int iStart, float fadeW,
+        threadgroup const float *rowDepth, int dMin, float dWf, int dWMax,
+        texture2d<float, access::sample> colorTex, sampler s_lin, uint decodeSRGB)
     {
-        if (gid.x >= outTex.get_width() || gid.y >= outTex.get_height()) return;
-        constexpr sampler s_lin(filter::linear, address::clamp_to_edge);
-        constexpr sampler s_near(filter::nearest, address::clamp_to_edge);
-
-        float2 uv = (float2(gid) + 0.5) / float2(outTex.get_width(), outTex.get_height());
-        float maxS = p.maxShift;
-
-        // Flat 2D HUD: a HUD pixel stays where it is drawn, on the glass plane, with its exact presented colour and no stereo shift.
-        float hudHere = p.hasHud ? hudMask.sample(s_lin, uv).r * hud_zone(uv) : 0.0;
-        if (hudHere >= 0.999) {
-            float4 hc = colorTex.sample(s_lin, uv);
-            outTex.write(float4(to_linear(hc.rgb, p.decodeSRGB), 1.0), gid);
-            return;
+        const int STEPS = 36;
+        float stepT = maxS / float(STEPS);
+        float sampleU = uv.x;
+        float pred0 = d0 * maxS;
+        if (pred0 > 0.5 * stepT) {
+            float tPrev = float(iStart - 1) * stepT;
+            float uPrev = uv.x - eye * tPrev;
+            float dPrev = (iStart == 1) ? d0 : rowDepth[min(int(uPrev * dWf), dWMax) - dMin];
+            float errPrev = dPrev * maxS - tPrev;
+            for (int i = iStart; i <= STEPS; i++) {
+                float t = float(i) * stepT;
+                float uCand = uv.x - eye * t;
+                float d = rowDepth[min(int(uCand * dWf), dWMax) - dMin];
+                float err = d * maxS - t;
+                if (errPrev > 0.0 && err <= 0.0) {
+                    float denom = errPrev - err;
+                    float frac = denom > 1e-6 ? clamp(errPrev / denom, 0.0, 1.0) : 0.5;
+                    float tHit = mix(tPrev, t, frac);
+                    sampleU = uv.x - eye * tHit;
+                    break;
+                }
+                tPrev = t;
+                errPrev = err;
+            }
         }
+        float4 c = colorTex.sample(s_lin, float2(sampleU, uv.y));
+        float3 sceneRgb = to_linear(c.rgb, decodeSRGB);
+        float distIn = (eye < 0.0) ? (1.0 - sampleU) : sampleU;
+        float alpha = smoothstep(0.0, fadeW, distIn);
+        return sceneRgb * alpha;
+    }
 
+    template<bool TileHud, bool UseCache>
+    static inline float3 warp_eye_full(
+        float eye, float2 uv, float maxS, float d0, float hudHere, float3 flatC, bool hasFlatC,
+        float topBot, float dyCorner,
+        threadgroup const float *rowDepth, int dMin, float dWf, int dWMax,
+        float backoff, float fadeW,
+        texture2d<float, access::sample> colorTex,
+        texture2d<float, access::sample> depthTex,
+        texture2d<float, access::sample> hudMask,
+        sampler s_lin, sampler s_near, uint reversedZ, uint decodeSRGB)
+    {
         // Behind-the-glass uncrossed parallax:
         // Source point at u_src with disparity disp (>= 0) lands at u_out = u_src + eye * disp.
         // Searching t from 0 -> maxS along u_cand = u_out - eye * t finds the CLOSEST surface
@@ -1006,7 +1047,6 @@ final class VisionStereoMirror: @unchecked Sendable {
         float stepT = maxS / float(STEPS);
 
         float u0 = uv.x;
-        float d0 = portal_depth(depthTex.sample(s_near, float2(u0, uv.y)).r, p.reversedZ);
         float predPrev = d0 * maxS;
         float errPrev = predPrev;   // at t = 0: err = pred_t - 0
         float tPrev = 0.0;
@@ -1017,7 +1057,7 @@ final class VisionStereoMirror: @unchecked Sendable {
         bool exited = false;
         // On a partial HUD rim (0.05 < hudHere < 0.999) uv itself is a HUD pixel: start below any depth so a clean
         // non-HUD pixel along the ray can become the background instead of staying stuck on u0.
-        float bgD = (hudHere > 0.05) ? -1.0 : d0;
+        float bgD = (TileHud && hudHere > 0.05) ? -1.0 : d0;
         float bgU = u0;
         float bgT = 0.0;
         bool hasOcc = false;
@@ -1029,14 +1069,15 @@ final class VisionStereoMirror: @unchecked Sendable {
             for (int i = 1; i <= STEPS; i++) {
                 float t = float(i) * stepT;
                 // Not clamped: a clamped edge column sampled again and again is the smear at the left and right edges.
-                float uCand = uv.x - p.eye * t;
+                float uCand = uv.x - eye * t;
                 if (uCand < 0.0 || uCand > 1.0) { exited = true; break; }
-                float d = portal_depth(depthTex.sample(s_near, float2(uCand, uv.y)).r, p.reversedZ);
+                float d = UseCache ? rowDepth[min(int(uCand * dWf), dWMax) - dMin]
+                                   : portal_depth(depthTex.sample(s_near, float2(uCand, uv.y)).r, reversedZ);
                 float pred = d * maxS;
                 float err = pred - t;
 
                 // A sample under the HUD would drag HUD pixels into the warped scene: it is not used as the background.
-                bool candHud = p.hasHud && is_hud_sample(hudMask, s_lin, float2(uCand, uv.y));
+                bool candHud = TileHud ? is_hud_sample_row(hudMask, s_lin, uCand, uv.y, topBot, dyCorner) : false;
                 // Farther samples become the background; on a uniform-depth background (sky, walls, floors) bgU keeps
                 // advancing along the ray up to the true parallax shift pred, without overshooting past it.
                 if (!candHud && (d > bgD + 0.002 || (abs(d - bgD) <= 0.002 && t <= pred + stepT))) {
@@ -1051,8 +1092,8 @@ final class VisionStereoMirror: @unchecked Sendable {
                         float denom = errPrev - err;
                         float frac = denom > 1e-6 ? clamp(errPrev / denom, 0.0, 1.0) : 0.5;
                         float tHit = mix(tPrev, t, frac);
-                        float hitU = uv.x - p.eye * tHit;
-                        if (!(p.hasHud && is_hud_sample(hudMask, s_lin, float2(hitU, uv.y)))) {
+                        float hitU = uv.x - eye * tHit;
+                        if (!(TileHud && is_hud_sample_row(hudMask, s_lin, hitU, uv.y, topBot, dyCorner))) {
                             bestU = hitU;
                             hit = true;
                             break;
@@ -1076,9 +1117,10 @@ final class VisionStereoMirror: @unchecked Sendable {
         // nearest-depth staircases.
         if (!hit && !exited && maxS > 1e-5) {
             if (!hasOcc && bgT + stepT <= maxS) {
-                float uHi = uv.x - p.eye * (bgT + stepT);
+                float uHi = uv.x - eye * (bgT + stepT);
                 if (uHi >= 0.0 && uHi <= 1.0) {
-                    float dHi = portal_depth(depthTex.sample(s_near, float2(uHi, uv.y)).r, p.reversedZ);
+                    float dHi = UseCache ? rowDepth[min(int(uHi * dWf), dWMax) - dMin]
+                                         : portal_depth(depthTex.sample(s_near, float2(uHi, uv.y)).r, reversedZ);
                     if (dHi < bgD - 0.02) {
                         hasOcc = true;
                         occLo = bgT;
@@ -1091,20 +1133,19 @@ final class VisionStereoMirror: @unchecked Sendable {
                 float tLo = occLo, tHi = occHi;
                 for (int b = 0; b < 5; b++) {
                     float tMid = 0.5 * (tLo + tHi);
-                    float uMid = uv.x - p.eye * tMid;
-                    float dMid = portal_depth(depthTex.sample(s_near, float2(uMid, uv.y)).r, p.reversedZ);
+                    float uMid = uv.x - eye * tMid;
+                    float dMid = UseCache ? rowDepth[min(int(uMid * dWf), dWMax) - dMin]
+                                          : portal_depth(depthTex.sample(s_near, float2(uMid, uv.y)).r, reversedZ);
                     if (dMid < occBgD - 0.02) tHi = tMid;
                     else tLo = tMid;
                 }
-                float uEdge = clamp(uv.x - p.eye * tLo, 0.0, 1.0);
-                float dPx = 1.0 / float(max(depthTex.get_width(), 1u));
-                float cPx = 1.0 / float(max(colorTex.get_width(), 1u));
-                float backoff = max(3.5 * dPx, 5.0 * cPx);
+                float uEdge = clamp(uv.x - eye * tLo, 0.0, 1.0);
                 bool backed = false;
                 for (int s = 3; s >= 1; s--) {
-                    float uTry = clamp(uEdge + p.eye * (backoff * (float(s) / 3.0)), 0.0, 1.0);
-                    float dTry = portal_depth(depthTex.sample(s_near, float2(uTry, uv.y)).r, p.reversedZ);
-                    bool hudTry = p.hasHud && is_hud_sample(hudMask, s_lin, float2(uTry, uv.y));
+                    float uTry = clamp(uEdge + eye * (backoff * (float(s) / 3.0)), 0.0, 1.0);
+                    float dTry = UseCache ? rowDepth[min(int(uTry * dWf), dWMax) - dMin]
+                                          : portal_depth(depthTex.sample(s_near, float2(uTry, uv.y)).r, reversedZ);
+                    bool hudTry = TileHud ? is_hud_sample_row(hudMask, s_lin, uTry, uv.y, topBot, dyCorner) : false;
                     if (!hudTry && dTry >= occBgD - 0.025) {
                         bgU = uTry;
                         backed = true;
@@ -1112,35 +1153,197 @@ final class VisionStereoMirror: @unchecked Sendable {
                     }
                 }
                 if (!backed) {
-                    bool hudEdge = p.hasHud && is_hud_sample(hudMask, s_lin, float2(uEdge, uv.y));
+                    bool hudEdge = TileHud ? is_hud_sample_row(hudMask, s_lin, uEdge, uv.y, topBot, dyCorner) : false;
                     if (!hudEdge) bgU = uEdge;
                 }
             }
         }
 
         float sampleU = hit ? bestU : bgU;
-        float4 c = colorTex.sample(s_lin, float2(sampleU, uv.y));
-        if (p.hasHud && is_hud_sample(hudMask, s_lin, float2(sampleU, uv.y))) c = colorTex.sample(s_lin, uv);   // never paint a HUD pixel into the scene
-        float3 sceneRgb = to_linear(c.rgb, p.decodeSRGB);
+        bool sampleHud = TileHud ? is_hud_sample_row(hudMask, s_lin, sampleU, uv.y, topBot, dyCorner) : false;
+        float3 sceneRgb;
+        if (TileHud && sampleHud && hasFlatC) {
+            sceneRgb = flatC;
+        } else {
+            float4 c = colorTex.sample(s_lin, sampleHud ? uv : float2(sampleU, uv.y));
+            sceneRgb = to_linear(c.rgb, decodeSRGB);
+        }
         // Black portal frame: on each eye's occluded side (right edge for left eye, left edge for right eye), fade real unstretched
         // pixels smoothly to black as sampleU approaches the picture border, so alpha reaches 0 before any out-of-picture stretched
         // strip begins. Out-of-picture pixels (!hit && exited) stay solid black.
-        float px = 1.0 / float(outTex.get_width());
-        float fadeW = clamp(maxS * 0.75, 8.0 * px, 48.0 * px);
         float alpha = 1.0;
         // A ray blocked by the HUD falls back to bgU instead of painting a black silhouette next to the HUD.
         if (!hit && !hudBlocked && exited) {
             alpha = 0.0;
         } else {
-            float distIn = (p.eye < 0.0) ? (1.0 - sampleU) : sampleU;
+            float distIn = (eye < 0.0) ? (1.0 - sampleU) : sampleU;
             alpha = smoothstep(0.0, fadeW, distIn);
         }
         float3 rgb = sceneRgb * alpha;
-        if (hudHere > 0.0) {   // translucent HUD or anti-aliased HUD edge: blend the flat HUD over the warped scene
-            float3 flatC = to_linear(colorTex.sample(s_lin, uv).rgb, p.decodeSRGB);
+        if (TileHud && hudHere > 0.0) {   // translucent HUD or anti-aliased HUD edge: blend the flat HUD over the warped scene
             rgb = mix(rgb, flatC, hudHere);
         }
-        outTex.write(float4(rgb, 1.0), gid);
+        return rgb;
+    }
+
+    // Single-pass dual-eye stereo warp: 64x1 horizontal tiles cooperatively cache linearized portal depth along the row,
+    // check tile-wide HUD presence and depth range, and warp both eyes while keeping the exact 36-step search,
+    // occlusion/disocclusion fallback, portal border fade, and flat HUD handling.
+    kernel void stereo_warp(
+        texture2d<float, access::sample> colorTex [[texture(0)]],
+        texture2d<float, access::sample> depthTex [[texture(1)]],
+        texture2d<float, access::write> leftOut [[texture(2)]],
+        texture2d<float, access::sample> hudMask [[texture(3)]],
+        texture2d<float, access::write> rightOut [[texture(4)]],
+        constant StereoParams &p [[buffer(0)]],
+        uint2 gid [[thread_position_in_grid]],
+        uint2 tid [[thread_position_in_threadgroup]],
+        uint2 tgid [[threadgroup_position_in_grid]],
+        uint simd_lane [[thread_index_in_simdgroup]],
+        uint simd_id [[simdgroup_index_in_threadgroup]],
+        uint simd_size [[threads_per_simdgroup]])
+    {
+        constexpr uint TG_W = 64;
+        constexpr uint DEPTH_CACHE_MAX = 512;
+        uint outW = min(leftOut.get_width(), rightOut.get_width());
+        uint outH = min(leftOut.get_height(), rightOut.get_height());
+        uint dW = max(depthTex.get_width(), 1u);
+        uint dH = max(depthTex.get_height(), 1u);
+        float dWf = float(dW);
+        int dWMax = int(dW) - 1;
+        float maxS = p.maxShift;
+        float backoff = max(3.5 / dWf, 5.0 / float(max(colorTex.get_width(), 1u)));
+        float halo = max(maxS, backoff);
+        float uvY = (float(gid.y) + 0.5) / float(outH);
+
+        threadgroup float rowDepth[DEPTH_CACHE_MAX];
+        threadgroup float sgMin[8], sgMax[8];
+        threadgroup uint sgHud[8];
+
+        uint xStart = tgid.x * TG_W;
+        uint xEnd = min(xStart + TG_W - 1u, outW - 1u);
+        float uStart = (float(xStart) + 0.5) / float(outW);
+        float uEnd = (float(xEnd) + 0.5) / float(outW);
+        float uMin = max(0.0, uStart - halo);
+        float uMax = min(1.0, uEnd + halo);
+        int dMin = clamp(int(floor(uMin * dWf)), 0, dWMax);
+        int dMax = clamp(int(floor(uMax * dWf)), 0, dWMax);
+        uint cacheCount = uint(dMax - dMin + 1);
+        bool useCache = (cacheCount <= DEPTH_CACHE_MAX) && (gid.y < outH);
+
+        float localMin = 2.0, localMax = -1.0;
+        if (useCache) {
+            uint dyIdx = uint(clamp(int(floor(uvY * float(dH))), 0, int(dH) - 1));
+            for (uint idx = tid.x; idx < cacheCount; idx += TG_W) {
+                float d = portal_depth(depthTex.read(uint2(uint(dMin) + idx, dyIdx)).r, p.reversedZ);
+                rowDepth[idx] = d;
+                localMin = min(localMin, d);
+                localMax = max(localMax, d);
+            }
+        }
+        localMin = simd_min(localMin);
+        localMax = simd_max(localMax);
+
+        float dy = min(uvY, 1.0 - uvY);
+        bool rowCanHud = (p.hasHud != 0) && (dy < 0.44);
+        uint localHud = 0u;
+        if (rowCanHud && gid.y < outH) {
+            uint hW = max(hudMask.get_width(), 1u);
+            uint hH = max(hudMask.get_height(), 1u);
+            int hMin = clamp(int(floor(uMin * float(hW))) - 1, 0, int(hW) - 1);
+            int hMax = clamp(int(floor(uMax * float(hW))) + 1, 0, int(hW) - 1);
+            float hyf = uvY * float(hH) - 0.5;
+            uint hy0 = uint(clamp(int(floor(hyf)), 0, int(hH) - 1));
+            uint hy1 = min(hy0 + 1u, hH - 1u);
+            for (uint hx = uint(hMin) + tid.x; hx <= uint(hMax); hx += TG_W) {
+                if (hudMask.read(uint2(hx, hy0)).r > 0.0 || hudMask.read(uint2(hx, hy1)).r > 0.0) localHud = 1u;
+            }
+        }
+        localHud = simd_or(localHud);
+
+        uint numSg = min((TG_W + max(simd_size, 1u) - 1u) / max(simd_size, 1u), 8u);
+        if (simd_lane == 0 && simd_id < numSg) {
+            sgMin[simd_id] = localMin;
+            sgMax[simd_id] = localMax;
+            sgHud[simd_id] = localHud;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (gid.x >= outW || gid.y >= outH) return;
+
+        float tileMinD = sgMin[0], tileMaxD = sgMax[0];
+        uint tileHudOr = sgHud[0];
+        for (uint s = 1u; s < numSg; s++) {
+            tileMinD = min(tileMinD, sgMin[s]);
+            tileMaxD = max(tileMaxD, sgMax[s]);
+            tileHudOr |= sgHud[s];
+        }
+        bool tileHud = rowCanHud && (tileHudOr != 0u);
+
+        constexpr sampler s_lin(filter::linear, address::clamp_to_edge);
+        constexpr sampler s_near(filter::nearest, address::clamp_to_edge);
+        float2 uv = float2((float(gid.x) + 0.5) / float(outW), uvY);
+        float px = 1.0 / float(outW);
+        float fadeW = clamp(maxS * 0.75, 8.0 * px, 48.0 * px);
+        float d0 = useCache ? rowDepth[min(int(uv.x * dWf), dWMax) - dMin]
+                            : portal_depth(depthTex.sample(s_near, uv).r, p.reversedZ);
+
+        // Exact O(tileRange) smooth-depth fast path for interior non-HUD tiles without occlusion jumps.
+        if (useCache && !tileHud && uv.x >= maxS && uv.x <= 1.0 - maxS && maxS > 1e-5 && (tileMaxD - tileMinD) <= (2.49 / 36.0)) {
+            int iStart = max(1, int(floor(tileMinD * 36.0)));
+            float3 rgbL = warp_eye_smooth(-1.0, uv, maxS, d0, iStart, fadeW, rowDepth, dMin, dWf, dWMax, colorTex, s_lin, p.decodeSRGB);
+            leftOut.write(float4(rgbL, 1.0), gid);
+            float3 rgbR = warp_eye_smooth( 1.0, uv, maxS, d0, iStart, fadeW, rowDepth, dMin, dWf, dWMax, colorTex, s_lin, p.decodeSRGB);
+            rightOut.write(float4(rgbR, 1.0), gid);
+            return;
+        }
+
+        if (!tileHud) {
+            float3 rgbL, rgbR;
+            if (useCache) {
+                rgbL = warp_eye_full<false, true>(-1.0, uv, maxS, d0, 0.0, float3(0.0), false, 0.0, 0.0,
+                                                  rowDepth, dMin, dWf, dWMax, backoff, fadeW, colorTex, depthTex, hudMask, s_lin, s_near, p.reversedZ, p.decodeSRGB);
+                rgbR = warp_eye_full<false, true>( 1.0, uv, maxS, d0, 0.0, float3(0.0), false, 0.0, 0.0,
+                                                  rowDepth, dMin, dWf, dWMax, backoff, fadeW, colorTex, depthTex, hudMask, s_lin, s_near, p.reversedZ, p.decodeSRGB);
+            } else {
+                rgbL = warp_eye_full<false, false>(-1.0, uv, maxS, d0, 0.0, float3(0.0), false, 0.0, 0.0,
+                                                   rowDepth, dMin, dWf, dWMax, backoff, fadeW, colorTex, depthTex, hudMask, s_lin, s_near, p.reversedZ, p.decodeSRGB);
+                rgbR = warp_eye_full<false, false>( 1.0, uv, maxS, d0, 0.0, float3(0.0), false, 0.0, 0.0,
+                                                   rowDepth, dMin, dWf, dWMax, backoff, fadeW, colorTex, depthTex, hudMask, s_lin, s_near, p.reversedZ, p.decodeSRGB);
+            }
+            leftOut.write(float4(rgbL, 1.0), gid);
+            rightOut.write(float4(rgbR, 1.0), gid);
+            return;
+        }
+
+        // Flat 2D HUD: a HUD pixel stays where it is drawn, on the glass plane, with its exact presented colour and no stereo shift.
+        float topBot = 1.0 - smoothstep(0.16, 0.26, dy);
+        float dyCorner = 1.0 - smoothstep(0.36, 0.44, dy);
+        float hz = hud_zone_row(uv.x, topBot, dyCorner);
+        float hudHere = (hz > 0.0) ? (hudMask.sample(s_lin, uv).r * hz) : 0.0;
+        if (hudHere >= 0.999) {
+            float4 outC = float4(to_linear(colorTex.sample(s_lin, uv).rgb, p.decodeSRGB), 1.0);
+            leftOut.write(outC, gid);
+            rightOut.write(outC, gid);
+            return;
+        }
+        bool hasFlatC = hudHere > 0.0;
+        float3 flatC = hasFlatC ? to_linear(colorTex.sample(s_lin, uv).rgb, p.decodeSRGB) : float3(0.0);
+
+        float3 rgbL, rgbR;
+        if (useCache) {
+            rgbL = warp_eye_full<true, true>(-1.0, uv, maxS, d0, hudHere, flatC, hasFlatC, topBot, dyCorner,
+                                             rowDepth, dMin, dWf, dWMax, backoff, fadeW, colorTex, depthTex, hudMask, s_lin, s_near, p.reversedZ, p.decodeSRGB);
+            rgbR = warp_eye_full<true, true>( 1.0, uv, maxS, d0, hudHere, flatC, hasFlatC, topBot, dyCorner,
+                                             rowDepth, dMin, dWf, dWMax, backoff, fadeW, colorTex, depthTex, hudMask, s_lin, s_near, p.reversedZ, p.decodeSRGB);
+        } else {
+            rgbL = warp_eye_full<true, false>(-1.0, uv, maxS, d0, hudHere, flatC, hasFlatC, topBot, dyCorner,
+                                              rowDepth, dMin, dWf, dWMax, backoff, fadeW, colorTex, depthTex, hudMask, s_lin, s_near, p.reversedZ, p.decodeSRGB);
+            rgbR = warp_eye_full<true, false>( 1.0, uv, maxS, d0, hudHere, flatC, hasFlatC, topBot, dyCorner,
+                                              rowDepth, dMin, dWf, dWMax, backoff, fadeW, colorTex, depthTex, hudMask, s_lin, s_near, p.reversedZ, p.decodeSRGB);
+        }
+        leftOut.write(float4(rgbL, 1.0), gid);
+        rightOut.write(float4(rgbR, 1.0), gid);
     }
 
     // Spatial Photo capture: one linear rgba16Float eye -> opaque sRGB BGRA8 bytes (B, G, R, 255), tightly packed.
