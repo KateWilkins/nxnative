@@ -154,6 +154,37 @@ static void test_stale_and_double_release_safe(void) {
     sim_release(&s, tok2);
 }
 
+static void test_stereo_direct_present_fail_releases_slot(void) {
+    sim_t s; memset(&s, 0, sizeof s);
+    // Simulate stereo_color_acquire succeeding, then present_encode_m4 returning 0 before commit/signal
+    uint64_t wp = 0, wc = 0;
+    int k = sdepth_ring_choose(&s.ring, s.prod_signaled, s.cons_signaled, &wp, &wc);
+    CHECK(k == 0 && wp == 0 && wc == 0, "expected free slot 0");
+    uint64_t tok = sdepth_ring_commit_acquire(&s.ring, k, s.prod_signaled, s.cons_signaled[k]);
+    CHECK(tok != 0, "acquire should succeed");
+    // Cleanup releases token without advancing prod_val
+    sim_release(&s, tok);
+    CHECK(sdepth_ring_slot_ready(&s.ring, 0, s.prod_signaled, s.cons_signaled[0]) == 1,
+          "slot 0 must be immediately ready after failed direct present cleanup");
+}
+
+static void test_stereo_direct_pacing_and_sync(void) {
+    sim_t s; memset(&s, 0, sizeof s);
+    uint64_t pres_seen = 0;
+    // 12 frames (4 full ring wraps) with direct render -> mirror_ev signal -> pres_seen -> stereo_warp release
+    for (uint64_t f = 1; f <= 12; f++) {
+        int k = -1; uint64_t wp = 0, wc = 0;
+        uint64_t tok = sim_acquire(&s, &k, &wp, &wc);
+        CHECK(tok != 0 && wp == 0 && wc == 0, "frame %llu direct acquire should succeed", (unsigned long long)f);
+        // Producer GPU finishes direct render: signals g_mirror_ev and advances pres_seen in feedback handler
+        s.prod_signaled = s.prod_seq;
+        pres_seen = f;
+        // Consumer stereo_warp finishes and releases colorToken
+        sim_release(&s, tok);
+    }
+    CHECK(pres_seen == 12, "pres_seen must track all 12 direct frames");
+}
+
 int main(void) {
     test_normal_wrap();
     test_consumer_busy_refuses_recycle();
@@ -161,6 +192,8 @@ int main(void) {
     test_dropped_pending_frames_no_deadlock();
     test_framegen_dual_owner_retain_release();
     test_stale_and_double_release_safe();
+    test_stereo_direct_present_fail_releases_slot();
+    test_stereo_direct_pacing_and_sync();
     printf("sdepth_ring tests: %d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

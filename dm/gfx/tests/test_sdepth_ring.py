@@ -38,5 +38,33 @@ class SdepthRingTests(unittest.TestCase):
         self.assertIn('if (eff_hd) stereo_diag_draw(', src)
 
 
+    def test_nvn_mtl_stereo_direct_skips_hidden_present_and_preserves_pacing(self):
+        src = (TESTS.parent / 'nvn' / 'nvn_mtl.m').read_text()
+        self.assertIn('stereo_color_acquire(', src)
+        self.assertIn('MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget', src)
+        self.assertIn('id<MTLTexture> present_dst = stereo_direct ? scolor : dr.texture;', src)
+        self.assertIn('if (!stereo_direct)', src)
+        self.assertIn('if (dr) [q waitForDrawable:dr];', src)
+        self.assertIn('if (dr) [q signalDrawable:dr];', src)
+        self.assertIn('if (stereo_direct && !fg_owing_now)', src)
+        self.assertIn('pres_seen(ticket, tt);', src)
+
+    @unittest.skipUnless(shutil.which('xcrun'), 'requires macOS Xcode Metal toolchain')
+    def test_stereo_direct_gpu_color_equivalence_and_sync(self):
+        gpu_src = TESTS / 't_stereo_direct_color.m'
+        with tempfile.TemporaryDirectory() as temporary:
+            exe = Path(temporary) / 't_stereo_direct_color'
+            compiled = subprocess.run(
+                ['xcrun', 'clang', '-fobjc-arc', '-O2', '-Wall', '-Wextra', '-Werror',
+                 '-framework', 'Metal', '-framework', 'Foundation',
+                 f'-I{TESTS.parent / "nvn"}', str(gpu_src), '-o', str(exe)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            self.assertEqual(compiled.stderr, '', 'compiler warnings')
+            ran = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+            self.assertIn('0 failed', ran.stdout)
+
 if __name__ == '__main__':
     unittest.main()

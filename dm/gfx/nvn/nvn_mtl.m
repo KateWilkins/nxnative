@@ -13244,12 +13244,13 @@ static void stereo_color_release_ring(void) {
     }
     if (rem) snap_res_remove_many(rem);
 }
-// Copies the presented drawable texture into a synced stereo color ring slot on the present command buffer (before [dr present])
-// so VisionStereoMirror never reads a presented CAMetalDrawable after Metal can recycle it.
-static id<MTLTexture> stereo_color_copy_on_cb(id<MTL4CommandBuffer> cb, id<MTLTexture> dr_tex, int *out_slot, uint64_t *out_tok) {
+// Acquires a synced stereo color ring slot (producer g_mirror_ev + consumer g_scolor_cons_ev[k]) sized (w, h, pf)
+// with at least the requested Metal texture usage. Used both for direct present rendering (skipping the hidden flat
+// CAMetalLayer drawable and redundant blit copy) and for fallback copy-from-drawable when a mirror hook is also active.
+static id<MTLTexture> stereo_color_acquire(NSUInteger w, NSUInteger h, MTLPixelFormat pf, MTLTextureUsage usage, int *out_slot, uint64_t *out_tok) {
     if (out_slot) *out_slot = -1;
     if (out_tok) *out_tok = 0;
-    if (!cb || !dr_tex || !g_dev) return nil;
+    if (!w || !h || !g_dev) return nil;
     for (int i = 0; i < SDEPTH_RING; i++) {
         if (!g_scolor_cons_ev[i]) g_scolor_cons_ev[i] = [g_dev newSharedEvent];
         if (!g_scolor_cons_ev[i]) return nil;
@@ -13263,12 +13264,12 @@ static id<MTLTexture> stereo_color_copy_on_cb(id<MTL4CommandBuffer> cb, id<MTLTe
     os_unfair_lock_unlock(&g_scolor_ring_mu);
     if (wait_prod && g_mirror_ev && ![g_mirror_ev waitUntilSignaledValue:wait_prod timeoutMS:2]) {
         static uint64_t cprod_to;
-        if (++cprod_to <= 5 || !(cprod_to % 120)) MLOG("[stereo-color] slot %d producer busy (timeout #%llu), skipping stereo copy", k, (unsigned long long)cprod_to);
+        if (++cprod_to <= 5 || !(cprod_to % 120)) MLOG("[stereo-color] slot %d producer busy (timeout #%llu), skipping stereo color", k, (unsigned long long)cprod_to);
         return nil;
     }
     if (wait_cons && ![g_scolor_cons_ev[k] waitUntilSignaledValue:wait_cons timeoutMS:2]) {
         static uint64_t ccons_to;
-        if (++ccons_to <= 5 || !(ccons_to % 120)) MLOG("[stereo-color] slot %d consumer busy (timeout #%llu), skipping stereo copy", k, (unsigned long long)ccons_to);
+        if (++ccons_to <= 5 || !(ccons_to % 120)) MLOG("[stereo-color] slot %d consumer busy (timeout #%llu), skipping stereo color", k, (unsigned long long)ccons_to);
         return nil;
     }
     os_unfair_lock_lock(&g_scolor_ring_mu);
@@ -13276,10 +13277,10 @@ static id<MTLTexture> stereo_color_copy_on_cb(id<MTL4CommandBuffer> cb, id<MTLTe
     os_unfair_lock_unlock(&g_scolor_ring_mu);
     if (!tok) return nil;
     id<MTLTexture> dst = g_scolor_tex[k];
-    if (!dst || dst.width != dr_tex.width || dst.height != dr_tex.height || dst.pixelFormat != dr_tex.pixelFormat) {
-        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:dr_tex.pixelFormat width:dr_tex.width height:dr_tex.height mipmapped:NO];
+    if (!dst || dst.width != w || dst.height != h || dst.pixelFormat != pf || (dst.usage & usage) != usage) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:w height:h mipmapped:NO];
         td.storageMode = MTLStorageModePrivate;
-        td.usage = MTLTextureUsageShaderRead;
+        td.usage = usage;
         id<MTLTexture> nt = [g_dev newTextureWithDescriptor:td];
         if (!nt) { dm_stereo_release_color(tok); return nil; }
         if (g_scolor_old[k]) snap_res_remove_many(@[g_scolor_old[k]]);
@@ -13288,6 +13289,19 @@ static id<MTLTexture> stereo_color_copy_on_cb(id<MTL4CommandBuffer> cb, id<MTLTe
         snap_res_add(dst);
         g_scolor_tex[k] = dst;
     }
+    if (out_slot) *out_slot = k;
+    if (out_tok) *out_tok = tok;
+    return dst;
+}
+// Copies the presented drawable texture into a synced stereo color ring slot on the present command buffer (before [dr present])
+// so VisionStereoMirror never reads a presented CAMetalDrawable after Metal can recycle it.
+static id<MTLTexture> stereo_color_copy_on_cb(id<MTL4CommandBuffer> cb, id<MTLTexture> dr_tex, int *out_slot, uint64_t *out_tok) {
+    if (out_slot) *out_slot = -1;
+    if (out_tok) *out_tok = 0;
+    if (!cb || !dr_tex) return nil;
+    int k = -1; uint64_t tok = 0;
+    id<MTLTexture> dst = stereo_color_acquire(dr_tex.width, dr_tex.height, dr_tex.pixelFormat, MTLTextureUsageShaderRead, &k, &tok);
+    if (!dst) return nil;
     id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
     if (!ce) { dm_stereo_release_color(tok); return nil; }
     [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:resource_vis()];
@@ -42006,10 +42020,35 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
     present_pipeline(layer.pixelFormat, present_route(src.pixelFormat, layer.pixelFormat));   // Same as the original path: the first frame compiles the pipeline before taking the drawable
     if (g_grab_cb) grab_present(src, crop, layer.drawableSize);   // Game picture needed by the whole-window screenshot (peek without the lock first; the real take locks inside the function)
     if (atomic_load_explicit(&g_cap_pending, memory_order_acquire)) grab_capture(src, crop);   // Clean native-resolution screenshot (dm_gfx_capture_next)
+#if TARGET_OS_VISION
+    dm_present_stereo_fn stereo_fn = g_present_stereo;
+    dm_present_mirror_fn mirror = g_present_mirror;
+    id<MTLTexture> scolor = nil; int scolor_slot = -1;
+    int stereo_direct = 0;
+    if (stereo_fn && !mirror) {
+        NSUInteger dw = (NSUInteger)llround(layer.drawableSize.width);
+        NSUInteger dh = (NSUInteger)llround(layer.drawableSize.height);
+        if (dw >= 1 && dh >= 1) {
+            scolor = stereo_color_acquire(dw, dh, layer.pixelFormat,
+                                          MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget,
+                                          &scolor_slot, &owned_scolor_tok);
+            if (!scolor) return 0;
+            stereo_direct = 1;
+        }
+    }
+    id<CAMetalDrawable> dr = nil;
+    if (!stereo_direct) {
+        uint64_t dt0 = now_ns();
+        dr = supplied ? supplied : [layer nextDrawable];
+        if (!supplied) g_drawable_ns += now_ns() - dt0;
+        if (!dr) return 0;
+    }
+#else
     uint64_t dt0 = now_ns();
     id<CAMetalDrawable> dr = supplied ? supplied : [layer nextDrawable];
     if (!supplied) g_drawable_ns += now_ns() - dt0;
     if (!dr) return 0;
+#endif
     int alloc_i = g_fg_owing ? 3 + (int)(g_fg_shown % 3) : (int)(ticket % 3);
     if (!g_present_alloc4[alloc_i]) {   // frame generation's own three, at its first picture after a generated frame
         NSError *ae = nil; MTL4CommandAllocatorDescriptor *pad = [MTL4CommandAllocatorDescriptor new];
@@ -42067,11 +42106,16 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
     }
     uint64_t hold_v = atomic_load(&g_present_hold_v); id<MTLSharedEvent> hold = hold_v ? g_present_hold : nil;
     if (hold) [q waitForEvent:hold value:hold_v];
-    [q waitForDrawable:dr];
+    if (dr) [q waitForDrawable:dr];
     id<MTL4CommandBuffer> cb = g_present_cb[alloc_i];
     [cb beginCommandBufferWithAllocator:g_present_alloc4[alloc_i]];
-    int kind = present_encode_m4(cb, show, dr.texture, crop, g_present_uv[alloc_i], &g_fx_present);
-    id<MTLResidencySet> drs = ((CAMetalLayer *)dr.layer).residencySet;   // the drawable's
+#if TARGET_OS_VISION
+    id<MTLTexture> present_dst = stereo_direct ? scolor : dr.texture;
+#else
+    id<MTLTexture> present_dst = dr.texture;
+#endif
+    int kind = present_encode_m4(cb, show, present_dst, crop, g_present_uv[alloc_i], &g_fx_present);
+    id<MTLResidencySet> drs = dr ? ((CAMetalLayer *)dr.layer).residencySet : nil;   // the drawable's
     id<MTL4CommandBuffer> buffers[] = {cb};
     if (!kind) {
         if (copied) {
@@ -42091,14 +42135,14 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
         } else {
             cb_end(cb, drs);
         }
-        [q signalDrawable:dr]; return 0;
+        if (dr) [q signalDrawable:dr]; return 0;
     }
     int fx_kind = kind == PRESENT_METALFX;
 #if TARGET_OS_VISION
-    id<MTLTexture> scolor = nil; int scolor_slot = -1;
-    dm_present_stereo_fn stereo_fn = g_present_stereo;
-    if (stereo_fn && dr.texture) scolor = stereo_color_copy_on_cb(cb, dr.texture, &scolor_slot, &owned_scolor_tok);
-    else if (!stereo_fn && (g_scolor_tex[0] || g_scolor_tex[1] || g_scolor_tex[2])) stereo_color_release_ring();
+    if (!stereo_direct) {
+        if (stereo_fn && dr.texture) scolor = stereo_color_copy_on_cb(cb, dr.texture, &scolor_slot, &owned_scolor_tok);
+        else if (!stereo_fn && (g_scolor_tex[0] || g_scolor_tex[1] || g_scolor_tex[2])) stereo_color_release_ring();
+    }
 #endif
     cb_end(cb, drs);
     int on_pq = q == g_pq4;
@@ -42107,11 +42151,21 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
     if (pin_handed) *pin_handed = 1;
     MTL4CommitOptions *o = [MTL4CommitOptions new];
     __block double committed = 0;   // CACurrentMediaTime right before the commit, the GPU times' base
+#if TARGET_OS_VISION
+    int fg_owing_now = g_fg_owing;
+#endif
     [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
         (void)src;   // keep the presented texture alive until the GPU finishes executing the present
         if (!f.error && gpu_time_valid(f.GPUStartTime, f.GPUEndTime) && f.GPUStartTime >= committed) nvn_queue_history_put(&g_present_history, ticket, (f.GPUStartTime - committed) * 1e3);
         if (latch_ts > 0 && f.GPUEndTime > latch_ts) atomic_fetch_add(&g_link_latch_late_gpu, 1);
         present_completed(ticket, alloc_i, f, fx_kind, pq_ev, pin_serial);
+#if TARGET_OS_VISION
+        if (stereo_direct && !fg_owing_now) {
+            CFTimeInterval tt = (!f.error && f.GPUEndTime > 0) ? f.GPUEndTime : CACurrentMediaTime();
+            nvn_present_history_put(&g_present_history, ticket, tt > 0 ? tt : NVN_PRESENT_UNTIMED);
+            pres_seen(ticket, tt);
+        }
+#endif
     }];
     pthread_mutex_lock(&g_pq_mu); g_pq_inflight++; pthread_mutex_unlock(&g_pq_mu);
     os_unfair_lock_lock(&g_res_commit_mu);
@@ -42119,8 +42173,11 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
     [q commit:buffers count:1 options:o];
     os_unfair_lock_unlock(&g_res_commit_mu);
     g_pq_used_q4 = !on_pq;
-    // The mirror's copy runs on its own queue: it waits for this signal, after the render into dr.texture just committed (present_mirror.h)
-    dm_present_mirror_fn mirror = g_present_mirror; uint64_t mirror_v = 0;
+    // The mirror's copy runs on its own queue: it waits for this signal, after the render into dr.texture (or scolor) just committed (present_mirror.h)
+#if !TARGET_OS_VISION
+    dm_present_mirror_fn mirror = g_present_mirror;
+#endif
+    uint64_t mirror_v = 0;
 #if TARGET_OS_VISION
     int need_mirror_ev = mirror != NULL || scolor != nil;
 #else
@@ -42156,6 +42213,7 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
     g_present_alloc_fence[alloc_i] = ticket;
     // A drawable made before the front end changed the layer's format (front_layer_hdr, on its main thread) would be shown with the layer's new colour space and EDR setting,
     // which its route did not write for: checked as the last step before the present, so only a change landing between here and the present can still show one such frame
+    if (dr) {
     if (dr.texture.pixelFormat != layer.pixelFormat) {
         [q signalDrawable:dr];
         MLOG("HDR: a drawable of format %lu after the layer changed to %lu: not presented", (unsigned long)dr.texture.pixelFormat, (unsigned long)layer.pixelFormat); return 0; }
@@ -42205,6 +42263,7 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
         else if (period > 0) [dr presentAfterMinimumDuration:period]; else [dr present];
     }
 #endif
+    }
     (void)frame;
     // After a successful present only. A format mismatch returned above and must not be copied. The texture stays valid for this call; the hook retains it if it keeps the frame.
     if (mirror && mirror_v && dr.texture) mirror((__bridge void *)dr.texture, (__bridge void *)g_mirror_ev, mirror_v);
