@@ -369,20 +369,21 @@ def bounded_uniform_reads(msl):
     out = BIT0_BODY.sub(body, msl)
     return (out, extra) if out != msl else (msl, {})
 
-# Bounded c[0] storage-buffer length-table tests behind one function constant (abi.SB_FITS_FC). Each length-table comparison, (uint(i) + before) < total (from the translator
-# or dmsh_wide.wide_loads) or _word + before < total (from storage_subword_msl), becomes (dm_sb_fits_on || test). Emitted only for shaders whose bounded storage buffers are all
-# c[0] SBUFP / UBOP (dmsh_build.py finish): the host specializes dm_sb_fits = true (nvn_mtl.m sb_note, FN_OFF_SB) while every bounded binding has a known size fitting inside its
-# direct Metal buffer (sparse page-table lookup is guarded separately by DMSH_SPARSE_OFF_FC). Undefined or false, every access is tested as before (docs/reference/shaders.md,
-# Storage bounds in shaders whose bindings fit).
+# Bounded storage-buffer length-table tests behind one function constant (abi.SB_FITS_FC). Each length-table comparison, (uint(i) + before) < total (from the translator
+# or dmsh_wide.wide_loads) or _word + before < total (from storage_subword_msl), becomes (dm_sb_fits_on || test), including helper-function ref parameters (e.g. fp_c27._m0[...]).
+# Emitted for shaders with bounded storage buffers (SBUFP / UBOP / SBUFU / SBUFQ; dmsh_build.py finish): the host specializes dm_sb_fits = true (nvn_mtl.m sb_note / sb_note_addr,
+# FN_OFF_SB) while every bounded binding fits inside its direct Metal buffer or ordinary whole pool (sparse page-table lookup is guarded separately by DMSH_SPARSE_OFF_FC).
+# Undefined or false, every access is tested as before (docs/reference/shaders.md, Storage bounds in shaders whose bindings fit).
 SB_FITS_FC = (f'constant bool dm_sb_fits [[function_constant({abi.SB_FITS_FC})]];\n'
               'constant bool dm_sb_fits_on = is_function_constant_defined(dm_sb_fits) && dm_sb_fits;\n')
-_SBTEST = re.compile(r'(?:\(uint\([^()\n]+\) \+ %s\)|_\d+ \+ %s) < %s' % (_STABLE, _STABLE, _STABLE))
+_STABLE_ANY = r'(?:\(\*spvDescriptorSet0\.[a-z]+_c%d\)|\b[a-z]+_c%d)\._m0\[\d+\]\.[xyzw]' % (abi.SBLEN_BANK, abi.SBLEN_BANK)
+_SBTEST = re.compile(r'(?:\(uint\([^()\n]+\) \+ %s\)|_\d+ \+ %s) < %s' % (_STABLE_ANY, _STABLE_ANY, _STABLE_ANY))
 
 def sb_fits(msl):
     """Gate DMSH_SBLEN_BANK length-table tests behind dm_sb_fits (see SB_FITS_FC); unchanged MSL for a shader without them."""
-    marker = '_c%d)._m0[' % abi.SBLEN_BANK
-    if marker not in msl or 'dm_sb_fits_on' in msl: return msl
-    tests = len(re.findall(r' < \(\*spvDescriptorSet0\.[a-z]+' + re.escape(marker), msl))
+    m_desc, m_ref = '_c%d)._m0[' % abi.SBLEN_BANK, '_c%d._m0[' % abi.SBLEN_BANK
+    if (m_desc not in msl and m_ref not in msl) or 'dm_sb_fits_on' in msl: return msl
+    tests = len(re.findall(r' < ' + _STABLE_ANY, msl))
     out, n = _SBTEST.subn(lambda m: '(dm_sb_fits_on || %s)' % m.group(0), msl)
     if n != tests: raise ValueError(f'storage bounds specialization: {tests - n} of {tests} length-table tests not in a recognized form')
     if not n: return msl
@@ -1074,8 +1075,46 @@ def gather_quad(off):
 # and no software register cache. Keeping dmsh_raw_find always_inline on every stage avoids Apple AGX's noinline call stack-spill frame (2.5-3.5x faster on Assassin's Creed Shadows
 # vertex shaders with 34-47 raw bases on Apple M6, while compiling 11-12% faster) and prevents M1/M2 mesh MachineOperand::setReg / noinline lockups.
 RAW_FIND = re.compile(r'\nstatic (?:inline __attribute__\(\(always_inline\)\)|__attribute__\(\(noinline\)\))\n(\w+ dmsh_raw_find\w*\()')
+GMEM_WIDE_FC = (
+    f'constant bool dm_gmem_wide [[function_constant({abi.GMEM_WIDE_FC})]];\n'
+    'constant bool dm_gmem_wide_live = is_function_constant_defined(dm_gmem_wide) && dm_gmem_wide;\n'
+)
+_GMEM_WIDE_IF = re.compile(r'(?m)^([ \t]+)if \(!(_\d+)\)\n\1\{\n')
+def _gmem_wide_gate(msl):
+    """Gate every unified gmem_map helper's cold >1 TiB 4-level radix branch behind dm_gmem_wide_live.
+    When dm_gmem_wide is false or undefined (100% of <= 1 TiB games), Metal/LLVM dead-strips the 4-level radix walk
+    and 6-load entry fetch at pipeline compile time (shrinking Ocarina of Time's foliage mesh shader eed1add7c89f5d34
+    from 429 KB to 229 KB, -27% below main's 316 KB); when true, full 48-bit VA (0..256 TiB) lookup stays active."""
+    if '= dmsh_raw_find(' not in msl or 'dm_gmem_wide_live' in msl:
+        return msl
+    reps = []
+    for m in _GMEM_WIDE_IF.finditer(msl):
+        ind, var = m.group(1), m.group(2)
+        end_if = block_end(msl, m.end() - 2)
+        em = re.match(r'\}\n' + re.escape(ind) + r'else\n' + re.escape(ind) + r'\{\n', msl[end_if:])
+        if not em:
+            continue
+        else_start = end_if + em.end() - 2
+        else_end = block_end(msl, else_start)
+        if '= dmsh_raw_find(' not in msl[else_start:else_end]:
+            continue
+        win_start = max(0, m.start() - 600)
+        decl = re.search(rf'(?m)^({re.escape(ind)}bool {var} = )([^;\n]+)(;)$', msl[win_start:m.start()])
+        if decl:
+            reps.append((win_start + decl.start(), win_start + decl.end(), f'{decl.group(1)}dm_gmem_wide_live && ({decl.group(2)}){decl.group(3)}'))
+    if not reps:
+        return msl
+    out, pos = [], 0
+    for s, e, rep in reps:
+        out.append(msl[pos:s]); out.append(rep); pos = e
+    out.append(msl[pos:])
+    res = ''.join(out)
+    return res.replace('using namespace metal;\n', 'using namespace metal;\n' + GMEM_WIDE_FC, 1)
+
 def raw_noinline(msl, stage='cs'):
-    return RAW_FIND.sub(lambda m: '\nstatic inline __attribute__((always_inline))\n' + m.group(1), msl) if 'dmsh_raw_find' in msl else msl
+    if 'dmsh_raw_find' not in msl: return msl
+    msl = RAW_FIND.sub(lambda m: '\nstatic inline __attribute__((always_inline))\n' + m.group(1), msl)
+    return _gmem_wide_gate(msl)
 
 # Workaround for Apple's M1/M2 (G13/G14) Metal backend (#3524): a two-entry raw global memory helper that reads and writes its 10 or 12 caller-owned cache words
 # directly through thread uint& parameters renders wrong addresses once inlined on G13/G14 (Ocarina of Time's flat distant trees ac2f3feb11427426 / f85bb2e8d78b864c
