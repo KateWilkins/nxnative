@@ -13690,9 +13690,9 @@ static id<MTLTexture> stereo_depth_snapshot(id<MTLTexture> dsrc, uint64_t *out_e
     if (rec_on() && g_rb_started) {   // a block of the encode thread's queue, behind the frame's recorded passes and HUD pre/post copies (as snap_take)
         if (on_sub_thread()) rec_publish();
         rec_blk *b = rec_own_begin();
-        rec_t *r = rec_own_put(b, RO_COMMIT_REAL, 2); r->a[0] = 0; r->a[1] = rec_obj(cb); r->a[2] = (uintptr_t)"encode thread (stereo depth snapshot)";
-        r = rec_own_put(b, RO_SIGNAL, 1); r->a[0] = rec_obj(g_sdepth_ev); r->a[1] = v;
-        r = rec_own_put(b, RO_NOTE, 0); r->a[0] = (uint64_t)(uintptr_t)&g_sdepth_cmt; r->a[1] = v;
+        uint64_t *q = rec_own_putn(b, RO_COMMIT_REAL, 2, 3); q[0] = 0; q[1] = rec_obj(cb); q[2] = (uintptr_t)"encode thread (stereo depth snapshot)";
+        q = rec_own_putn(b, RO_SIGNAL, 1, 2); q[0] = rec_obj(g_sdepth_ev); q[1] = v;
+        q = rec_own_putn(b, RO_NOTE, 0, 2); q[0] = (uint64_t)(uintptr_t)&g_sdepth_cmt; q[1] = v;
         rec_own_push(b);
     } else {
         os_unfair_lock_lock(&g_res_commit_mu);
