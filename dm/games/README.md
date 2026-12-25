@@ -245,6 +245,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Dungeons 4 - Nintendo Switch™ Edition](0100F7901971C000/README.md) | `0100F7901971C000` | v1.11 (Mac opening verified) | 17.5.8 | Unity 2022.3.31f1 IL2CPP, FMOD | NVN | [60 fps target](0100F7901971C000/README.md#frame-rate) |
 | [Dungeons of Dreadrock - The Dead King's Secret](0100DC601B96E000/README.md) | `0100DC601B96E000` | 1.07 (Mac opening verified) | 22.2.10 | Unity 6000.3.24f1 IL2CPP, FMOD | NVN | — |
 | [DUSK](01007740160D4000/README.md) | `01007740160D4000` | 1.02 (Mac opening verified) | 10.4.1 | Unity 2020.2.0f1 IL2CPP, FMOD | NVN | — |
+| [DYNASTY WARRIORS: ORIGINS](0400617024E42000/README.md) | `0400617024E42000` | 1.0.6 (Switch 2, Mac opening verified) | 20.5.14 (Ounce) | Koei Tecmo's Katana Engine / KTGL, DLSS, NintendoSDK_movie | NVN2 | 60 fps target, 120 fps option |
 | [EA SPORTS FC 25](010054E01D878000/README.md) | `010054E01D878000` | 1.7e.e73a (Mac match tested) | 17.5.0 | Frostbite (its NVN renderer in an NRO) | NVN | [60 fps target](010054E01D878000/README.md#frame-rate) |
 | [EA SPORTS FC 26](01004FF021942000/README.md) | `01004FF021942000` | 1.8b.4f9e (Mac match tested) | 19.3.3 | Frostbite 2024.1.2 (its NVN renderer in an NRO) | NVN | [60 fps target](01004FF021942000/README.md#frame-rate) |
 | [EA SPORTS FC 26](0400C460219B2000/README.md) | `0400C460219B2000` | 1.8b.4f9d (Switch 2, Mac match tested) | 20.5.8 (Ounce) | Frostbite 2024.1.2 (its NVN2 renderer in an NRO) | NVN2 | [60 fps target](0400C460219B2000/README.md#frame-rate) |
@@ -309,6 +310,9 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Hades II – Nintendo Switch 2 Edition](0400A00019DE0000/README.md) | `0400A00019DE0000` | 1.0.132876 (Switch 2, Mac opening tested) | 20.5.15 (Ounce) | Supergiant Games' engine, FMOD | NVN2 | — |
 | [Hand of Fate 2](01003620068EA000/README.md) | `01003620068EA000` | 1.0.5 (Mac opening verified) | 4.5.0 | Unity 2017.4.0f1 IL2CPP, FMOD | NVN | — |
 | [Harvest Moon: Echoes of Teradea – Nintendo Switch 2 Edition](0400839022642001/README.md) | `0400839022642001` | 1.1.0 (Switch 2) | 20.5.24 (Ounce) | Unity 6000.3.7f1 IL2CPP, FMOD | NVN2 | — |
+| [Hatsune Miku: Project DIVA Mega Mix](01001CC00FA1A000/README.md) | `01001CC00FA1A000` | 1.0.6 (Mac opening verified) | 8.3.2 | Sega's Project DIVA engine, NintendoSDK_movie | NVN | — |
+| [High On Life](0100C1101EE5A000/README.md) | `0100C1101EE5A000` | 1.0.5 (Mac opening verified) | 18.3.2 | Unreal Engine 4, Wwise, Bink 2 | NVN | [60 fps target](0100C1101EE5A000/README.md#frame-rate) |
+| [High On Life 2](0400410024C4E000/README.md) | `0400410024C4E000` | 1.0.9 (Switch 2, Mac opening verified) | 20.5.17 (Ounce) | Unreal Engine 5, Wwise, Bink 2, Oodle, DLSS | NVN2 | [60 fps target](0400410024C4E000/README.md#frame-rate) |
 | [Hitman: Absolution](010037C022390000/README.md) | `010037C022390000` | 1.4_107768 (Mac prologue verified) | 22.2.0 | IO Interactive's Glacier 2 (Feral Interactive), FMOD | NVN | <!-- frame-rate-note --> [60 fps default](010037C022390000/README.md#frame-rate) |
 | [HITMAN World of Assassination – Signature Edition](04006CC0223D2000/README.md) | `04006CC0223D2000` | 1.0.12 (Switch 2, Mac offline prologue verified) | 20.5.1 (Ounce) | IO Interactive's Glacier, Wwise | NVN2 | [60 fps target](04006CC0223D2000/README.md#frame-rate) |
 | [Hogwarts Legacy](0100F7E00C70E000/README.md) | `0100F7E00C70E000` | 1.0.5 | 17.5.4 | Unreal Engine 4.27, Wwise, Bink | NVN | [60 fps target](0100F7E00C70E000/README.md#frame-rate) |
@@ -530,6 +534,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Professor Layton and the New World of Steam](01007E301AA90000/README.md) | `01007E301AA90000` | 1.0.1 (Mac opening verified) | 21.4.2 | Unreal Engine 5, CRIWARE | NVN | [60 fps target](01007E301AA90000/README.md#frame-rate) |
 | [Quake](0100BA5012E54000/README.md) | `0100BA5012E54000` | 1.9 (Mac opening verified) | 20.5.28 | KEX Engine | NVN | — |
 | [R-Type Tactics I • II Cosmos](01003A8019D74000/README.md) | `01003A8019D74000` | 1.0.11 (Mac opening verified) | 20.5.17 | Unreal Engine 5.6.1 | NVN | — |
+| [RAIDOU Remastered: The Mystery of the Soulless Army](01002D601ADBA000/README.md) | `01002D601ADBA000` | 1.10 (Mac opening verified) | 18.3.2 | Unity 2022.3.47f1 IL2CPP, CRIWARE, FMOD | NVN | — |
 | [RAIDOU Remastered: The Mystery of the Soulless Army](04003FB022F4E000/README.md) | `04003FB022F4E000` | 1.11 (Switch 2, Mac opening verified) | 19.3.7 (Ounce) | Unity 6000.0.28f1 IL2CPP, CRIWARE, FMOD | NVN2 | — |
 | [Raging Loop](010020400E1C2000/README.md) | `010020400E1C2000` | 1.0.0 (base) | 7.3.2 | Unity 2018.3.10f1 IL2CPP | NVN | — |
 | [Rayman Legends: Definitive Edition](01005FF002E2A000/README.md) | `01005FF002E2A000` | 1.2 | 1.3.1 | Ubisoft's UbiArt Framework | NVN | — |
@@ -600,6 +605,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Sonic Mania](01009AA000FAA000/README.md) | `01009AA000FAA000` | 1.04 (Mac opening verified) | 4.5.0 | Retro Engine v5 | NVN | — |
 | [SONIC PICO PARK](0100A1A029580000/README.md) | `0100A1A029580000` | 1.0.1a (Mac opening verified) | 22.2.8 | Unity 6.3 IL2CPP, FMOD | NVN | — |
 | [Sonic Racing: CrossWorlds](01006E001823C000/README.md) | `01006E001823C000` | 1.41 | 18.3.1 | Unreal Engine 5, CRIWARE | NVN | <!-- frame-rate-note --> [60 fps patch (one-player races)](01006E001823C000/README.md#frame-rate) |
+| [Sonic Racing: CrossWorlds Nintendo Switch 2 Edition](04006E001823C001/README.md) | `04006E001823C001` | 2.01 (Switch 2, Mac opening and E-Stadium verified) | 19.3.14 (Ounce) | Unreal Engine 5, CRIWARE | NVN2 | — |
 | [Sonic Superstars](01008F701C074000/README.md) | `01008F701C074000` | 1.1.8 | 16.2.0 | Unity 2021.3.25f1 IL2CPP, CRIWARE, FMOD | NVN | — |
 | [SONIC X SHADOW GENERATIONS](01005EA01C0FC000/README.md) | `01005EA01C0FC000` | v131072 (Shadow 1.10, Sonic 1.01) | 17.5.3 | Hedgehog Engine 2 / Hedgehog Engine, CRIWARE | NVN | [60 fps target](01005EA01C0FC000/README.md#frame-rate), <!-- frame-rate-note --> [60 fps mode in Sonic](01005EA01C0FC001/README.md#frame-rate) |
 | [South Park: The Fractured But Whole](01008F2005154000/README.md) | `01008F2005154000` | 1.05 | 3.5.1 | Ubisoft Snowdrop | NVN | [60 fps target](01008F2005154000/README.md#frame-rate) |
@@ -726,6 +732,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Trails in the Sky 1st Chapter](01002C9022770000/README.md) | `01002C9022770000` | 1.0.6 | 19.3.13 | Nihon Falcom's SORA engine | NVN | — |
 | [Trails in the Sky 1st Chapter, Asian release](01001E9023920000/README.md) | `01001E9023920000` | 1.0.6.1 | 19.3.13 | Nihon Falcom's SORA engine | NVN | — |
 | [Trails in the Sky 2nd Chapter](01007A2027548000/README.md) | `01007A2027548000` | 1.0.4 | 21.4.4 | Nihon Falcom's engine | NVN | — |
+| [Transistor](0100BE500BEA2000/README.md) | `0100BE500BEA2000` | 1.0.2 (Mac opening verified) | 4.5.0 | Supergiant Games' engine on MonoGame, FMOD, Bink 2 | NVN | — |
 | [Travis Strikes Again: No More Heroes](010011600C946000/README.md) | `010011600C946000` | 1.2.1 (Mac opening verified) | 5.3.0 | Unreal Engine 4.20, NintendoSDK_movie | NVN | — |
 | [TRIANGLE STRATEGY](0100CC80140F8000/README.md) | `0100CC80140F8000` | 1.1.1 | 12.3.2 | Unreal Engine 4.27 | NVN | [60 fps target](0100CC80140F8000/README.md#frame-rate) |
 | [TSUKIHIME A piece of blue glass moon](010057A01E4D4000/README.md) | `010057A01E4D4000` | 1.0.2 | 17.5.4 | its own (not named) | NVN | — |
