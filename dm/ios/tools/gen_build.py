@@ -7,8 +7,8 @@
 # Usage: gen_build.py <dm/host dir> <Gen dir>   (DM_GEN_SDK=iphoneos|xros|macosx, default iphoneos)
 import os, shlex, subprocess, sys
 host, gen = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
-# Generate all host headers (game_profile.h, arm32_bridges_gen.h, and the host's shaders compiled for the app SDK: MSL_SDK from DM_GEN_SDK, default iphoneos, gen/msl-<sdk>, dm/gfx/tools/host_msl.py)
-# for real first (make -n below only prints; GAME comes from the environment). The compile command is then that SDK's one: its -I names that SDK's shader header. visionOS sets DM_GEN_SDK=xros.
+# Generate all host headers (arm32_bridges_gen.h and the host's shaders compiled for the app SDK: MSL_SDK from DM_GEN_SDK, default iphoneos, gen/msl-<sdk>, dm/gfx/tools/host_msl.py)
+# for real first (make -n below only prints). The compile command is then that SDK's one: its -I names that SDK's shader header. visionOS sets DM_GEN_SDK=xros.
 sdk_name = os.environ.get('DM_GEN_SDK', 'iphoneos')
 if sdk_name not in ('iphoneos', 'xros', 'macosx'): sys.exit(f'gen_build: DM_GEN_SDK must be iphoneos, xros or macosx: {sdk_name}')
 msl = f'MSL_SDK={sdk_name}'
