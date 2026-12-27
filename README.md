@@ -84,16 +84,19 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Resident Evil 7 Biohazard Gold Edition](dm/games/0400101024F7A000/README.md)
 - [Resident Evil Requiem](dm/games/0400A58024718000/README.md)
 - [Resident Evil Village Gold Edition](dm/games/0400B78024F7E000/README.md)
+- [SnowRunner](dm/games/0400B3E026C64000/README.md) — title, main menu and opening Michigan scene tested with the Mac development build
 - [Sonic Racing: CrossWorlds Nintendo Switch 2 Edition](dm/games/04006E001823C001/README.md) — opening, 3D hub and E-Stadium Grand Prix race tested with the Mac development build
 - [Splatoon Raiders](dm/games/0400380020056000/README.md)
 - [Star Fox](dm/games/0400E88025B1A000/README.md)
 - [Star Wars Outlaws](dm/games/0400FED0215A4000/README.md)
 - [Starsand Island](dm/games/0400C3F0272EE000/README.md)
 - [Stellar Blade Complete Edition](dm/games/0400341027E14000/README.md)
+- [STREET FIGHTER 6](dm/games/040078001CCF6000/README.md) — title, Fighting Ground, and 3D Character Select / Versus entry tested with the Mac development build
 - [Super Mario Bros. Wonder – Nintendo Switch 2 Edition + Meetup in Bellabel Park](dm/games/040015100B514001/README.md)
 - [Super Mario Galaxy 2 – Nintendo Switch 2 Edition](dm/games/0400FD8022DAA000/README.md)
 - [Super Mario Odyssey](dm/games/0400000000010000/README.md)
 - [Super Mario Party Jamboree – Nintendo Switch 2 Edition + Jamboree TV](dm/games/0400965017338001/README.md)
+- [Super Meat Boy 3D](dm/games/040062C02722A000/README.md) — title, World 1 overworld and Level 1 gameplay tested with the Mac development build
 - [The Adventures of Elliot: The Millennium Tales](dm/games/0400B6302227E000/README.md)
 - [The Elder Scrolls IV: Oblivion Remastered](dm/games/0400A71024D16000/README.md)
 - [The Elder Scrolls V: Skyrim Anniversary Edition](dm/games/04008C6024BB4000/README.md)

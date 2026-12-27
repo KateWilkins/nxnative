@@ -1313,15 +1313,21 @@ NVN(nvnTextureGetTextureAddress, NVNtextureAddress, const NVNtexture *t) {
     }
     return o->pool ? (NVNtextureAddress)(o->pool->mem + o->off) : 0;
 }
-// The size of a texture's ZCull save area (SaveZCullData / RestoreZCullData). The host does no ZCull and never touches the area, but games allocate it from their own pools, and NVN
-// does not report 0. Cuphead (Unity 2017.4) allocates one per depth target (main+0x1948060) from its pool allocator, which gives a zero-size request the offset of a live block; its
-// map of allocations then loses that block (the zero-size one's size overwrites it, and freeing the zero-size one deletes it), and the block's own free later pushes a garbage-sized
-// range onto the free list (main+0x1945b10). Buffers allocated after that overlap live ones: copies read staging bytes other copies had overwritten, and sprites broke into slivers,
-// went missing, or flickered every fourth frame (the upload ring's period). The hardware's formula is not known; this one grows with the texture: 8 bytes per 32x32 tile and layer,
-// at least 256
+// The size of a texture's ZCull save area (SaveZCullData / RestoreZCullData). The host does no ZCull and never touches the area, but games allocate it from their own pools.
+// Matches NVN's non-adaptive ZCull calculation (Switch 1 SDK 17.5.9 sdk+0x468fa0 / 0x49a010, Switch 2 SDK 21 sdk+0x5ec120) with Tegra X1 GM20B parameters
+// (width_align=32, height_align=32, pixel_squares_by_aliquots=1024, region_byte_multiplier=32, region_header_size=32, subregion_header_size=192):
+//   aliquots = ceil(align32(w) * align32(h) / 1024) * layers = ceil(w / 32) * ceil(h / 32) * layers
+//   size     = aliquots * 32 + 224   (0 for non-depth/stencil formats; STENCIL8 requires NVN_TEXTURE_FLAGS_ZCULL_SUPPORT_STENCIL)
+// Cuphead (Unity 2017.4) broke when this returned 0 (its pool allocator gave a zero-size block the offset of a live block). SULFUR (Unity, SDK 22.2.13) broke when the
+// previous 8-byte/tile placeholder returned 0x4000 for 1920x1080 instead of 0xffe0: Unity sized its swapchain pool to 4 * 0x870000 + align_4k(zcull) = 0x21c4000, then
+// allocated depth (+0), ZCull (+0x870000..0x874000), and three 64 KiB-aligned compressible color targets (+0x880000, +0x10f0000, third overflows -> offset -1). With 0xffe0
+// Unity sizes the pool to 0x21d0000 and all three color targets fit exactly.
 static size_t zcull_size(const nvn_texdesc *d) {
-    uint64_t tiles = (uint64_t)((d->width + 31) / 32) * ((d->height + 31) / 32) * (d->depth ? d->depth : 1);
-    return tiles ? (size_t)((tiles * 8 + 0xff) & ~0xffull) : 0x100;
+    int has_depth = d->format >= NVN_FORMAT_DEPTH16 && d->format <= NVN_FORMAT_DEPTH32F_STENCIL8;
+    int has_stencil = d->format == NVN_FORMAT_STENCIL8 && (d->flags & NVN_TEXTURE_FLAGS_ZCULL_SUPPORT_STENCIL);
+    if (!has_depth && !has_stencil) return 0;
+    uint64_t aliquots = (((uint64_t)d->width + 31) / 32) * (((uint64_t)d->height + 31) / 32) * (d->depth ? d->depth : 1);
+    return (size_t)(aliquots * 32 + 32 + 192);
 }
 NVN(nvnTextureGetZCullStorageSize, size_t, const NVNtexture *t) { return zcull_size(&CTX(t)->d); }
 static unsigned tex_swz(const tex_t *t) { return t->set_swz ? t->swz : 2u | 3u << 3 | 4u << 6 | 5u << 9; }   // the channel mapping: identity R G B A when TextureBuilderSetSwizzle was not called
@@ -4097,8 +4103,10 @@ static void fstep_tick(const win_t *o, int c) {
     uint64_t span = prev && st > prev ? st - prev : 0, raw = span;
     int settled = prev && (f_at != seen_focus || s_at != seen_settle);
     seen_focus = f_at; seen_settle = s_at;
+    // This present as Metal and g_hold_ring number it: the screen state kept from frame to frame outlives the window, whose own count (o->presents) starts over when the game makes it again
+    const uint64_t pres = g_frame + 1;
     static uint64_t screen_since = 1;
-    if (settled) screen_since = o->presents;
+    if (settled) screen_since = pres;
     uint8_t *state = dm_fps_state;
     int fixed = state ? (int)__atomic_load_n((uint32_t *)(state + 0x24), __ATOMIC_RELAXED) : 0;
     span = nvn_fstep_drain_cut(span, (uint64_t)((g_fs.k ? g_fs.k : fstep_hz() / c) * v), fs_drain, drain_before, &pw);
@@ -4124,8 +4132,8 @@ static void fstep_tick(const win_t *o, int c) {
     // 18.9 ms frames at hold 1 missed one refresh in 7, never three in a row, and ran at a jittering 53 fps with a payback every few frames instead of a steady 30.
     // Intervals at or before the hold-change present (pn <= g_fscr.k_at, including the straddling P − 1 → P interval) belong to the previous hold and count as on time until
     // P → P + 1 reaches the screen (nvn_fstep_screen_verdict), preventing immediate 2 → 3 / 4 → 6 cascades from pre-step late frames.
-    if (mtl_snap_on() && mtl_link_active() && !mtl_link_stalled() && !mtl_link_screen_slow(c) && o->presents > 9) {   // (frames the stall fallback or a slower screen drops say nothing about the game: judged by cost then)
-        uint64_t pn = o->presents - 8; int k = g_fs.k ? g_fs.k : kmin;
+    if (mtl_snap_on() && mtl_link_active() && !mtl_link_stalled() && !mtl_link_screen_slow(c) && pres > 9) {   // (frames the stall fallback or a slower screen drops say nothing about the game: judged by cost then)
+        uint64_t pn = pres - 8; int k = g_fs.k ? g_fs.k : kmin;
         double current, previous;
         mtl_frame_pacing_times(pn, screen_since, &current, &previous);
         g_fs.screen = nvn_fstep_screen_verdict(&g_fscr, pn, current, previous, pres_expect_ms(pn), shown > k + FSTEP_LATE * kv);
@@ -4140,7 +4148,7 @@ static void fstep_tick(const win_t *o, int c) {
     g_fs.gpu_on = gpu_on; g_fs.gpu = gpu;   // an idle GPU's late frames do not step up; a hold the GPU does not explain is probed (nvn_fstep.h)
     g_fs.gpu_to = gto;
     int n = nvn_fstep_next(&g_fs, shown, cost, kmin, kmax, fixed, cslow ? FSTEP_SLOW_FAST : gslow);
-    nvn_fstep_screen_note_hold(&g_fscr, g_fs.k, o->presents);
+    nvn_fstep_screen_note_hold(&g_fscr, g_fs.k, pres);
     if (state) __atomic_store_n((uint32_t *)(state + 0x20), (uint32_t)n, __ATOMIC_RELAXED);
     atomic_store(&g_fs_k, g_fs.k);
     int fine = g_fs.fine && c == 30 && !fps_high(), fine0 = atomic_exchange(&g_fs_fine, fine);   // only a 30 fps cap's link runs slower than the vsyncs
@@ -4525,12 +4533,14 @@ _Static_assert(sizeof(map_req) == 0x28, "NVNmappingRequest");
 enum { VPT_LEAF = 512 };   // a page-table leaf covers 2 MB
 typedef struct { const uint8_t *phys; uint64_t gen; uint32_t live, shadow; uint64_t wst; } vpte;   // live: may still be under a live GPU buffer (vunmap_defer); shadow: per-run copy in reservation (vshadow_map); wst: last copy-change stamp
 struct vshadow { uint64_t voff, size; const uint8_t *src; const void *span; uint8_t *alias_base, *alias; uint64_t alias_len, stamp; uint8_t **snap; uint32_t np, snap_n; uint64_t snap_fence, snap_sub, map_done, map_active; uint8_t untracked, map_check; };   // misaligned physical mapping kept as a per-run copy; span: cached dirty-tracker range for src; alias: host RW vm_remap of physical pages (0 SIGSEGV writebacks); snap: lazy per-host-page snapshot allocated only while GPU-written, reclaimed once idle behind g_done; map_check: recheck src on submit thread when mapped while GPU work was active
-struct vpool { const pool_t *pool; uint8_t *base; uint64_t len, size, top, page_top; int nrun, taken, alias_reg; struct vrun { uint64_t lo, hi; } *run; vpte **pt; struct vlog_ent *log; _Atomic uint64_t nlog; struct vshadow *sh; size_t nsh, csh; };   // top: highest registered run end; page_top includes mappings kept only in the guest page table
+struct vmap { uint64_t voff, vend, phys; };   // sorted, non-overlapping, coalesced virtual -> physical backing intervals in a sparse pool (maintained alongside pt under g_vp_mu)
+struct vpool { const pool_t *pool; uint8_t *base; uint64_t len, size, top, page_top; int nrun, taken, alias_reg; struct vrun { uint64_t lo, hi; } *run; vpte **pt; struct vmap *maps; size_t nmaps, cmaps; struct vlog_ent *log; _Atomic uint64_t nlog; struct vshadow *sh; size_t nsh, csh; };   // top: highest registered run end; page_top includes mappings kept only in the guest page table
 struct vlog_ent { uint64_t off, len; };   // a mapping request: the pool's change log (nvn_sparse_log_read), kept once a placement sparse texture asks for it
 enum { VLOG_N = 4096 };
 static struct vpool **g_vp; static int g_nvp, g_cvp, g_nvp_oversized;   // the pools with a range of their own, sorted by base, under g_vp_mu
 static _Atomic int g_nvp_count;   // mirror of g_nvp for lockless fast-path checks when no sparse virtual pools exist
 static _Atomic uint64_t g_vp_bbox_seq, g_vp_min_lo = UINT64_MAX, g_vp_max_hi = 0;   // seqlock-protected bounding box over all live g_vp reservations
+static _Atomic uint64_t g_vp_overlap_gen = 1;
 static void vpool_bbox_update_locked(void) {   // caller holds g_vp_mu
     uint64_t lo = UINT64_MAX, hi = 0;
     for (int i = 0; i < g_nvp; i++) {
@@ -4648,6 +4658,7 @@ static uint8_t *vpool_reserve(pool_t *o) {   // → the reserved range, or NULL
     g_vp[ins] = v; g_nvp++; o->vp = v;
     if (v->size > v->len) g_nvp_oversized++;
     vpool_bbox_update_locked();
+    atomic_fetch_add_explicit(&g_vp_overlap_gen, 1, memory_order_release);
     atomic_store_explicit(&g_nvp_count, g_nvp, memory_order_release);
     o->vmode = o->size > DM_GAME_APP_POOL ? 2 : 0;
     os_unfair_lock_unlock(&g_vp_mu);
@@ -4677,10 +4688,11 @@ static void vpool_drop(pool_t *o) {   // caller holds g_vp_mu
     }
     if (v->size > v->len && g_nvp_oversized > 0) g_nvp_oversized--;
     vpool_bbox_update_locked();
+    atomic_fetch_add_explicit(&g_vp_overlap_gen, 1, memory_order_release);
     atomic_store_explicit(&g_nvp_count, g_nvp, memory_order_release);
     for (size_t k = 0; k < v->nsh; k++) { atomic_fetch_sub(&g_sh_bytes, v->sh[k].size); vshadow_free(&v->sh[k]); }
     if (v->nsh) atomic_fetch_add_explicit(&g_sh_snap_gen, 1, memory_order_release);
-    free(v->pt); free(v->log); free(v->run); free(v->sh); free(v); o->vp = NULL;
+    free(v->pt); free(v->maps); free(v->log); free(v->run); free(v->sh); free(v); o->vp = NULL;
 }
 static void vunmap_run(int all); static int g_nvun;   // the deferred unmaps (below)
 // Pool finalize: the reservation goes (munmap) with its runs' buffers. The GPU finishes the work submitted so far first: the buffers' deferred release keeps them alive for that
@@ -4786,9 +4798,50 @@ int nvn_vpool_unmapped(uint64_t a) {
     }
     os_unfair_lock_unlock(&g_vp_mu); return r;
 }
+static size_t vmap_first(const struct vpool *v, uint64_t off) {   // first interval with vend > off
+    size_t lo = 0, hi = v->nmaps;
+    while (lo < hi) { size_t mid = lo + ((hi - lo) >> 1); if (v->maps[mid].vend <= off) lo = mid + 1; else hi = mid; }
+    return lo;
+}
+static void vmap_set(struct vpool *v, uint64_t lo, uint64_t size, const uint8_t *phys) {   // caller holds g_vp_mu
+    if (!size) return;
+    uint64_t hi = lo + size;
+    size_t first = vmap_first(v, lo), end = first;
+    while (end < v->nmaps && v->maps[end].voff < hi) end++;
+    if (!phys && first == end) return;
+    struct vmap ins[3]; int nins = 0;
+    if (first < end && v->maps[first].voff < lo)
+        ins[nins++] = (struct vmap){v->maps[first].voff, lo, v->maps[first].phys};
+    if (phys) {
+        uint64_t p = (uint64_t)(uintptr_t)phys;
+        if (nins && ins[nins - 1].vend == lo && ins[nins - 1].phys + (ins[nins - 1].vend - ins[nins - 1].voff) == p)
+            ins[nins - 1].vend = hi;
+        else ins[nins++] = (struct vmap){lo, hi, p};
+    }
+    if (first < end && v->maps[end - 1].vend > hi) {
+        uint64_t rp = v->maps[end - 1].phys + (hi - v->maps[end - 1].voff);
+        if (nins && ins[nins - 1].vend == hi && ins[nins - 1].phys + (ins[nins - 1].vend - ins[nins - 1].voff) == rp)
+            ins[nins - 1].vend = v->maps[end - 1].vend;
+        else ins[nins++] = (struct vmap){hi, v->maps[end - 1].vend, rp};
+    }
+    if (first > 0 && nins && v->maps[first - 1].vend == ins[0].voff && v->maps[first - 1].phys + (v->maps[first - 1].vend - v->maps[first - 1].voff) == ins[0].phys) {
+        ins[0].voff = v->maps[first - 1].voff; ins[0].phys = v->maps[first - 1].phys; first--;
+    }
+    if (end < v->nmaps && nins && ins[nins - 1].vend == v->maps[end].voff && ins[nins - 1].phys + (ins[nins - 1].vend - ins[nins - 1].voff) == v->maps[end].phys) {
+        ins[nins - 1].vend = v->maps[end].vend; end++;
+    }
+    size_t old_n = end - first, new_n = v->nmaps - old_n + (size_t)nins;
+    if (new_n > v->cmaps) v->maps = grow_pool_table(v->maps, &v->cmaps, sizeof *v->maps, 64, "sparse pool map table");
+    if ((size_t)nins != old_n && end < v->nmaps)
+        memmove(v->maps + first + (size_t)nins, v->maps + end, (v->nmaps - end) * sizeof *v->maps);
+    for (int k = 0; k < nins; k++) v->maps[first + (size_t)k] = ins[k];
+    v->nmaps = new_n;
+}
 static void vpt_set(struct vpool *v, uint64_t voff, uint64_t size, const uint8_t *phys) {
     if (phys) vpool_note_backing((uint64_t)(uintptr_t)phys, (uint64_t)(uintptr_t)phys + size);
+    vmap_set(v, voff, size, phys);
     uint64_t gen = atomic_fetch_add(&g_vp_gen, 1) + 1;
+    atomic_fetch_add_explicit(&g_vp_overlap_gen, 1, memory_order_release);
     if (phys && voff + size > v->page_top) v->page_top = voff + size;
     g_vnote[gen % VNOTE_N].gen = gen; g_vnote[gen % VNOTE_N].lo = (uint64_t)(uintptr_t)v->base + voff; g_vnote[gen % VNOTE_N].hi = (uint64_t)(uintptr_t)v->base + voff + size;
     if (v->log) { v->log[atomic_load_explicit(&v->nlog, memory_order_relaxed) % VLOG_N] = (struct vlog_ent){voff, size}; atomic_fetch_add_explicit(&v->nlog, 1, memory_order_release); }
@@ -4861,6 +4914,7 @@ static void vshadow_snap_drop(struct vshadow *e, uint64_t pg) {   // caller hold
     free(e->snap); e->snap = NULL; e->snap_n = 0; e->snap_fence = 0; e->snap_sub = 0;
     atomic_fetch_sub_explicit(&g_sh_snap_bytes, bytes, memory_order_relaxed);
     atomic_fetch_add_explicit(&g_sh_snap_gen, 1, memory_order_release);
+    atomic_fetch_add_explicit(&g_vp_overlap_gen, 1, memory_order_release);
 }
 static void vshadow_free(struct vshadow *e) {
     if (e->untracked) { atomic_fetch_sub(&g_sh_untracked, 1); e->untracked = 0; }
@@ -4913,6 +4967,7 @@ static void vshadow_add(struct vpool *v, struct vshadow entry) {
     memmove(v->sh + at + 1, v->sh + at, (v->nsh - at) * sizeof *v->sh);
     v->sh[at] = entry;
     v->nsh++;
+    atomic_fetch_add_explicit(&g_vp_overlap_gen, 1, memory_order_release);
 }
 static void vshadow_cut(struct vpool *v, uint64_t lo, uint64_t hi) {   // drop or trim shadow entries overlapping [lo, hi)
     if (lo >= hi) return;
@@ -4942,6 +4997,7 @@ static void vshadow_cut(struct vpool *v, uint64_t lo, uint64_t hi) {   // drop o
     v->nsh = v->nsh - (end - first) + np;
     atomic_fetch_sub(&g_sh_bytes, removed - left.size - right.size);
     atomic_fetch_add_explicit(&g_sh_snap_gen, 1, memory_order_release);
+    atomic_fetch_add_explicit(&g_vp_overlap_gen, 1, memory_order_release);
 }
 static void vshadow_drop_phys(const uint8_t *mem, uint64_t size) {   // physical pool Finalize: release any shadow entries still pointing into [mem, mem + size)
     if (!atomic_load_explicit(&g_sh_bytes, memory_order_relaxed) || !size) return;
@@ -4958,7 +5014,10 @@ static void vshadow_drop_phys(const uint8_t *mem, uint64_t size) {   // physical
         }
         v->nsh = kept;
     }
-    if (dropped) atomic_fetch_add_explicit(&g_sh_snap_gen, 1, memory_order_release);
+    if (dropped) {
+        atomic_fetch_add_explicit(&g_sh_snap_gen, 1, memory_order_release);
+        atomic_fetch_add_explicit(&g_vp_overlap_gen, 1, memory_order_release);
+    }
     os_unfair_lock_unlock(&g_vp_mu);
 }
 static _Atomic uint64_t g_sh_sync, g_sh_wb;
@@ -6018,21 +6077,95 @@ uint64_t nvn_sparse_backing_span(uint64_t addr, uint64_t size) {
         uint64_t base = (uint64_t)(uintptr_t)v->base;
         result = 0;
         if (addr >= base && addr - base < v->size && size <= v->size - (addr - base)) {
-            uint64_t off = addr - base, first = off & ~0xfffull;
-            const vpte *p = vpt_get(v, first);
-            if (p && p->phys && !p->shadow) {
-                uint64_t phys = (uint64_t)(uintptr_t)p->phys;
-                uint64_t page;
-                for (page = first + 0x1000; page < off + size; page += 0x1000) {
-                    const vpte *q = vpt_get(v, page);
-                    if (!q || q->shadow || (uint64_t)(uintptr_t)q->phys != phys + (page - first)) break;
-                }
-                if (page >= off + size) result = phys + (off - first);
+            uint64_t lo = addr - base, hi = lo + size;
+            size_t sh = vshadow_first(v, lo);
+            if (!(sh < v->nsh && v->sh[sh].voff < hi)) {
+                size_t mi = vmap_first(v, lo);
+                if (mi < v->nmaps && v->maps[mi].voff <= lo && v->maps[mi].vend >= hi)
+                    result = v->maps[mi].phys + (lo - v->maps[mi].voff);
             }
         }
     }
     os_unfair_lock_unlock(&g_vp_mu);
     return result;
+}
+typedef struct { uint64_t lo, hi; } vphys_run;
+// Collect physical backing runs for [addr, addr + size) under g_vp_mu using v->maps[].
+// Returns 0..max_out for exact runs (0 = unmapped virtual range), or -1 if shadow-mapped,
+// exceeding max_out disjoint runs, or crossing a virtual-pool boundary (conservative overlap).
+static int vpool_collect_phys_locked(uint64_t addr, uint64_t size, vphys_run *out, int max_out, uint64_t *bb_lo, uint64_t *bb_hi) {
+    int i = vpool_first_ending_after(addr);
+    if (i >= g_nvp || (uint64_t)(uintptr_t)g_vp[i]->base >= addr + size) {
+        out[0] = (vphys_run){addr, addr + size};
+        *bb_lo = addr; *bb_hi = addr + size;
+        return 1;
+    }
+    const struct vpool *v = g_vp[i];
+    uint64_t base = (uint64_t)(uintptr_t)v->base;
+    if (addr < base || addr - base > v->size || size > v->size - (addr - base)) return -1;
+    uint64_t lo = addr - base, hi = lo + size;
+    size_t sh = vshadow_first(v, lo);
+    if (sh < v->nsh && v->sh[sh].voff < hi) return -1;
+    int n = 0; uint64_t blo = UINT64_MAX, bhi = 0;
+    for (size_t mi = vmap_first(v, lo); mi < v->nmaps && v->maps[mi].voff < hi; mi++) {
+        uint64_t clo = v->maps[mi].voff < lo ? lo : v->maps[mi].voff;
+        uint64_t chi = v->maps[mi].vend > hi ? hi : v->maps[mi].vend;
+        uint64_t rlo = v->maps[mi].phys + (clo - v->maps[mi].voff);
+        uint64_t rhi = rlo + (chi - clo);
+        if (rlo < blo) blo = rlo;
+        if (rhi > bhi) bhi = rhi;
+        if (n > 0 && out[n - 1].hi == rlo) out[n - 1].hi = rhi;
+        else if (n < max_out) out[n++] = (vphys_run){rlo, rhi};
+        else return -1;
+    }
+    *bb_lo = blo; *bb_hi = bhi;
+    return n;
+}
+enum { VOV_CACHE_RUNS = 16, VOV_CACHE_N = 128 };
+typedef struct {
+    uint64_t gen, addr, size;
+    uint64_t bb_lo, bb_hi;
+    int nruns;
+    vphys_run runs[VOV_CACHE_RUNS];
+} vov_cache_ent;
+static _Thread_local vov_cache_ent g_vov_cache[VOV_CACHE_N];
+static inline size_t vov_hash(uint64_t addr, uint64_t size) {
+    return (size_t)(((addr >> 12) * 11400714819323198485ull) ^ ((size >> 12) * 0x9e3779b97f4a7c15ull)) & (VOV_CACHE_N - 1);
+}
+static inline const vov_cache_ent *vov_lookup(uint64_t addr, uint64_t size, uint64_t gen, vov_cache_ent *slot_out) {
+    vov_cache_ent *e = &g_vov_cache[vov_hash(addr, size)];
+    if (__builtin_expect(e->gen == gen && e->addr == addr && e->size == size, 1)) return e;
+    os_unfair_lock_lock(&g_vp_mu);
+    uint64_t cur = atomic_load_explicit(&g_vp_overlap_gen, memory_order_acquire);
+    int n = vpool_collect_phys_locked(addr, size, slot_out->runs, VOV_CACHE_RUNS, &slot_out->bb_lo, &slot_out->bb_hi);
+    os_unfair_lock_unlock(&g_vp_mu);
+    slot_out->gen = cur; slot_out->addr = addr; slot_out->size = size; slot_out->nruns = n;
+    *e = *slot_out;
+    return slot_out;
+}
+// Whether [a, a + na) and [b, b + nb) overlap in virtual address or physical backing memory.
+// Two disjoint virtual ranges in sparse pools only alias when they share physical backing pages.
+int nvn_sparse_ranges_overlap(uint64_t a, uint64_t na, uint64_t b, uint64_t nb) {
+    if (!na || !nb) return 0;
+    if (na > UINT64_MAX - a || nb > UINT64_MAX - b) return 1;
+    uint64_t a1 = a + na, b1 = b + nb;
+    if (a < b1 && b < a1) return 1;
+    if (!atomic_load_explicit(&g_nvp_count, memory_order_acquire)) return 0;
+    if (vpool_outside_bbox(a, a1) && vpool_outside_bbox(b, b1)) return 0;
+    uint64_t gen = atomic_load_explicit(&g_vp_overlap_gen, memory_order_acquire);
+    vov_cache_ent tmp_a, tmp_b;
+    const vov_cache_ent *ca = vov_lookup(a, na, gen, &tmp_a);
+    if (ca->nruns < 0) return 1;
+    if (!ca->nruns) return 0;
+    if (vov_hash(a, na) == vov_hash(b, nb)) { tmp_a = *ca; ca = &tmp_a; }
+    const vov_cache_ent *cb = vov_lookup(b, nb, gen, &tmp_b);
+    if (cb->nruns < 0) return 1;
+    if (!cb->nruns) return 0;
+    if (ca->bb_hi <= cb->bb_lo || cb->bb_hi <= ca->bb_lo) return 0;
+    for (int i = 0; i < ca->nruns; i++)
+        for (int j = 0; j < cb->nruns; j++)
+            if (ca->runs[i].lo < cb->runs[j].hi && cb->runs[j].lo < ca->runs[i].hi) return 1;
+    return 0;
 }
 // Textures of a sparse pool, read through its page table (see the sparse pools above): whether a pool is one, a copy of a texture's bytes (unmapped pages read as 0; → bytes not mapped),
 // whether its content may have changed since an upload (a mapping in its range newer than gen, or a physical page behind it written after the dirty-page stamp), and the write
@@ -6100,6 +6233,7 @@ uint64_t nvn_sparse_copy(const void *pool, void *dst, uint64_t a, uint64_t n) {
 // run_buffer_range gets the bytes of [a, a+n) alone, not the rest of its first and last page
 static int run_written(const uint8_t *p, uint64_t n, uint64_t stamp);
 static int run_buffer_range(const uint8_t *p, uint64_t n, uint64_t arg);
+static int run_backing_hits(const uint8_t *p, uint64_t n, uint64_t arg);
 static int vpt_walk_locked(const struct vpool *v, uint64_t a, uint64_t n, uint64_t gen, int (*fn)(const uint8_t *, uint64_t, uint64_t), uint64_t arg) {
     int r = 0;
     const uint8_t *rs = NULL, *re = NULL; uint64_t o = a - (uint64_t)(uintptr_t)v->base;
@@ -6110,7 +6244,7 @@ static int vpt_walk_locked(const struct vpool *v, uint64_t a, uint64_t n, uint64
         if (!e->phys) continue;
         if (e->shadow) { if (fn == run_written && e->wst > arg) { r = 1; break; } continue; }   // shadow copy: its own stamp, not under physical dirty protection
         uint64_t b = 0, k = 0x1000;
-        if (fn == run_buffer_range) { if (at < o) b = o - at; if (k > o + n - at) k = o + n - at; }
+        if (fn == run_buffer_range || fn == run_backing_hits) { if (at < o) b = o - at; if (k > o + n - at) k = o + n - at; }
         if (rs && e->phys + b == re) { re += k - b; continue; }
         if (rs) r = fn(rs, (uint64_t)(re - rs), arg);
         rs = e->phys + b; re = e->phys + k;
@@ -6135,7 +6269,9 @@ int nvn_sparse_backing_hits(const void *pool, uint64_t a, uint64_t n, nvn_buffer
 // writes. The caller rejects writes through virtual mappings, and a shadow
 // mapping retains the conservative wait.
 int nvn_sparse_backing_address_hits(uint64_t a, uint64_t n, nvn_buffer_range_test hits) {
-    if (!atomic_load_explicit(&g_nvp_count, memory_order_acquire)) return 0;
+    if (!n || !atomic_load_explicit(&g_nvp_count, memory_order_acquire)) return 0;
+    uint64_t hi = n > UINT64_MAX - a ? UINT64_MAX : a + n;
+    if (vpool_outside_bbox(a, hi)) return 0;
     int found = 0;
     os_unfair_lock_lock(&g_vp_mu);
     int i = vpool_first_ending_after(a);

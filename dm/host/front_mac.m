@@ -738,13 +738,16 @@ static void input_apply(front_mac_input_diff d) {
 static void input_sync(int key, int miniaturized, int modal) {
     input_apply(front_mac_input_sync(&g_in, key, miniaturized, modal));
 }
+static void focus_sync(void) {
+    dm_focus_set(front_mac_focus_state(&g_in, g_focus_keep, g_hq.phase == HQ_PROMPT, dm_focus_now()));
+}
 static void (^g_sync_hold)(void);   // main thread: syncs minimize/focus-pause hold state across window and modal changes
 static void input_modal_begin(void) {
-    hq_close();
     [NSCursor setHiddenUntilMouseMoves:NO];
     display_awake(0);
     g_text_box = 1;
     input_sync(g_win ? g_win.isKeyWindow : 0, g_win ? g_win.miniaturized : 0, 1);
+    hq_close();
     if (g_sync_hold) g_sync_hold();
 }
 static void input_modal_end(void) {
@@ -753,7 +756,7 @@ static void input_modal_end(void) {
     int minimized = g_win && g_win.miniaturized;
     display_awake(key);
     input_sync(key, minimized, 0);
-    if (!key && !minimized && !g_focus_keep) dm_focus_set(2);
+    focus_sync();
     if (g_sync_hold) g_sync_hold();
 }
 // Raw HID gamepads (pad_hid_mac.h): a player slot each, as a GameController controller, named by the device's product name. Identical pads that GameController lists
@@ -991,7 +994,7 @@ static void hq_changed(hq_phase was, hq_phase now, GCController *holder) {
     case HQ_PROMPT: {
         pads_release();   // nothing the game held stays pressed while the prompt has the controllers
         if (g_mouse_down) { g_mouse_down = 0; dm_touch_set(NULL, 0); }
-        dm_focus_set(2);
+        focus_sync();
         GCExtendedGamepad *g = holder.extendedGamepad;
         g_hq_prompt = hq_prompt_view(cv.bounds, @(g_hq_text[HQ_TEXT_TITLE]), @(g_hq_text[HQ_TEXT_NOTE]), @(g_hq_text[HQ_TEXT_QUIT]), @(g_hq_text[HQ_TEXT_CANCEL]),
                                      g.buttonA.sfSymbolsName, g.buttonB.sfSymbolsName);
@@ -1000,7 +1003,7 @@ static void hq_changed(hq_phase was, hq_phase now, GCController *holder) {
         break;
     }
     case HQ_SETTLE:
-        hq_hide_prompt(); if (g_win.isKeyWindow || g_focus_keep) dm_focus_set(1);
+        hq_hide_prompt(); focus_sync();
         LOG("front end: quit prompt closed, the game goes on");
         break;
     case HQ_IDLE:
@@ -1026,10 +1029,16 @@ static void hq_poll(void) {
     }
     busy = 0;
 }
+// The window is no longer key, is minimized, or an in-app dialog opens: what is shown closes. Runs after input_sync so that
+// the game gets back what the prompt took (its focus, and the controllers as they are now) only as far as it still has it
 static void hq_close(void) {
-    if (g_hq.phase == HQ_IDLE || g_hq.phase == HQ_QUIT) return;
-    if (g_hq.phase == HQ_PROMPT) LOG("front end: quit prompt closed, the window lost the focus");
+    hq_phase was = g_hq.phase;
+    if (was == HQ_IDLE || was == HQ_QUIT) return;
     hq_cancel(&g_hq); hq_hide_hold(); hq_hide_prompt();
+    if (was != HQ_PROMPT) return;
+    LOG("front end: quit prompt closed, the window lost the focus");
+    focus_sync();
+    if (g_in.pad_on) pads_reread();
 }
 // The controller applet's prompt (front.h front_ctrl_support, ctrl_prompt.h; GitHub issue #1640): the game asked for more players than it sees, and the game's thread waits while
 // the prompt is up over the game, as the Switch's player screen. A controller that joins meanwhile is a player at once (its first button with DM_PAD_PRESS_TO_JOIN, its
@@ -2717,9 +2726,9 @@ void front_run(void (*guest)(void)) {
         [nc addObserverForName:NSWindowDidExitFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; atomic_store(&g_fs_exiting, 0); g_fullscreen = 0; screen_refresh(win.screen); [v fitDrawable]; layer_opaque_sync(win.screen, 0); screen_match_apply(); win.level = v.keepOnTop ? NSFloatingWindowLevel : NSNormalWindowLevel; if (g_cheats_panel) [g_cheats_panel syncWindowLevel]; dm_fstep_settle(); }];
         [nc addObserverForName:NSWindowDidResignKeyNotification object:win queue:nil usingBlock:^(NSNotification *n) {
             (void)n;
-            hq_close(); [NSCursor setHiddenUntilMouseMoves:NO]; display_awake(0);
-            input_sync(0, win.miniaturized, g_text_box);
-            if (!win.miniaturized && !g_text_box && !g_focus_keep) dm_focus_set(2);
+            [NSCursor setHiddenUntilMouseMoves:NO]; display_awake(0);
+            input_sync(0, win.miniaturized, g_text_box); hq_close();
+            focus_sync();
             sync_hold(v.pauseOnFocusLoss, NO, win.miniaturized);
         }];
         [nc addObserverForName:NSWindowDidBecomeKeyNotification object:win queue:nil usingBlock:^(NSNotification *n) {
@@ -2727,20 +2736,20 @@ void front_run(void (*guest)(void)) {
             if (!g_text_box) display_awake(1);
             input_sync(1, win.miniaturized, g_text_box);
             sync_hold(v.pauseOnFocusLoss, YES, win.miniaturized);
-            if (!win.miniaturized) dm_focus_set(1);
+            focus_sync();
         }];
         [nc addObserverForName:NSWindowDidMiniaturizeNotification object:win queue:nil usingBlock:^(NSNotification *n) {
             (void)n;
-            hq_close(); [NSCursor setHiddenUntilMouseMoves:NO]; display_awake(0);
-            input_sync(win.isKeyWindow, 1, g_text_box);
-            dm_focus_set(3);
+            [NSCursor setHiddenUntilMouseMoves:NO]; display_awake(0);
+            input_sync(win.isKeyWindow, 1, g_text_box); hq_close();
+            focus_sync();
             sync_hold(v.pauseOnFocusLoss, win.isKeyWindow, YES);
         }];
         [nc addObserverForName:NSWindowDidDeminiaturizeNotification object:win queue:nil usingBlock:^(NSNotification *n) {
             (void)n;
             sync_hold(v.pauseOnFocusLoss, win.isKeyWindow, NO);
-            dm_focus_set(g_focus_keep || win.isKeyWindow ? 1 : 2);
             input_sync(win.isKeyWindow, 0, g_text_box);
+            focus_sync();
         }];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
             if (v.pauseOnFocusLoss && !win.isKeyWindow && !g_text_box && !g_focus_keep) dm_focus_set(win.miniaturized ? 3 : 2);
@@ -2794,7 +2803,6 @@ void front_web_attach(NSView *box) { NSView *v = g_win.contentView; box.frame = 
 void front_web_detach(NSView *box) { if (box.window && box.window.firstResponder != box.window.contentView) [box.window makeFirstResponder:box.window.contentView]; }
 
 // Software keyboard input box (front.h): the main thread shows an NSAlert + text field and the guest thread waits synchronously for the result. Not shown in windowless mode (returns -1, the caller treats it as cancel)
-extern int g_swkbd_min_chars;   // hle_swkbd.c: this input's minimum length from ShowKeyboardArg; the applet keeps OK disabled until the text is long enough
 int front_user_select(const front_user *users, int count, int allow_create, int allow_skip) {
     if (!g_layer) return FRONT_USER_CANCEL;
     __block int result = FRONT_USER_CANCEL;
@@ -2805,7 +2813,7 @@ int front_user_select(const front_user *users, int count, int allow_create, int 
     });
     return result;
 }
-int front_text_input(const char *title, const char *sub, const char *guide, const char *initial, int max_chars, char *out, int out_cap) {
+int front_text_input(const char *title, const char *sub, const char *guide, const char *initial, int min_chars, int max_chars, char *out, int out_cap) {
     if (!g_layer) return -1;
     __block int r = 0;
     __block NSString *text = nil;
@@ -2814,7 +2822,7 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
         // while it is up, or the game reads the stuck button / touch the moment the box closes (Stardew Valley's character creation re-opened the keyboard endlessly)
         input_modal_begin();
         dm_touch_set(NULL, 0);
-        int min_chars = g_swkbd_min_chars > 0 ? g_swkbd_min_chars : 0;
+        int min_len = min_chars > 0 ? min_chars : 0;
         NSString *info = [NSString stringWithFormat:@"%s%s%s", sub ? sub : "", sub && *sub && guide && *guide ? "\n" : "", guide ? guide : ""];
         for (;;) {
             NSAlert *a = [NSAlert new];
@@ -2827,9 +2835,9 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
             a.accessoryView = f; a.window.initialFirstResponder = f;
             r = modal_alert_run(a, g_win) == NSAlertFirstButtonReturn;
             text = f.stringValue;
-            if (!r || (int)text.length >= min_chars) break;
+            if (!r || (int)text.length >= min_len) break;
             // On hardware the applet would not have accepted the shorter text (OK stayed disabled); a game that rejects it re-opens the keyboard for ever, so the box comes back with the rule instead
-            info = [info stringByAppendingFormat:@"\nAt least %d characters are needed here.", min_chars];
+            info = [info stringByAppendingFormat:@"\nAt least %d characters are needed here.", min_len];
         }
         input_modal_end();
     });
