@@ -21981,7 +21981,13 @@ static void arch_reads_add(arch_reads *rd, uint64_t off, uint64_t len) { if (rd 
 static int arch_os_match(uint32_t platform, uint32_t minos) {
     NSOperatingSystemVersion os = NSProcessInfo.processInfo.operatingSystemVersion;
     if (os.majorVersion <= 0) return 1;
-#if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+    // visionOS sets TARGET_OS_IPHONE, so it is tested first: metal-tt -xros-version-min writes PLATFORM_VISIONOS (11) into the bundled archives, and comparing that
+    // with PLATFORM_IOS rejected every bundled visionOS archive (Ocarina of Time on visionOS 27.3.1: 42 files, 8570.9 MiB, "deployment target platform 27.0.0 ... not compatible")
+#if TARGET_OS_VISION && !TARGET_OS_SIMULATOR   // headset: the bundled archives are metal-tt -xros output, platform 11
+    const uint32_t host_plat = PLATFORM_VISIONOS;
+#elif TARGET_OS_VISION   // visionOS simulator, split from the device as the iOS simulator is: its archives carry PLATFORM_VISIONOSSIMULATOR (12)
+    const uint32_t host_plat = PLATFORM_VISIONOSSIMULATOR;
+#elif TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
     if (NSProcessInfo.processInfo.isiOSAppOnMac) return 1;
     const uint32_t host_plat = PLATFORM_IOS;
 #elif TARGET_OS_SIMULATOR
@@ -21998,7 +22004,7 @@ static int arch_os_match(uint32_t platform, uint32_t minos) {
     return (minos >> 16) == os_maj && minos <= os_ver;
 }
 static NSError *arch_os_error(const arch_reads *rd) {
-    const char *pn = rd->bad_plat == PLATFORM_IOS ? "iOS" : rd->bad_plat == PLATFORM_MACOS ? "macOS" : "platform";
+    const char *pn = rd->bad_plat == PLATFORM_IOS ? "iOS" : rd->bad_plat == PLATFORM_MACOS ? "macOS" : rd->bad_plat == PLATFORM_VISIONOS ? "visionOS" : rd->bad_plat == PLATFORM_VISIONOSSIMULATOR ? "visionOS Simulator" : "platform";
     NSOperatingSystemVersion os = NSProcessInfo.processInfo.operatingSystemVersion;
     NSString *msg = [NSString stringWithFormat:@"deployment target %s %u.%u.%u in archive is not compatible with current OS %ld.%ld.%ld",
                      pn, rd->bad_minos >> 16, (rd->bad_minos >> 8) & 0xff, rd->bad_minos & 0xff,
