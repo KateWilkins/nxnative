@@ -24,6 +24,7 @@
 #include "front.h"
 #include "session_events.h"
 #import "front_hdr_apple.h"
+#import "front_text_apple.h"
 #include "hle.h"
 #include "dm.h"
 #include "haptics_apple.h"
@@ -623,7 +624,9 @@ int front_user_select(const front_user *users, int count, int allow_create, int 
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Choose a user" message:@"Choose who will play. Each user keeps separate progress." preferredStyle:UIAlertControllerStyleAlert];
         for (int i = 0; i < count; i++) {
             int slot = users[i].slot;
-            NSString *title = [NSString stringWithFormat:@"%s (user %d)%s", users[i].nickname, slot + 1, users[i].open ? " - in use" : ""];
+            // %s reads the C string in the system encoding, not UTF-8: a Japanese nickname came out garbled. Truncated mid-character (nil), the name shows empty
+            NSString *name = [NSString stringWithUTF8String:users[i].nickname] ?: @"";
+            NSString *title = [NSString stringWithFormat:@"%@ (user %d)%s", name, slot + 1, users[i].open ? " - in use" : ""];
             [alert addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { (void)a; result = slot; dispatch_semaphore_signal(done); }]];
         }
         if (allow_create) [alert addAction:[UIAlertAction actionWithTitle:@"Add user" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { (void)a; result = FRONT_USER_CREATE; dispatch_semaphore_signal(done); }]];
@@ -651,7 +654,7 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
     (void)max_chars;
     if (!g_layer) return -1;
     __block int r = 0; __block NSString *text = nil; dispatch_semaphore_t done = dispatch_semaphore_create(0);
-    NSString *t = title && *title ? @(title) : @"", *m = [NSString stringWithFormat:@"%s%s%s", sub ? sub : "", sub && *sub && guide && *guide ? "\n" : "", guide ? guide : ""];
+    NSString *t = title && *title ? @(title) : @"", *m = front_text_lines(sub, guide);
     NSString *init = initial ? @(initial) : @"", *ph = guide ? @(guide) : @"";
     NSUInteger min_len = min_chars > 0 ? (NSUInteger)min_chars : 0;
     if (min_len > 1) m = [m stringByAppendingFormat:@"%sAt least %lu characters are needed here.", m.length ? "\n" : "", (unsigned long)min_len];   // why OK is disabled

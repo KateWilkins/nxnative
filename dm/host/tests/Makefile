@@ -144,6 +144,14 @@ $(B)/arm32_xlate: ../../tools/arm32_xlate.c ../arm32.h | $(B)
 	$(CLANG) -O2 -Wall -Werror -Wno-unused-function -I.. -o $@ ../../tools/arm32_xlate.c
 $(B)/t_arm32_xlate: t_arm32_xlate.c ../arm32_entry.S ../arm32.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. -o $@ t_arm32_xlate.c ../arm32_entry.S
+$(B)/arm32_bridges_gen.h: ../../tools/gen_arm32_bridges.py $(wildcard ../hle_*.c) | $(B)
+	"$(PYTHON)" ../../tools/gen_arm32_bridges.py $@
+$(B)/t_arm32_memory: t_arm32_memory.c t_condvar_stub.c ../hle_arm32.c ../arm32_entry.S ../hle_thread.c ../thread.c ../hle_guestthread.c ../arm32.h ../hle.h ../dm.h $(GAME_H) $(B)/arm32_bridges_gen.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -DDM_TEST_REAL_THREAD $(GINC) -I$(B) -o $@ t_arm32_memory.c t_condvar_stub.c ../hle_arm32.c ../arm32_entry.S ../hle_thread.c ../thread.c ../hle_guestthread.c
+.PHONY: arm32-memory
+arm32-memory: $(B)/t_arm32_memory
+	$(B)/t_arm32_memory
+run: arm32-memory
 run: $(B)/t_nro
 run: $(B)/t_jit_capture
 run: $(B)/t_album
@@ -456,7 +464,7 @@ run: $(B)/t_err_dialog_mac
 $(B)/t_err_dialog_mac: t_err_dialog_mac.m ../err_dialog_mac.h ../modal_alert_mac.h ../front_mac_input.h | $(B)
 	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function -I.. -o $@ t_err_dialog_mac.m -framework Cocoa
 run: $(B)/t_user_select_mac
-$(B)/t_user_select_mac: t_user_select_mac.m ../user_select_mac.h ../modal_alert_mac.h ../front.h | $(B)
+$(B)/t_user_select_mac: t_user_select_mac.m ../user_select_mac.h ../modal_alert_mac.h ../front_text_apple.h ../front.h | $(B)
 	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function -I.. -o $@ t_user_select_mac.m -framework Cocoa
 run: $(B)/t_ctrl_prompt
 $(B)/t_ctrl_prompt: t_ctrl_prompt.c ../ctrl_prompt.h | $(B)
@@ -502,8 +510,8 @@ $(B)/t_haptics_apple: t_haptics_apple.m ../haptics_apple.m ../haptics_apple.h ..
 	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -I.. -o $@ t_haptics_apple.m ../hle_haptics.c -framework Cocoa -framework GameController -framework CoreHaptics -framework IOKit
 $(B)/t_time: t_time.c ../hle_time.c ../hle_table.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_time.c ../hle_table.c -framework CoreFoundation
-$(B)/t_oe: t_oe.c ../hle_oe.c ../hle.h ../dm.h $(GAME_H) | $(B)
-	$(CLANG) -O1 -Wno-unused-function -I.. $(GINC) -o $@ t_oe.c
+$(B)/t_oe: t_oe.c ../hle_oe.c ../hle_touch.c ../front.h ../hle.h ../dm.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -Wno-unused-function -I.. $(GINC) -o $@ t_oe.c ../hle_touch.c
 $(B)/t_friends: t_friends.c ../hle_friends.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wno-unused-function -I.. $(GINC) -o $@ t_friends.c
 $(B)/t_condvar: t_condvar.c t_condvar_stub.c ../hle_thread.c ../dm.h $(GAME_H) | $(B)
@@ -633,9 +641,10 @@ memory-ounce-unlimited: $(B)/t_svc_memory_ounce_unlimited
 memory-16k: $(B)/t_svc_memory_16k
 	$(B)/t_svc_memory_16k
 memory: memory-base memory-unlimited memory-ounce memory-ounce-unlimited memory-16k
+# A 256 MB alias region instead of 64 GB: every QueryMemory walks the region's page bits, and TSan instruments each read (145 s on GitHub's runner). memory-base has the full size
 memory-tsan: $(B)/t_svc_memory_tsan
-	$(B)/t_svc_memory_tsan
-	DM_STACK_SIZE=0x01400000 $(B)/t_svc_memory_tsan --stack-probe
+	DM_ALIAS_SIZE=0x10000000 $(B)/t_svc_memory_tsan
+	DM_ALIAS_SIZE=0x10000000 DM_STACK_SIZE=0x01400000 $(B)/t_svc_memory_tsan --stack-probe
 memory-dirty: $(B)/t_svc_memory_dirty
 	$(B)/t_svc_memory_dirty
 memory-profile: $(B)/t_svc_memory
@@ -688,7 +697,7 @@ tsan-threads:
 	$(TSAN_ENV) $(MAKE) B=$(B)/tsan SAN="$(TSAN_FLAGS)" tsan-threads-run
 $(TSAN_SAVE_SYNC_SHARDS): tsan-run-save-sync-%: $(B)/t_save_sync | $(B)
 	@mkdir -p "$(abspath $(B))/tmp-save-sync-$*"
-	TMPDIR="$(abspath $(B))/tmp-save-sync-$*" $(B)/t_save_sync --shard $*
+	TSAN_OPTIONS="$${TSAN_OPTIONS:+$$TSAN_OPTIONS:}atexit_sleep_ms=0" TMPDIR="$(abspath $(B))/tmp-save-sync-$*" $(B)/t_save_sync --shard $*   # its many children would each sleep TSan's second at exit
 tsan-run-save-sync: $(TSAN_SAVE_SYNC_SHARDS)
 tsan-run-net: $(B)/t_net_eventfd $(B)/t_net_loopback $(B)/t_net $(B)/t_net_resolve $(B)/t_ssl $(B)/t_ldn
 	$(B)/t_net_eventfd
