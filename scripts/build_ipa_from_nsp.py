@@ -4020,8 +4020,13 @@ def ios_wants_pulling(g, gpus, prepare_xcode, env):
 def retarget_xros(py, repo, sh, gfx, nvn_gl, env, logs):
     """Compile the Mac library's .metal sources for visionOS into sh/xros, which build_ipa.sh then takes as MSL_IOS.
     A library with no .metal sources (a Vulkan or GL metallib alone) stops the pack before any compile: a Mac or iOS metallib does not load on visionOS.
+    A Vulkan library is the exception when vk_shaders.py --xros already compiled it for visionOS (build_vk_xros_shaders): sh/xros is then returned as it is.
     A supplemental GL library is checked first, so that failure does not wait behind the NVN compile."""
     chain = chain_of(repo)
+    if gfx == 'vulkan' and all((sh / 'xros' / 'vk' / n).is_file() for n in ('vk_shaders.metallib', 'vk_shaders.tsv')):
+        PROG.stage('visionOS shaders')
+        PROG.end('visionOS Vulkan shader library')
+        return sh / 'xros'
     if gfx == 'vulkan': jobs = [(sh / 'vk', sh / 'xros' / 'vk')]
     elif gfx == 'gl': jobs = [(sh / 'gl', sh / 'xros' / 'gl')]
     else:
@@ -4328,6 +4333,38 @@ def build_vk_shaders(py, repo, roots, sh, env, logs, g, reuse=True, mac=False, p
     key = fingerprint(*layer_root_inputs(roots, dlc_roms, provisional, api='vk', repo=repo), *mod_inputs,
                       ('files', layer_tool_files(repo, 'vk')), *toolchain(repo, env), ('cmd', ['spirv-opt', '--version']), env=env) if reuse else None
     return layer_shaders(py, repo, 'vk', 'Vulkan', [*roots, *dlc_roms, *mod_roots], sh, key, logs, env, mac)
+
+
+XROS_VK_TARGET = 'air64-apple-xros27.0'   # as dm/gfx/tools/vk_shaders.py XROS_TARGET and dm/ios/tools/xros_shaders.py XROS_TARGET
+
+
+def build_vk_xros_shaders(py, repo, roots, sh, env, logs, reuse=True, provisional=False, dlc_roms=(), mods=()):
+    """A visionOS build of a Vulkan game: the same SPIR-V inputs as build_vk_shaders, compiled by vk_shaders.py --xros into sh/xros/vk/ (vk_shaders.metallib and vk_shaders.tsv),
+    which retarget_xros then takes instead of xros_shaders.py (a Vulkan library keeps no .metal sources to retarget). The Mac library this run also writes goes to a scratch folder,
+    sh/xros-vk-mac, so sh/vk and sh/ios/vk and their keys stay as build_vk_shaders left them. Its own stamp, sh/xros/vk.key, holds the Vulkan inputs and tools plus the visionOS
+    target and the xros SDK and Metal versions, so an Xcode or visionOS SDK bump, a changed vk_shaders.py or a new capture rebuilds it"""
+    PROG.stage('visionOS Vulkan shaders', step='checking the inputs')
+    mod_roots, mod_inputs = layer_mod_roots(mods, 'vk', repo) if mods else ([], [])
+    key = fingerprint(*layer_root_inputs(roots, dlc_roms, provisional, api='vk', repo=repo), *mod_inputs,
+                      ('files', layer_tool_files(repo, 'vk')), ('files', [repo / 'dm/gfx/tools/vk_shaders.py', repo / 'dm/ios/tools/xros_shaders.py']),
+                      ('target', XROS_VK_TARGET), *toolchain(repo, env),
+                      *(('tool', ['xcrun', '-sdk', 'xros', *args]) for args in (['metal', '--version'], ['metallib', '--version'], ['--show-sdk-version'], ['--show-sdk-build-version'])),
+                      ('cmd', ['spirv-opt', '--version']), env=env) if reuse else None
+    out, stamp, log = sh / 'xros', sh / 'xros' / 'vk.key', logs / 'vk_xros_shaders.log'
+    products = (out / 'vk' / 'vk_shaders.metallib', out / 'vk' / 'vk_shaders.tsv')
+    note = reused(stamp, key) if key and all(p.is_file() for p in products) else None
+    if note is not None:
+        PROG.end(f'{note}, reused (inputs unchanged)'); return
+    PROG.set(step='translating')
+    rmtree(stamp); rmtree(out / 'vk')
+    scratch = sh / 'xros-vk-mac'
+    run([py, repo / 'dm/gfx/tools/vk_shaders.py', *roots, *dlc_roms, *mod_roots, scratch, '--xros', out], log, env=dict(env, TMPDIR=env['WORK']))
+    missing = [p.name for p in products if not p.is_file()]
+    if missing: raise BuildError(f'no visionOS Vulkan shader output ({", ".join(missing)}) in {out / "vk"}')
+    m = re.search(r'xros: (\d+)[^\n]*', log.read_text(errors='replace'))
+    note = f'{int(m.group(1)):,} shaders for visionOS' if m else ''
+    if key: stamp.write_text(f'{key}\n{note}\n')
+    PROG.end(note)
 
 
 def require_glslang(env):
@@ -5468,6 +5505,8 @@ def _main(args, cleanup):
     elif gfx == 'vulkan':   # the packed version's merged RomFS holds the SPIR-V files the game loads; a capture holds those it generates. A damaged copy (ALLOW_DAMAGED) is keyed by its files' times, as split_shaders keys it
         cap = capture_shaders(repo, game, patched, work, env, logs, g, 'vk') if vkcap else None
         ios = build_vk_shaders(py, repo, [rfs.source(game), game / 'ExeFS/main'] + ([cap] if cap else []), sh, env, logs, g, mac=mac, provisional=bool(provisional or derived or ALLOW_DAMAGED), dlc_roms=dlc_roms, mods=overlay_mods)
+        if platform == 'visionos' and not mac:
+            build_vk_xros_shaders(py, repo, [rfs.source(game), game / 'ExeFS/main'] + ([cap] if cap else []), sh, env, logs, provisional=bool(provisional or derived or ALLOW_DAMAGED), dlc_roms=dlc_roms, mods=overlay_mods)
     elif gfx == 'gl':   # the GLSL sources in the packed version's archives and in its main (the game compiles them at run time; the host finds each by the hash of its text), and a capture of those it puts together
         cap = capture_shaders(repo, game, patched, work, env, logs, g, 'gl') if glcap else None
         roots = [rfs.source(game), game / 'ExeFS/main'] + ([cap] if cap else [])

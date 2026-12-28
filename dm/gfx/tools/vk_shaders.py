@@ -25,12 +25,12 @@
 # Serious Engine stores compressed SPIR-V in ZIP-backed GRO shader caches.
 # The Forge (FSL) stores compiled SPIR-V derivatives in @FSL binary shader containers.
 # Pixelbite's CRAB (.bar) archives store uncompressed .spv entries indexed by a trailing CAOE directory.
-# Output: <out>/vk/vk_shaders.metallib and <out>/vk/vk_shaders.tsv; --ios <dir> also writes <dir>/vk/ with an iPhone library (same table)
+# Output: <out>/vk/vk_shaders.metallib and <out>/vk/vk_shaders.tsv; --ios <dir> also writes <dir>/vk/ with an iPhone library (same table); --xros <dir> also writes <dir>/vk/ with a visionOS library (same table)
 # Table rows: key <TAB> stage (vert / frag / comp:x,y,z / geomvp:location) <TAB> resources, space-separated kind:set.binding=slot[*count]; lower-case u/b/t/s/c/p bind discrete buffers, textures, samplers and push constants;
 #   upper-case U/B/T/S are argument-buffer members, with @id after the slot and count for the first element's Metal ID;
 #   o maps a dynamic buffer's set.binding to an offset index, and q gives that offset buffer's Metal slot
 # RenderDragon material bone-index inputs are repaired in SPIR-V before translation; keys still identify the game's original words.
-# Usage: vk_shaders.py <SPIR-V dir | NSO>... <out dir> [--ios <dir>]
+# Usage: vk_shaders.py <SPIR-V dir | NSO>... <out dir> [--ios <dir>] [--xros <dir>]
 import concurrent.futures as cf, hashlib, json, os, re, shutil, struct, subprocess, sys, tempfile, zipfile
 from typing import NoReturn
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
@@ -43,6 +43,7 @@ import crab
 import vk_geom
 import vk_gro
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../ios/tools')); from ios_metal import IOS_FLAGS   # the iPhone's deployment target and math mode
+XROS_TARGET = 'air64-apple-xros27.0'   # the visionOS Metal target, as dm/ios/tools/xros_shaders.py XROS_TARGET
 
 MAGIC = 0x07230203
 SPIRV_MAGIC = struct.pack('<I', MAGIC)
@@ -991,9 +992,10 @@ def metallib(msls, out, sdk, extra):
 
 def main():
     a = sys.argv[1:]
-    ios = None
+    ios = xros = None
     if '--ios' in a: i = a.index('--ios'); ios = a[i + 1]; del a[i:i + 2]
-    if len(a) < 2: sys.exit('usage: vk_shaders.py <SPIR-V dir | NSO>... <out dir> [--ios <dir>]')
+    if '--xros' in a: i = a.index('--xros'); xros = a[i + 1]; del a[i:i + 2]
+    if len(a) < 2: sys.exit('usage: vk_shaders.py <SPIR-V dir | NSO>... <out dir> [--ios <dir>] [--xros <dir>]')
     roots, out = a[:-1], a[-1]
     files = list(spirv_sources(roots))
     if not files: red(f'no SPIR-V files in {" ".join(roots)}')
@@ -1026,6 +1028,8 @@ def main():
         # the default fast mode lets the GPU compiler assume no NaN / Inf, which would let it drop the NaN handling of the precise:: functions above.
         dirs = [(os.path.join(out, 'vk'), 'macosx', [MAC_MIN_FLAG, '-fmetal-math-mode=relaxed'])]
         if ios: dirs.append((os.path.join(ios, 'vk'), 'iphoneos', list(IOS_FLAGS)))
+        # visionOS: the same translated sources, compiled for the visionOS target while they still exist (they go with the temporary folder), as one linked library the Vulkan host loads
+        if xros: dirs.append((os.path.join(xros, 'vk'), 'xros', ['-target', XROS_TARGET, '-fmetal-math-mode=relaxed']))
         for d, sdk, extra in dirs:
             lib = metallib(msls, d, sdk, extra)
             open(os.path.join(d, 'vk_shaders.tsv'), 'w').write('\n'.join(tsv) + '\n')
