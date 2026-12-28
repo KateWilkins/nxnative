@@ -538,8 +538,14 @@ class BuildStampTests(unittest.TestCase):
             (work / 'Gen').mkdir(parents=True)
             plist = work / 'Gen/Info.plist'
 
-            def run_stamp(patched, extra_programs=None):
+            vision = work / 'Gen/Info-Vision.plist'
+
+            def run_stamp(patched, extra_programs=None, vision_plist=True):
                 plist.write_bytes(plistlib.dumps({}))
+                if vision_plist:
+                    vision.write_bytes(plistlib.dumps({}))
+                elif vision.exists():
+                    vision.unlink()
                 env = {k: v for k, v in os.environ.items() if not k.startswith('DM_')}
                 env.update(DM=str(REPO / 'dm'), DM_DISPLAY_NAME='Ocarina', DM_PYTHON=sys.executable,
                            PATCHED=str(patched))
@@ -551,7 +557,14 @@ class BuildStampTests(unittest.TestCase):
                 res = subprocess.run(['/bin/bash', '-c', preamble + setup + mic_block + '\n'],
                                      cwd=work, env=env, capture_output=True, text=True)
                 self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-                return plistlib.loads(plist.read_bytes())
+                ios = plistlib.loads(plist.read_bytes())
+                if not vision_plist:
+                    self.assertFalse(vision.exists())
+                    return ios
+                vis = plistlib.loads(vision.read_bytes())
+                # The visionOS bundle reads Info-Vision.plist, so it must match the iOS stamp.
+                self.assertEqual(vis.get('NSMicrophoneUsageDescription'), ios.get('NSMicrophoneUsageDescription'))
+                return ios
 
             p_none = root / 'none'; p_none.mkdir()
             (p_none / 'main.patched.bin').write_bytes(elf64_mod('_ZN2nn5audio12ListAudioInsEPNS0_11AudioInInfoEi'))
@@ -572,6 +585,10 @@ class BuildStampTests(unittest.TestCase):
             self.assertNotIn('NSMicrophoneUsageDescription', run_stamp(p32))
             (p32 / 'main.bin').write_bytes(elf32_mod('_ZN2nn5audio11OpenAudioInEPNS0_7AudioInEPKcRKNS0_16AudioInParameterE'))
             self.assertIn('NSMicrophoneUsageDescription', run_stamp(p32))
+
+            # An iOS-only prepare has no Info-Vision.plist: the stamp must not create one, and Info.plist is unchanged.
+            self.assertNotIn('NSMicrophoneUsageDescription', run_stamp(p_none, vision_plist=False))
+            self.assertIn('NSMicrophoneUsageDescription', run_stamp(p_is, vision_plist=False))
 
 
 if __name__ == '__main__':

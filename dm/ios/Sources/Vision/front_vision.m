@@ -16,6 +16,7 @@
 #endif
 #include <errno.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <string.h>
 #include <unistd.h>
@@ -37,6 +38,8 @@
 #import "DmGameMenu.h"
 #import "DmRotation.h"
 #include "ios_audio_channels.h"
+#include "audio_input.h"
+#include "ios_audio_session.h"
 #include "ctrl_prompt.h"
 #include "pad_slots.h"
 #include "pad_apple.h"
@@ -92,7 +95,10 @@ static int g_merge, g_press_to_join, g_pads_ready;
 static UITouch *g_fingers[16];
 
 @interface DmVisionVC : UIViewController
+@property (nonatomic) BOOL starting;   // set from -startGame until -finishStartGame, so an async microphone prompt cannot start the game twice
+@property (nonatomic) BOOL notificationsAsked;   // -notifyAsk runs once: while the launcher is up, or in -finishStartGame when there is no launcher
 - (void)startGame;
+- (void)finishStartGame;
 - (void)showFPS:(BOOL)on;
 - (void)powerWatch;
 - (void)displayLinkStart;
@@ -300,13 +306,49 @@ static void launcher_done(void) { [g_host startGame]; }
     static int launched;
     if (launched) return;
     launched = 1;
-    if (!dm_show_launcher((__bridge void *)self, launcher_done)) [self startGame];
-    [self notifyAsk];
+    if (dm_show_launcher((__bridge void *)self, launcher_done)) {
+        // The launcher is up: the microphone prompt, if any, waits for Play (-startGame), so asking now cannot stack two system alerts.
+        self.notificationsAsked = YES;
+        [self notifyAsk];
+    } else [self startGame];   // DM_LAUNCHER=0: -finishStartGame asks for notifications once the microphone prompt, if any, has been answered
 }
 // The Metal view is made only after the launcher's switches. The drawable is locked from the window, then Swift hears dm.vision.play and shows the ornament.
+// DM_MIC=1 asks for microphone permission first (as front_ios.m does); the game starts in -finishStartGame once that is settled.
 - (void)startGame {
-    if (g_game) return;
+    if (g_game || self.starting) return;
+    self.starting = YES;
     [self displayLinkStart];
+    const char *mic = getenv("DM_MIC");
+    if (mic && !strcmp(mic, "1")) {
+        // Guard against TCC SIGABRT in custom front ends or harnesses that omit NSMicrophoneUsageDescription.
+        id usage = [NSBundle.mainBundle objectForInfoDictionaryKey:@"NSMicrophoneUsageDescription"];
+        if (![usage isKindOfClass:NSString.class] || ![usage length]) {
+            LOG("front end: microphone disabled (NSMicrophoneUsageDescription missing from Info.plist)");
+            setenv("DM_MIC", "0", 1);
+        } else {
+            AVAudioApplicationRecordPermission perm = AVAudioApplication.sharedInstance.recordPermission;
+            if (perm == AVAudioApplicationRecordPermissionUndetermined) {
+                __weak DmVisionVC *weakSelf = self;
+                [AVAudioApplication requestRecordPermissionWithCompletionHandler:^(BOOL granted) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        LOG("front end: microphone permission %s", granted ? "allowed" : "denied");
+                        if (!granted) setenv("DM_MIC", "0", 1);
+                        [weakSelf finishStartGame];
+                    });
+                }];
+                return;
+            }
+            if (perm != AVAudioApplicationRecordPermissionGranted) {
+                LOG("front end: microphone permission denied; starting without microphone input");
+                setenv("DM_MIC", "0", 1);
+            }
+        }
+    }
+    [self finishStartGame];
+}
+- (void)finishStartGame {
+    if (g_game) { self.starting = NO; return; }
+    if (!self.notificationsAsked) { self.notificationsAsked = YES; [self notifyAsk]; }
     const char *net = getenv("DM_NETWORK");
     if (net && !strcmp(net, "lan")) { dm_lan_apply_saved_peers(); dm_lan_discovery_start(); }
     dm_cloud_saves_env();
@@ -318,7 +360,7 @@ static void launcher_done(void) { [g_host startGame]; }
     }
     front_hud_env();
     const char *dev = front_ios_device_check();
-    if (dev) { dm_session_events_end_boot_failed(); [self showHint:[NSString stringWithFormat:@"This device is not supported.\n%s", dev]]; return; }
+    if (dev) { self.starting = NO; dm_session_events_end_boot_failed(); [self showHint:[NSString stringWithFormat:@"This device is not supported.\n%s", dev]]; return; }
     const char *aspect = getenv("DM_SCREEN_ASPECT");
     if (aspect && !strcmp(aspect, "auto")) {
         CGSize sz = self.view.window ? self.view.window.bounds.size : self.view.bounds.size;
@@ -337,6 +379,7 @@ static void launcher_done(void) { [g_host startGame]; }
     padEvents.receivesEventsInView = NO;
     [game addInteraction:padEvents];
     g_game = game;
+    self.starting = NO;
     g_layer = (CAMetalLayer *)game.layer;
     if (getenv("DM_METAL_HUD") && atoi(getenv("DM_METAL_HUD"))) g_layer.developerHUDProperties = @{@"mode": @"default"};
     else if (front_ios_hud_enabled_from_saved_choice()) g_layer.developerHUDProperties = @{@"mode": @"disabled"};
@@ -720,22 +763,85 @@ static void vision_spatial(AVAudioSession *s) {
         LOG("[RED] audio session: spatial experience not set%s%s", e ? ": " : "", e ? e.localizedDescription.UTF8String : "");
     else LOG("audio session: head-tracked, large sound stage, anchored %s", g_scene_id[0] ? "to the window" : "automatically (the window's scene id is not known yet)");
 }
-static void vision_audio_session(void) {
+// The audio session is set from the main thread and, while microphone capture starts or stops, from the guest audio thread
+// (dm_ios_audio_session_set_input). g_session_lock serializes the category, activation, output channels and spatial experience.
+// Lock order: audio_input_ios.m calls dm_ios_audio_session_set_input while holding its own input lock, so nothing under g_session_lock
+// may call dm_audio_input_suspend or dm_audio_input_reset.
+static pthread_mutex_t g_session_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_audio_mic_active;   // under g_session_lock: 1 while live microphone capture needs PlayAndRecord
+static AVAudioSessionCategoryOptions vision_session_options(unsigned mask) {
+    AVAudioSessionCategoryOptions opts = 0;
+    if (mask & DM_IOS_AUDIO_OPT_MIX) opts |= AVAudioSessionCategoryOptionMixWithOthers;
+    if (mask & DM_IOS_AUDIO_OPT_DEFAULT_SPEAKER) opts |= AVAudioSessionCategoryOptionDefaultToSpeaker;
+    if (mask & DM_IOS_AUDIO_OPT_ALLOW_BT_A2DP) opts |= AVAudioSessionCategoryOptionAllowBluetoothA2DP;
+    if (mask & DM_IOS_AUDIO_OPT_ALLOW_AIRPLAY) opts |= AVAudioSessionCategoryOptionAllowAirPlay;
+    if (mask & DM_IOS_AUDIO_OPT_OVERRIDE_MUTED_MIC) opts |= AVAudioSessionCategoryOptionOverrideMutedMicrophoneInterruption;
+    return opts;
+}
+static int vision_audio_session_locked(void) {
     AVAudioSession *s = AVAudioSession.sharedInstance; NSError *e = nil;
-    if (![s setCategory:AVAudioSessionCategoryPlayback error:&e]) LOG("[RED] audio session category could not be set: %s", e.localizedDescription.UTF8String);
+    // muted = 0: visionOS never adds MixWithOthers, so playback mixing stays as it was.
+    // Idle capture restores plain Playback (no options). Live capture uses PlayAndRecord with the iOS options, including AllowBluetoothA2DP
+    // so AirPods stay stereo, and AVAudioSessionModeDefault so voice processing does not narrow the output.
+    dm_ios_audio_session_plan plan = dm_ios_audio_session_plan_for(g_audio_mic_active, 0);
+    BOOL cat_ok;
+    if (plan.play_and_record)
+        cat_ok = [s setCategory:AVAudioSessionCategoryPlayAndRecord mode:AVAudioSessionModeDefault options:vision_session_options(plan.options) error:&e];
+    else
+        cat_ok = [s setCategory:AVAudioSessionCategoryPlayback error:&e];
+    if (!cat_ok) LOG("[RED] audio session category (%s) could not be set: %s", plan.play_and_record ? "PlayAndRecord" : "Playback", e.localizedDescription.UTF8String);
     [s setPreferredSampleRate:48000 error:nil];
     if (![s setPreferredIOBufferDuration:0.005 error:&e]) LOG("[RED] audio session I/O buffer duration could not be set: %s", e.localizedDescription.UTF8String);
     g_session_off = ![s setActive:YES error:&e];
     if (g_session_off) LOG("[RED] audio session activation failed: %s", e.localizedDescription.UTF8String);
-    LOG("audio session: sample rate %.0f Hz, I/O buffer %.2f ms (asked for 5 ms)", s.sampleRate, s.IOBufferDuration * 1000);
+    LOG("audio session: %s, sample rate %.0f Hz, I/O buffer %.2f ms (asked for 5 ms)", plan.play_and_record ? "PlayAndRecord" : "Playback", s.sampleRate, s.IOBufferDuration * 1000);
     vision_audio_channels(s);
-    vision_spatial(s);
+    vision_spatial(s);   // a category switch drops the intended spatial experience, so head tracking is set again every time
     g_audio_ready = 1;
+    return (!cat_ok || g_session_off) ? -1 : 0;
+}
+static void vision_audio_session(void) {
+    pthread_mutex_lock(&g_session_lock);
+    (void)vision_audio_session_locked();
+    pthread_mutex_unlock(&g_session_lock);
+}
+// force: set the session again even if the last activation succeeded (an interruption may have reset it). Otherwise only retry a failed activation.
+static void vision_audio_session_retry(int force) {
+    pthread_mutex_lock(&g_session_lock);
+    if (force || g_session_off) (void)vision_audio_session_locked();
+    pthread_mutex_unlock(&g_session_lock);
+}
+// Strong override of the weak fallback in audio_input_ios.m, so capture's category switches serialize with channels, interruptions and backgrounding.
+int dm_ios_audio_session_set_input(int active) {
+    int want = active ? 1 : 0;
+    pthread_mutex_lock(&g_session_lock);
+    if (atomic_load_explicit(&g_audio_bg, memory_order_acquire) || atomic_load_explicit(&g_audio_intr, memory_order_acquire)) {
+        if (!want) g_audio_mic_active = 0;   // the last input stream closed while suspended: come back in Playback
+        pthread_mutex_unlock(&g_session_lock);
+        return want ? -1 : 0;
+    }
+    if (g_audio_mic_active == want && !g_session_off) {
+        pthread_mutex_unlock(&g_session_lock);
+        return 0;
+    }
+    int prev = g_audio_mic_active;
+    g_audio_mic_active = want;
+    int rc = vision_audio_session_locked();
+    if (rc != 0 && want) g_audio_mic_active = prev;
+    pthread_mutex_unlock(&g_session_lock);
+    return rc;
 }
 void front_vision_audio_session(void) { vision_audio_session(); }
 int dm_ios_output_channels(void) { return (int)AVAudioSession.sharedInstance.outputNumberOfChannels; }
 
-static void vision_audio_apply(void) { dm_audio_suspend(g_audio_bg || g_audio_intr || g_audio_user); }
+// Output and microphone capture suspend together: background, interruption, and the Play button's pause (g_audio_user).
+// Pausing stops live capture, so the microphone indicator goes away while the guest clock is frozen; the guest's input streams stay open and capture resumes on unpause.
+// Called outside g_session_lock: dm_audio_input_suspend can call back into dm_ios_audio_session_set_input.
+static void vision_audio_apply(void) {
+    int suspended = g_audio_bg || g_audio_intr || g_audio_user;
+    dm_audio_suspend(suspended);
+    dm_audio_input_suspend(suspended);
+}
 // Another app took the sound and no resumption notice came: the Play window stays active and visible, so its scene phase never changes when the person switches back.
 // Their next input to the game is the event that says they returned. The input threads pay one flag read; the main queue is used only while an interruption is pending.
 static void vision_input_resume(void) {
@@ -744,7 +850,10 @@ static void vision_input_resume(void) {
         if (!g_audio_intr || g_audio_bg) return;   // the resumption notice or another input got here first
         LOG("audio session: resuming on user input");
         vision_audio_session();
-        if (g_session_off) return;   // still refused: stay suspended, the next input tries again
+        pthread_mutex_lock(&g_session_lock);
+        int off = g_session_off;
+        pthread_mutex_unlock(&g_session_lock);
+        if (off) return;   // still refused: stay suspended, the next input tries again
         g_audio_intr = 0; vision_audio_apply();
     });
 }
@@ -771,21 +880,23 @@ static BOOL vision_same_outputs(NSArray<AVAudioSessionPortDescription *> *previo
         AVAudioSessionResumptionContext *ctx = n.userInfo[AVAudioSessionResumptionContextKey];
         if (ctx.recommendation != AVAudioSessionResumptionRecommendationShouldResume) { LOG("audio session: resumption not recommended"); return; }
         LOG("audio session: resumption recommended");
-        g_audio_intr = 0; if (!g_audio_bg) vision_audio_session(); vision_audio_apply();
+        g_audio_intr = 0; if (!g_audio_bg) vision_audio_session(); vision_audio_apply();   // g_audio_intr is clear before input resumes
     }];
     [nc addObserverForName:AVAudioSessionRouteChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
         NSUInteger reason = [n.userInfo[AVAudioSessionRouteChangeReasonKey] unsignedIntegerValue];
         AVAudioSession *session = AVAudioSession.sharedInstance;
         AVAudioSessionRouteDescription *previous = n.userInfo[AVAudioSessionRouteChangePreviousRouteKey];
         BOOL moved = previous ? !vision_same_outputs(previous.outputs, session.currentRoute.outputs) : reason != AVAudioSessionRouteChangeReasonCategoryChange;
-        if (!moved && reason == AVAudioSessionRouteChangeReasonCategoryChange) return;
+        // No early return for CategoryChange: Playback <-> PlayAndRecord reports it with the same output ports even when the output channel count changes.
         int old_channels = dm_audio_route();
+        pthread_mutex_lock(&g_session_lock);
         vision_audio_channels(session);
+        pthread_mutex_unlock(&g_session_lock);
         if (moved || (session.outputNumberOfChannels >= 6 ? 6 : 2) != old_channels) { LOG("audio session: output route changed (reason %lu)", (unsigned long)reason); dm_audio_route_changed(); }
     }];
     [nc addObserverForName:AVAudioSessionMediaServicesWereResetNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
         (void)n; LOG("audio session: the media services were reset; setting the session and the outputs up again");
-        vision_audio_session(); dm_audio_reset();
+        vision_audio_session(); dm_audio_reset(); dm_audio_input_reset();
     }];
 }
 @end
@@ -890,12 +1001,17 @@ void vision_focus(int ev) {
         // Back from the background (case 1 suspended it) it always resumes, Settings open or not.
         if (g_inactive && g_settings_open && !g_backgrounded) break;
         g_backgrounded = 0;
-        dm_gfx_suspend(0); guest_clock_freeze_for(1, 0); vision_audio_session(); g_audio_bg = 0; vision_audio_apply(); dm_focus_set(2); break;
+        dm_gfx_suspend(0); guest_clock_freeze_for(1, 0);
+        g_audio_bg = 0;   // cleared before the session and the input resume, so capture is not refused or left suspended by the old background flag
+        vision_audio_session(); vision_audio_apply(); dm_focus_set(2); break;
     case 3:
         g_inactive = 0;
         UIApplication.sharedApplication.idleTimerDisabled = YES;
-        if (g_audio_intr) { LOG("audio session: active again with no interruption-ended notice; resuming"); g_audio_intr = 0; g_session_off = 1; }
-        if (g_session_off) vision_audio_session();
+        if (g_audio_intr) {
+            LOG("audio session: active again with no interruption-ended notice; resuming");
+            g_audio_intr = 0;
+            vision_audio_session_retry(1);
+        } else vision_audio_session_retry(0);
         vision_audio_apply(); pads_reread(); motion_rearm_all(); dm_focus_set(1); dm_movie_active(1); dm_prewarm_upload_schedule();
         break;
     }
@@ -1382,7 +1498,10 @@ void vision_touch_replace(const uint32_t *ids, const float *x, const float *y, i
 }
 void vision_set_scene_id(const char *ident) {
     if (!ident) ident = "";
-    if (!strncmp(g_scene_id, ident, sizeof g_scene_id)) return;
-    snprintf(g_scene_id, sizeof g_scene_id, "%s", ident);
-    if (g_audio_ready) vision_spatial(AVAudioSession.sharedInstance);
+    pthread_mutex_lock(&g_session_lock);
+    if (strncmp(g_scene_id, ident, sizeof g_scene_id)) {
+        snprintf(g_scene_id, sizeof g_scene_id, "%s", ident);
+        if (g_audio_ready) vision_spatial(AVAudioSession.sharedInstance);
+    }
+    pthread_mutex_unlock(&g_session_lock);
 }
