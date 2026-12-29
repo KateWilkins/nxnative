@@ -771,12 +771,37 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Check:** `t_hid` (`t_joycon_presses_once`): each press read once, docked, handheld and docked again, then with the Joy-Cons gone; a press between two reads still arrives. No controller was used.
 - **Found on:** reading the code.
 
+### Old presses came out in the first read of a player who had just joined
+
+- **Symptom:** the first read of a player who joins, or whom the game starts to take, reports buttons nobody is pressing: in the join screen or menu that asked for them, player 2 readies up or backs out alone.
+- **Cause:** a press waits in a latch until a read takes it, so that one shorter than a frame is not lost. While no npad delivers a controller, nothing takes them: a player past the game's supported npads or left out by the controller applet, the half of a split Joy-Con pair without an npad, a controller that left before the game had read it. The first read after that had every button pressed since. A game that went from two players to one got player 2's as player 1's.
+- **Fix:** general (`hle_hid.c`): `styles_sync`, which runs at every such change, notes which player's npads deliver each controller and Joy-Con (`g_readers`) and drops the latches where that changed. A button still down is read, a player whose reader stays keeps the presses not read yet, and a front end reports the press that joins after the join, so the game gets that one. Reads do no new work.
+- **Limits:** a player on an npad the game supports all along but does not read (a menu for player 1 only) still brings the presses made meanwhile; the host cannot tell this from a slow frame.
+- **Check:** `t_hid` (`t_unread_presses`): seven ways to become a player, and taps kept across changes around their player. No game or controller was used.
+- **Found on:** reading the code.
+
 ### Joy-Cons kept playing behind an offline web page
 
 - **Symptom:** while one of the game's offline web pages is up (`hle_web.c`), Joy-Cons read one by one still play the game behind it, and a press made for the page can reach the game after it closes. Every other controller is held.
 - **Cause:** `dm_input_hold` was checked in `fill`, after its return for Joy-Con npads: `fill_joy` never looked at it. The hold also cleared every latch of unread presses but the Joy-Cons'.
 - **Fix:** general (`hle_hid.c`): `fill_joy` reports no buttons and centred sticks under the hold, still connected, as `fill` does, and `dm_input_hold` clears the Joy-Cons' latches with the others.
 - **Check:** `t_hid` (`t_joycon_hold`): a pair, both halves of a split pair, and a press made while the game does not read. No controller was used.
+- **Found on:** reading the code.
+
+### The button that closes an offline web page also acts in the game
+
+- **Symptom:** B closes one of the game's offline web pages (`hle_web.c`), such as its manual, and the game's own menu behind it goes back a step too; A on the page's button also confirms something in the game.
+- **Cause:** the page ends on the press, so `dm_input_hold(0)` comes while the button is still down. It dropped the presses the game had not read, not the buttons held. The game had read none while the page was up, so its next read was a new press.
+- **Fix:** general (`hle_hid.c`): when the hold ends, each source (keyboard, controller, Joy-Con, script) keeps the buttons it holds apart (`src_wait`, `BTN_WAIT`). Such a button counts again once its source has reported it let go; other buttons, other players and the sticks count at once. The front ends report a controller's whole state at every change, so clearing the button alone would bring it back with the next move of a stick. A read takes the hold's state before the buttons, so one that is under way as the page ends reports nothing.
+- **Check:** `t_hid` (`t_hold_end`): ten sources, let go and pressed again between two reads, a second page, a controller that leaves with the button down. No game or controller was used.
+- **Found on:** reading the code.
+
+### On iPhone and iPad, controller presses made behind the software keyboard, the user selector or an error reach the game
+
+- **Symptom:** a button pressed on a controller while one of these boxes is up acts in the game: at once in a game that reads its controllers on another thread, else as the box closes. A name field can open its keyboard again right after OK, from the A that opened it.
+- **Cause:** the box blocks only the guest thread that opened it. `front_ios.m` released the controllers once, as the box came up; every report after that (`DmGamepad.m`) reached the host as usual, an A still held included. On the Mac, `input_modal_begin` keeps the controllers away while the box is up. An offline web page holds the input in the host, but `dm_input_hold` was on or off, for one user.
+- **Fix:** general: `ShowKeyboard`, the inline keyboard (`hle_swkbd.c`), the user selector (`hle_account.c`) and the error applet (`hle_err.c`) hold the input while the front end shows their box, on both platforms, and `dm_input_hold` counts, so a box over a web page, or two boxes of two threads, give the input back when the last one ends. Where no box is shown (no window, `DM_KBD`, the selector and errors under `DM_KEYS` or `DM_CTL`), nothing is held. The controller applet's prompt (`front_ctrl_support`) keeps its own way.
+- **Check:** `t_hid` (`t_applet_boxes`) opens the four through their real take-overs, with a stand-in for the front end's box that presses a controller's buttons. No iPhone or iPad was used.
 - **Found on:** reading the code.
 
 ### One half of a split Joy-Con pair changed player when another controller joined or left
@@ -1446,6 +1471,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Check:** `t_front_input` (`dm/host/tests`) covers `front_mac_focus_state` across default mode, `DM_PAD_BACKGROUND=1`, and `DM_PAD_BACKGROUND=1 DM_FOCUS_KEEP=0` for prompt open/close, ResignKey, BecomeKey, minimize/deminiaturize, and in-app modal dialogs.
 - **Found on:** reading the code; no game run.
 
+### The Home quit prompt stays over the game when its controller goes away
+
+- **Symptom:** on the Mac, holding Home (the logo button) opens the quit prompt, and the controller then switches off, runs out of battery or loses its link. The prompt stays over the game: no key or click closes it, the game stays out of focus and reads no controller, also not a raw HID pad that is still connected. The log shows `Home held, quit prompt open`, then `disconnected`, with no `quit prompt closed` after it. Another controller's B, the same controller coming back, or another app in front ended it.
+- **Cause:** the prompt moves on only when a controller reports (`hq_poll`), and a controller that has gone reports nothing. The controller applet's prompt was stepped at a disconnect, this one was not. Holding the logo button is also how some pads are switched off, so the hold that opens the prompt can take its pad away.
+- **Fix:** `hq_buttons` (`front_mac.m`) reports both the buttons and whether any connected controller can answer the prompt (`can`), reading only `GCController`s with a live `valueChangedHandler`, Switch 2 Pro / right Joy-Con 2 pads, HID right Joy-Cons (`g_jc1_pads`), and USB Xbox pads (`g_gippads`). A raw HID pad (`pad_hid_mac.h`) and a lone left Joy-Con cannot answer. `pads_changed` clears a disconnecting `GCController`'s handler first (so `hq_buttons` and `pads_reread` ignore it even if macOS still lists it), and `pads_changed`, `gippad_detach`, `s2pad_detach`, and `jc1pad_detach` run `hq_poll` after slot cleanup (alongside `gippad_attach` and `s2pad_read` on pair teardown). When no answering controller remains, `hq_unanswered` (`home_quit.h`) cancels `HQ_PROMPT` / `HQ_SETTLE`, hides the prompt and restores focus when it was open, and calls `pads_reread`.
+- **Check:** `t_home_quit` (`dm/host/tests`) covers the rules: another controller left, none left, gone with the closing B down, back again.
+- **Found on:** reading the code; no game or controller run.
+
 ### A foreground applet leaves an AlwaysSuspend game running
 
 - **Symptom:** the profile selector is still open when the game crashes with a watchdog timeout. Cyberpunk 2077's watchdog reaches an undefined instruction at `main+0xd22624` after counting 120 seconds of `SleepThread` intervals.
@@ -1606,6 +1639,13 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Cause:** SDK 22 adds `CreateLayer(Layer**, Display*, const LayerCreationSettings*)`; the game builds the settings with the SDK's `LayerCreationSettings(int w, int h)` (`{w, h, 2}`, `sdk+0x4526a0`), and the SDK's `CreateLayer` asks the applet's self controller, which the host never made.
 - **Fix:** the host takes it over like the sized overload (`hle_vi.c`): the static layer, and the size recorded for an EGL surface.
 - **Found on:** [EA SPORTS FC 27](../../dm/games/0100C49025D3E000/README.md) (SDK 22.2.0): 1920x1080.
+
+### `vi::CreateRecordingLayer` and recording-layer toggles
+
+- **Symptom:** SIGSEGV reading address 0 at `sdk+0x3cbbc4` (`CreateLayerImpl`, right after `am::GetSelfController()`), called from `nn::vi::CreateRecordingLayer` (`sdk+0x3cc024` ← `main+0x656694`) with `&g_display` and `{1280, 720, 2}`.
+- **Cause:** a game that creates a separate recording layer for Horizon's video capture calls `nn::vi::CreateRecordingLayer(Layer**, Display*, const LayerCreationSettings*)` (and `SetRecordingLayerEnabled` / SDK 17+ `SetRecordingLayerCompositionEnabled`), all of which call `nn::am::GetSelfController()` and dereference the null pointer because the host never initializes the applet self controller.
+- **Fix:** `hle_vi.c` takes over all three calls and returns a distinct static recording layer (`&g_rec_layer`). `vi::GetNativeWindow` maps `&g_rec_layer` to the shared off-screen native window handle (`dm_native_window_offscreen_handle` in `hle_misc.c`), so NVN windows created on it take `hle_nvn.c`'s off-screen path (dropping presents without pacing or interfering with the main display), while main-layer size, crop and extended swap-interval mutators ignore `&g_rec_layer`.
+- **Found on:** Everybody 1-2-Switch! (01006F900BF8E000, SDK 11.4.2, version 1.0.1; no profile in this repository; [issue #4646](https://github.com/seedds/nxnative/issues/4646)).
 
 ### vi layer and display calls without vi service objects
 
@@ -2486,6 +2526,14 @@ Other games with a built-in IPv4 LAN mode can reuse this backend when their Swit
 - **Cause:** the frame pacing measured a frame period of 0 (`main+0x5926a8`: the clock difference between two frames). The host freezes the guest clock in the background but its threads went on, so two frames read the same time.
 - **Fix:** guest reads of the system counter (the `cntpct` gate, `svc GetSystemTick`) now wait while the app is in the background (`hle_os.c` `guest_clock_read_wait`); host work and the keyboard freeze ([The software keyboard blocks only its caller](#the-software-keyboard-blocks-only-its-caller)) keep the frozen clock.
 - **Found on:** [Super Mario Galaxy 2](../../dm/games/0100FD8022DAA000/README.md) (one of two causes; the other is [Focus handling mode decides whether focus changes are notified](#focus-handling-mode-decides-whether-focus-changes-are-notified)).
+
+### A 32-bit game runs on while it is suspended
+
+- **Symptom:** a 32-bit game in the background, behind an applet that suspends it, or in the Mac's focus pause keeps its threads busy, and its frame pacing measures frame times of 0. On its return it may freeze, as a 64-bit game did ([Guest clock reads wait while the app is in the background](#guest-clock-reads-wait-while-the-app-is-in-the-background)).
+- **Cause:** the host suspends a game by freezing its clock and holding its threads at their next counter read or system call. Both waits are in the 64-bit gate (`gate_dispatch`, `hle.c`). Translated 32-bit code enters through `arm32_read_cntpct` and `arm32_svc_dispatch`, which had neither: the clock stopped and the threads ran on. Only `GetSystemTick` as a system call waited, in `svc_dispatch`.
+- **Fix:** general (`hle_arm32.c`): the 32-bit counter read waits (`guest_clock_wait`), and a system call waits before it returns to the game (`guest_applet_wait`), each for the same reasons as in the 64-bit gate. Its counter reads are still not counted in `dm_clock_reads`, so the clock waits' prediction ([Clock waits sleep to their predicted end](threads.md#clock-waits-sleep-to-their-predicted-end)) stays off for a 32-bit game.
+- **Check:** `t_arm32_memory` ("the game suspended"): a counter read, `SleepThread` and an IPC request under each of the five reasons, a thread in host work, and a frame loop that goes to the background for 0.2 s. Before, nothing was held, and about 70 of its 100 frames measured 0.
+- **Found on:** reading the code; no game was run and no report is known.
 
 ### Cryptographically random bytes
 
