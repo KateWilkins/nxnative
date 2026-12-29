@@ -154,6 +154,132 @@ struct GameHostView: UIViewControllerRepresentable {
 //
 // The game log says "curved mirror:" when a queue is installed or removed, on the first frame shown, the first time a frame is skipped and why,
 // and a count every 600 frames presented, so a headset run shows whether frames reach the curve.
+
+// DM_STEREO_DIAG=1 trace only (read from the environment, which main.m fills from Documents/env.txt): timestamps of the curved
+// mirror's drawable queue creation, texture/material swap and nextDrawable calls, to see their order. Logs only; changes nothing.
+enum CurvedDiag {
+    static let on = ProcessInfo.processInfo.environment["DM_STEREO_DIAG"] == "1"
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var materialSwaps = 0
+    nonisolated(unsafe) private static var nextDrawables = 0
+    nonisolated(unsafe) private static var seq = 0
+    static func event(_ what: String) {
+        guard on else { return }
+        lock.lock(); seq += 1; let n = seq
+        if what.hasPrefix("material") { materialSwaps += 1 }
+        let swaps = materialSwaps
+        lock.unlock()
+        vision_log("curved diag: #\(n) t=\(String(format: "%.3f", CACurrentMediaTime())) \(what) (material swaps so far \(swaps))")
+    }
+    static func queueCreated(_ d: TextureResource.DrawableQueue.Descriptor) {
+        guard on else { return }
+        event("DrawableQueue created: descriptor pixelFormat=\(d.pixelFormat.rawValue) size=\(d.width)x\(d.height) usage=\(d.usage.rawValue) mipmapsMode=\(d.mipmapsMode) count=not part of DrawableQueue.Descriptor")
+    }
+    static func nextDrawable(ok: Bool) {
+        guard on else { return }
+        lock.lock(); nextDrawables += 1; let n = nextDrawables; let swaps = materialSwaps; lock.unlock()
+        if n <= 5 || !ok && n % 60 == 0 {
+            event("nextDrawable #\(n) \(ok ? "ok" : "failed")\(swaps == 0 ? " BEFORE any material swap" : " after \(swaps) material swap(s)")")
+        }
+    }
+
+    private struct QueueCounts { var requests = 0, timeouts = 0, otherErrors = 0, successes = 0; var installed = CACurrentMediaTime() }
+    nonisolated(unsafe) private static var queues: [Int: QueueCounts] = [:]
+    nonisolated(unsafe) private static var lastStereoTeardown: CFTimeInterval?
+    nonisolated(unsafe) private static var stereoTeardowns = 0
+    nonisolated(unsafe) private static var totalTimeouts = 0
+
+    static func detail(_ what: @autoclosure () -> String) {
+        guard on else { return }
+        lock.lock()
+        let last = lastStereoTeardown, downs = stereoTeardowns
+        lock.unlock()
+        let since = last.map { String(format: "%.3fms", (CACurrentMediaTime() - $0) * 1000) } ?? "never"
+        let wall = ISO8601DateFormatter.string(from: Date(), timeZone: .current, formatOptions: [.withInternetDateTime, .withFractionalSeconds])
+        event("\(what()) wall=\(wall) stereo_teardowns=\(downs) since_stereo_teardown=\(since)")
+    }
+
+    @MainActor static func objectID(_ object: AnyObject?) -> String {
+        guard on else { return "" }
+        guard let object else { return "nil" }
+        return String(format: "0x%llx", UInt64(UInt(bitPattern: Unmanaged.passUnretained(object).toOpaque())))
+    }
+
+    @MainActor static func stereoTeardown(left: LowLevelTexture?, right: LowLevelTexture?, reason: String) {
+        guard on else { return }
+        lock.lock()
+        lastStereoTeardown = CACurrentMediaTime()
+        stereoTeardowns += 1
+        lock.unlock()
+        detail("stereo LowLevelTexture teardown reason=\(reason) left=\(objectID(left)) right=\(objectID(right))")
+    }
+
+    static func queueChange(id: Int, installed: Bool) {
+        guard on else { return }
+        lock.lock()
+        var summary = ""
+        if installed {
+            if queues[id] == nil { queues[id] = QueueCounts() }
+            summary = "queue-instance=\(id) installed"
+        } else if let q = queues.removeValue(forKey: id) {
+            summary = "queue-instance=\(id) removed requests=\(q.requests) successes=\(q.successes) timeouts=\(q.timeouts) other_errors=\(q.otherErrors)"
+        } else {
+            summary = "queue-instance=\(id) removed requests=0 successes=0 timeouts=0 other_errors=0"
+        }
+        lock.unlock()
+        detail(summary)
+    }
+
+    static func queueResult(id: Int, error: Error?, started: CFTimeInterval) {
+        guard on else { return }
+        let message = error?.localizedDescription ?? ""
+        // The queue enables allowsNextDrawableTimeout; a timeout is the error observed on the headset.
+        let timeout = error != nil && (message.localizedCaseInsensitiveContains("timeout") || message.localizedCaseInsensitiveContains("timed out"))
+        lock.lock()
+        var q = queues[id] ?? QueueCounts()
+        q.requests += 1
+        if error == nil { q.successes += 1 }
+        else if timeout { q.timeouts += 1; totalTimeouts += 1 }
+        else { q.otherErrors += 1 }
+        // The queue may already have been replaced while this request was waiting; keep its final counts only for this log.
+        if queues[id] != nil { queues[id] = q }
+        let total = totalTimeouts
+        lock.unlock()
+        if error != nil {
+            let kind = timeout ? "nextDrawable timeout" : "nextDrawable error"
+            detail("\(kind) queue-instance=\(id) queue_timeouts=\(q.timeouts) total_timeouts=\(total) queue_errors=\(q.otherErrors) requests=\(q.requests) waited=\(String(format: "%.3f", (CACurrentMediaTime() - started) * 1000))ms queue_age=\(String(format: "%.3f", (CACurrentMediaTime() - q.installed) * 1000))ms error=\(message)")
+        } else if q.successes == 1 || total > 0 && q.requests == q.timeouts + q.otherErrors + 1 {
+            detail("nextDrawable first success queue-instance=\(id) queue_timeouts=\(q.timeouts) requests=\(q.requests)")
+        }
+    }
+
+    @MainActor static func materialState(_ picture: ModelEntity, root: Entity) -> String {
+        guard on else { return "" }
+        var materials: [String] = []
+        if let model = picture.model {
+            for m in model.materials {
+                if let u = m as? UnlitMaterial {
+                    materials.append("UnlitMaterial(texture=\(objectID(u.color.texture?.resource)))")
+                } else if let g = m as? ShaderGraphMaterial {
+                    var parts: [String] = []
+                    for name in ["leftEye", "rightEye"] {
+                        let value = g.getParameter(name: name)
+                        switch value {
+                        case .textureResource(let t)?: parts.append("\(name)=\(objectID(t))")
+                        case .texture(let t)?: parts.append("\(name)=\(objectID(t.resource))")
+                        default: parts.append("\(name)=none")
+                        }
+                    }
+                    materials.append("ShaderGraphMaterial(\(parts.joined(separator: ",")))")
+                } else {
+                    materials.append(String(describing: type(of: m)))
+                }
+            }
+        } else { materials.append("no-model") }
+        return "entity=\(objectID(picture))/id:\(picture.id) root=\(objectID(root))/id:\(root.id) parent=\(objectID(picture.parent)) scene=\(picture.scene != nil) materials=[\(materials.joined(separator: "; "))]"
+    }
+}
+
 final class VisionMirror: @unchecked Sendable {
     static let shared = VisionMirror()
 
@@ -217,20 +343,24 @@ final class VisionMirror: @unchecked Sendable {
             worker = t
             t.start()
         }
+        let diagID = queueID
         cond.broadcast()
         cond.unlock()
+        CurvedDiag.queueChange(id: diagID, installed: true)   // DM_STEREO_DIAG=1 trace only
         log("queue \(width)x\(height) \(Self.name(format)) installed")
     }
 
     func clear() {
         cond.lock()
         let had = queue != nil
+        let diagID = queueID
         queue = nil
         queueID += 1
         ready = nil
         let copied = _stats.copied
         cond.broadcast()
         cond.unlock()
+        if had { CurvedDiag.queueChange(id: diagID, installed: false) }   // DM_STEREO_DIAG=1 trace only
         if had { log("queue removed after \(copied) frames shown") }
     }
 
@@ -293,7 +423,10 @@ final class VisionMirror: @unchecked Sendable {
                 self.cond.lock(); if self.reading == slot { self.reading = nil }; self.cond.broadcast(); self.cond.unlock()
             }
             let drawable: TextureResource.Drawable
-            do { drawable = try queue.nextDrawable() } catch {
+            let diagStarted: CFTimeInterval = CurvedDiag.on ? CACurrentMediaTime() : 0
+            do { drawable = try queue.nextDrawable(); CurvedDiag.nextDrawable(ok: true); CurvedDiag.queueResult(id: id, error: nil, started: diagStarted) } catch {
+                CurvedDiag.nextDrawable(ok: false)
+                CurvedDiag.queueResult(id: id, error: error, started: diagStarted)
                 done()
                 skip("noDrawable", "no drawable from the queue: \(error.localizedDescription)")
                 cond.lock()
@@ -431,6 +564,7 @@ final class VisionStereoMirror: @unchecked Sendable {
         let hud: MTLTexture?
         let depthToken: UInt64
         let colorToken: UInt64
+        let depthExternal: Bool
     }
 
     private static func releaseTokens(_ frame: PendingFrame) {
@@ -461,6 +595,34 @@ final class VisionStereoMirror: @unchecked Sendable {
     @MainActor private var commands: MTLCommandQueue?
     @MainActor private var warpPipeline: MTLComputePipelineState?
     @MainActor private var flatPipeline: MTLComputePipelineState?
+    @MainActor private var flatResetPipeline: MTLComputePipelineState?
+    @MainActor private var flatReducePipeline: MTLComputePipelineState?
+    @MainActor private var flatDecidePipeline: MTLComputePipelineState?
+    @MainActor private var flatStateBuffer: MTLBuffer?
+    // Per-frame copy of the decide kernel's log fields (logKind, logSpread, seq, logFlat), so a later frame cannot overwrite
+    // them before this frame's completion handler reads them. Ring of 3: at most 2 frames are in flight.
+    @MainActor private var flatLogBuffers: [MTLBuffer] = []
+    @MainActor private var flatLogNext = 0
+    @MainActor private var flatFrameSeq: UInt64 = 0
+    // Flat gate scope: on for external (Vulkan) frames; NVN frames skip it unless DM_STEREO_FLAT_NVN=1.
+    static let flatDiagLock = NSLock()
+    nonisolated(unsafe) static var flatDiagLast: CFAbsoluteTime = 0
+    private static let flatGateForNVN = ProcessInfo.processInfo.environment["DM_STEREO_FLAT_NVN"] == "1"
+    static func flatGateEnabled(depthExternal: Bool) -> Bool { depthExternal || flatGateForNVN }
+
+    // Mirrors the tail of the Metal struct StereoFlatState (after atomic_uint hist[256]).
+    struct StereoFlatStateTail {
+        var count: UInt32 = 0
+        var flat: UInt32 = 0
+        var scale: Float = 1
+        var logKind: UInt32 = 0
+        var logSpread: Float = 0
+        var seq: UInt32 = 0
+        var logFlat: UInt32 = 0
+    }
+    static let flatBins = 256
+    static var flatTailOffset: Int { flatBins * MemoryLayout<UInt32>.stride }
+    static var flatStateBytes: Int { flatTailOffset + MemoryLayout<StereoFlatStateTail>.stride }
     @MainActor private var lastMode3D: Bool?
     @MainActor private var frameCount: UInt64 = 0
 
@@ -494,6 +656,7 @@ final class VisionStereoMirror: @unchecked Sendable {
 
     @MainActor
     func install(left: LowLevelTexture, right: LowLevelTexture, width: Int, height: Int) {
+        if CurvedDiag.on && self.left != nil { CurvedDiag.stereoTeardown(left: self.left, right: self.right, reason: "replaced by new stereo textures") }
         self.left = left
         self.right = right
         self.width = max(width, 1)
@@ -505,6 +668,7 @@ final class VisionStereoMirror: @unchecked Sendable {
     @MainActor
     func clear() {
         let had = left != nil
+        if CurvedDiag.on && had { CurvedDiag.stereoTeardown(left: left, right: right, reason: "stereo cleared") }
         left = nil
         right = nil
         lastMode3D = nil
@@ -524,10 +688,10 @@ final class VisionStereoMirror: @unchecked Sendable {
 
     func enqueue(color: MTLTexture, colorEvent: MTLSharedEvent?, colorValue: UInt64,
                  depth: MTLTexture?, depthEvent: MTLSharedEvent?, depthValue: UInt64, reversedZ: Bool, hud: MTLTexture?,
-                 depthToken: UInt64, colorToken: UInt64) {
+                 depthToken: UInt64, colorToken: UInt64, depthExternal: Bool) {
         let frame = PendingFrame(color: color, colorEvent: colorEvent, colorValue: colorValue,
                                  depth: depth, depthEvent: depthEvent, depthValue: depthValue, reversedZ: reversedZ, hud: hud,
-                                 depthToken: depthToken, colorToken: colorToken)
+                                 depthToken: depthToken, colorToken: colorToken, depthExternal: depthExternal)
         lock.lock()
         let dropped = pending
         pending = frame
@@ -554,6 +718,23 @@ final class VisionStereoMirror: @unchecked Sendable {
                   let ff = library.makeFunction(name: "stereo_copy_flat") else { return false }
             warpPipeline = try device.makeComputePipelineState(function: wf)
             flatPipeline = try device.makeComputePipelineState(function: ff)
+            if let a = library.makeFunction(name: "stereo_flat_reset"),
+               let b = library.makeFunction(name: "stereo_flat_reduce"),
+               let c = library.makeFunction(name: "stereo_flat_decide") {
+                flatResetPipeline = try device.makeComputePipelineState(function: a)
+                flatReducePipeline = try device.makeComputePipelineState(function: b)
+                flatDecidePipeline = try device.makeComputePipelineState(function: c)
+            }
+            if flatStateBuffer == nil, let sb = device.makeBuffer(length: Self.flatStateBytes, options: .storageModeShared) {
+                memset(sb.contents(), 0, Self.flatStateBytes)
+                var tail = StereoFlatStateTail()
+                tail.scale = 1
+                withUnsafeBytes(of: tail) { sb.contents().advanced(by: Self.flatTailOffset).copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+                flatStateBuffer = sb
+            }
+            if flatLogBuffers.isEmpty {
+                flatLogBuffers = (0..<3).compactMap { _ in device.makeBuffer(length: MemoryLayout<StereoFlatStateTail>.stride, options: .storageModeShared) }
+            }
             return commands != nil
         } catch {
             vision_log("stereo portal: compute pipeline error: \(error.localizedDescription)")
@@ -613,7 +794,30 @@ final class VisionStereoMirror: @unchecked Sendable {
         let maxShift: Float = 0.0285 * strength
         let tg = MTLSize(width: 16, height: 16, depth: 1)
 
+        var flatLog: MTLBuffer? = nil
         if use3D, let depthTex = frame.depth {
+            let flatGate = Self.flatGateEnabled(depthExternal: frame.depthExternal)
+            if flatGate, let rb = flatResetPipeline, let rd = flatReducePipeline, let dc = flatDecidePipeline, let sb = flatStateBuffer {
+                encoder.setComputePipelineState(rb)
+                encoder.setBuffer(sb, offset: 0, index: 0)
+                encoder.dispatchThreads(MTLSize(width: Self.flatBins, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: Self.flatBins, height: 1, depth: 1))
+                encoder.memoryBarrier(scope: .buffers)   // dispatches in one encoder may overlap; the reduction must see the reset
+                encoder.setComputePipelineState(rd)
+                encoder.setTexture(depthTex, index: 0)
+                encoder.setBuffer(sb, offset: 0, index: 0)
+                var rev: UInt32 = frame.reversedZ ? 1 : 0
+                encoder.setBytes(&rev, length: 4, index: 1)
+                encoder.dispatchThreads(MTLSize(width: (depthTex.width + 1) / 2, height: (depthTex.height + 1) / 2, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+                encoder.memoryBarrier(scope: .buffers)
+                encoder.setComputePipelineState(dc)
+                encoder.setBuffer(sb, offset: 0, index: 0)
+                encoder.dispatchThreads(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
+                encoder.memoryBarrier(scope: .buffers)
+                if flatLogBuffers.count == 3 {
+                    flatLog = flatLogBuffers[flatLogNext]
+                    flatLogNext = (flatLogNext + 1) % 3
+                }
+            }
             encoder.setComputePipelineState(warpPipeline)
             encoder.setTexture(frame.color, index: 0)
             encoder.setTexture(depthTex, index: 1)
@@ -624,6 +828,7 @@ final class VisionStereoMirror: @unchecked Sendable {
             var params = StereoParams(eye: 0, maxShift: maxShift,
                                       reversedZ: frame.reversedZ ? 1 : 0, decodeSRGB: decodeSRGB, hasHud: hudTex != nil ? 1 : 0)
             encoder.setBytes(&params, length: MemoryLayout<StereoParams>.size, index: 0)
+            encoder.setBuffer(flatGate ? flatStateBuffer : nil, offset: 0, index: 1)   // nil: the warp leaves maxShift unchanged
             let warpTg = MTLSize(width: 64, height: 1, depth: 1)
             encoder.dispatchThreads(MTLSize(width: min(lDst.width, rDst.width), height: min(lDst.height, rDst.height), depth: 1),
                                     threadsPerThreadgroup: warpTg)
@@ -638,6 +843,11 @@ final class VisionStereoMirror: @unchecked Sendable {
             }
         }
         encoder.endEncoding()
+        if let lb = flatLog, let sb = flatStateBuffer, let be = buffer.makeBlitCommandEncoder() {
+            // This frame's own copy of the decide output, read by its completion handler.
+            be.copy(from: sb, sourceOffset: Self.flatTailOffset, to: lb, destinationOffset: 0, size: MemoryLayout<StereoFlatStateTail>.stride)
+            be.endEncoding()
+        }
 
         if hudMaskDumpWanted, !hudMaskDumpDone, use3D, let hudTex = frame.hud {
             hudMaskFrames += 1
@@ -658,12 +868,29 @@ final class VisionStereoMirror: @unchecked Sendable {
             Engine.screenshotFeedback("Screenshot not saved")
         }
 
-        struct Keep: @unchecked Sendable { let c: AnyObject; let d: AnyObject?; let h: AnyObject? }
-        let keep = Keep(c: frame.color, d: frame.depth, h: frame.hud)
+        struct Keep: @unchecked Sendable { let c: AnyObject; let d: AnyObject?; let h: AnyObject?; let f: MTLBuffer? }
+        let keep = Keep(c: frame.color, d: frame.depth, h: frame.hud, f: flatLog)
         let depthToken = frame.depthToken
         let colorToken = frame.colorToken
+        let flatDiag = CurvedDiag.on   // DM_STEREO_DIAG=1
+        flatFrameSeq += 1
+        let flatFrame = flatFrameSeq
         buffer.addCompletedHandler { done in
             withExtendedLifetime(keep) {}
+            if let fb = keep.f {
+                let tail = fb.contents().load(as: StereoFlatStateTail.self)
+                if tail.logKind == 1 { vision_log(String(format: "stereo portal: depth flat -> window plane (spread %.4f)", tail.logSpread)) }
+                else if tail.logKind == 2 { vision_log(String(format: "stereo portal: depth 3D again (spread %.4f)", tail.logSpread)) }
+                if flatDiag {
+                    VisionStereoMirror.flatDiagLock.lock()
+                    let now = CFAbsoluteTimeGetCurrent()
+                    if now - VisionStereoMirror.flatDiagLast >= 1.0 {
+                        VisionStereoMirror.flatDiagLast = now
+                        vision_log(String(format: "stereo portal: flat gate frame %llu seq %u spread %.4f state %@", flatFrame, tail.seq, tail.logSpread, tail.logFlat != 0 ? "flat" : "3D"))
+                    }
+                    VisionStereoMirror.flatDiagLock.unlock()
+                }
+            }
             if depthToken != 0 { vision_stereo_release_depth(depthToken) }
             if colorToken != 0 { vision_stereo_release_color(colorToken) }
             releaseFlight()
@@ -1189,6 +1416,93 @@ final class VisionStereoMirror: @unchecked Sendable {
     // Single-pass dual-eye stereo warp: 64x1 horizontal tiles cooperatively cache linearized portal depth along the row,
     // check tile-wide HUD presence and depth range, and warp both eyes while keeping the exact 36-step search,
     // occlusion/disocclusion fallback, portal border fade, and flat HUD handling.
+
+    // Flat-depth gate: a depth snapshot whose content barely varies (title, story screens, or a depth buffer wiped before the snapshot)
+    // would otherwise be pushed as one sheet to the far limit. Measure the spread of portal depth over the snapshot on the GPU, and scale
+    // the warp's shift toward 0 while it is flat, so the picture sits on the window plane. No CPU readback on the frame path.
+    // STEREO_FLAT_BINS bins of portal depth. Spread = portal depth span between the 10th and 90th percentile of the histogram, so a few
+    // outlier pixels (Galaxy story screens: 2 of 25 probes differ from the flat background) do not count as depth.
+    // Thresholds, from the diag7 pre-wipe 5x5 probes (p90 - p10 of portal depth): title and flat story screens 0.0000; the two-plane
+    // story screens (samples 57-115, planes 0.2658 and 0.2790) 0.0132; gameplay 0.1983 (sample 116) and up. Flat below 0.020 (margin
+    // 0.0068 above the story screens); stays flat until the spread exceeds 0.040 (margin 0.158 below the lowest gameplay sample).
+    // 256 bins resolve spread to 1/256 = 0.0039, so neither threshold falls between bins. Scale moves by 1/12 per frame.
+    #define STEREO_FLAT_BINS 256
+    #define STEREO_FLAT_ENTER 0.020
+    #define STEREO_FLAT_LEAVE 0.040
+    struct StereoFlatState {
+        atomic_uint hist[STEREO_FLAT_BINS]; // portal depth histogram
+        uint count;
+        uint flat;            // 1 = currently classified flat
+        float scale;          // multiplier applied to maxShift, ramped over 12 frames
+        uint logKind;         // 0 none, 1 became flat, 2 became 3D
+        float logSpread;
+        uint seq;             // frames decided so far
+        uint logFlat;         // classification after this frame's decision
+    };
+
+    kernel void stereo_flat_reset(device StereoFlatState &st [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+        if (i == 0) st.count = 0;
+        if (i < STEREO_FLAT_BINS) atomic_store_explicit(&st.hist[i], 0u, memory_order_relaxed);
+    }
+
+    // Every 2nd pixel in each direction; each threadgroup builds its own histogram and adds it to the global one once.
+    kernel void stereo_flat_reduce(texture2d<float, access::read> depthTex [[texture(0)]],
+                                   device StereoFlatState &st [[buffer(0)]],
+                                   constant uint &reversedZ [[buffer(1)]],
+                                   uint2 gid [[thread_position_in_grid]],
+                                   uint2 tid [[thread_position_in_threadgroup]],
+                                   uint2 tptg [[threads_per_threadgroup]]) {
+        uint ti = tid.y * tptg.x + tid.x;
+        uint tn = tptg.x * tptg.y;
+        threadgroup atomic_uint local[STEREO_FLAT_BINS];
+        for (uint k = ti; k < STEREO_FLAT_BINS; k += tn) atomic_store_explicit(&local[k], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint2 p = gid * 2u;
+        if (p.x < depthTex.get_width() && p.y < depthTex.get_height()) {
+            float d = portal_depth(depthTex.read(p).r, reversedZ);
+            if (isfinite(d)) {
+                d = clamp(d, 0.0f, 1.0f);
+                uint bin = min(uint(d * float(STEREO_FLAT_BINS)), uint(STEREO_FLAT_BINS - 1));
+                atomic_fetch_add_explicit(&local[bin], 1u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = ti; k < STEREO_FLAT_BINS; k += tn) {
+            uint c = atomic_load_explicit(&local[k], memory_order_relaxed);
+            if (c) atomic_fetch_add_explicit(&st.hist[k], c, memory_order_relaxed);
+        }
+    }
+
+    kernel void stereo_flat_decide(device StereoFlatState &st [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+        if (i != 0) return;
+        uint total = 0;
+        for (uint k = 0; k < STEREO_FLAT_BINS; k++) total += atomic_load_explicit(&st.hist[k], memory_order_relaxed);
+        st.count = total;
+        float spread = 0.0;
+        if (total > 0) {
+            uint lo = 0, hi = STEREO_FLAT_BINS - 1, acc = 0;
+            uint tlo = (total * 10u + 99u) / 100u, thi = (total * 90u + 99u) / 100u;
+            int foundLo = 0;
+            for (uint k = 0; k < STEREO_FLAT_BINS; k++) {
+                acc += atomic_load_explicit(&st.hist[k], memory_order_relaxed);
+                if (!foundLo && acc >= tlo) { lo = k; foundLo = 1; }
+                if (acc >= thi) { hi = k; break; }
+            }
+            spread = float(hi - lo) / float(STEREO_FLAT_BINS);
+        }
+        uint was = st.flat;
+        if (st.flat) { if (spread > STEREO_FLAT_LEAVE) st.flat = 0; }
+        else { if (spread < STEREO_FLAT_ENTER) st.flat = 1; }
+        float target = st.flat ? 0.0 : 1.0;
+        float step = 1.0 / 12.0;
+        if (st.scale < target) st.scale = min(target, st.scale + step);
+        else if (st.scale > target) st.scale = max(target, st.scale - step);
+        st.logKind = (st.flat != was) ? (st.flat ? 1u : 2u) : 0u;
+        st.logSpread = spread;
+        st.seq = st.seq + 1u;
+        st.logFlat = st.flat;
+    }
+
     kernel void stereo_warp(
         texture2d<float, access::sample> colorTex [[texture(0)]],
         texture2d<float, access::sample> depthTex [[texture(1)]],
@@ -1201,7 +1515,8 @@ final class VisionStereoMirror: @unchecked Sendable {
         uint2 tgid [[threadgroup_position_in_grid]],
         uint simd_lane [[thread_index_in_simdgroup]],
         uint simd_id [[simdgroup_index_in_threadgroup]],
-        uint simd_size [[threads_per_simdgroup]])
+        uint simd_size [[threads_per_simdgroup]],
+        device StereoFlatState *flatState [[buffer(1)]])
     {
         constexpr uint TG_W = 64;
         constexpr uint DEPTH_CACHE_MAX = 512;
@@ -1212,6 +1527,7 @@ final class VisionStereoMirror: @unchecked Sendable {
         float dWf = float(dW);
         int dWMax = int(dW) - 1;
         float maxS = p.maxShift;
+        if (flatState) maxS *= clamp(flatState->scale, 0.0f, 1.0f);
         float backoff = max(3.5 / dWf, 5.0 / float(max(colorTex.get_width(), 1u)));
         float halo = max(maxS, backoff);
         float uvY = (float(gid.y) + 0.5) / float(outH);
@@ -1368,7 +1684,7 @@ final class VisionStereoMirror: @unchecked Sendable {
 func vision_present_stereo(_ colorRaw: UnsafeMutableRawPointer?, _ colorEventRaw: UnsafeMutableRawPointer?, _ colorValue: UInt64,
                            _ depthRaw: UnsafeMutableRawPointer?, _ depthEventRaw: UnsafeMutableRawPointer?, _ depthValue: UInt64,
                            _ reversedZ: Int32, _ hudRaw: UnsafeMutableRawPointer?,
-                           _ depthToken: UInt64, _ colorToken: UInt64) {
+                           _ depthToken: UInt64, _ colorToken: UInt64, _ depthExternal: Int32) {
     let releaseBoth = {
         if depthToken != 0 { vision_stereo_release_depth(depthToken) }
         if colorToken != 0 { vision_stereo_release_color(colorToken) }
@@ -1383,5 +1699,5 @@ func vision_present_stereo(_ colorRaw: UnsafeMutableRawPointer?, _ colorEventRaw
     VisionStereoMirror.shared.enqueue(color: colorTex, colorEvent: colorEvent, colorValue: colorValue,
                                       depth: depthTex, depthEvent: depthEvent, depthValue: depthValue,
                                       reversedZ: reversedZ != 0, hud: hudTex,
-                                      depthToken: depthToken, colorToken: colorToken)
+                                      depthToken: depthToken, colorToken: colorToken, depthExternal: depthExternal != 0)
 }

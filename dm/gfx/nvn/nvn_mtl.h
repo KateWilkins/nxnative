@@ -4,6 +4,9 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 
 void mtl_init(void);
 void mtl_vbuf_stats(uint64_t *resolve, uint64_t *reuse, uint64_t *set, uint64_t *skip, uint64_t *copies, uint64_t *copy_bytes);
@@ -134,6 +137,71 @@ uint64_t mtl_ext_tex(void *tex);
 // texture leaves the residency set and the present path's references once every present committed so far has completed on the GPU. Each mtl_ext_tex takes one of these
 void mtl_ext_tex_release(uint64_t serial);
 uint64_t mtl_present_ext(uint64_t serial, double period, void *ev, uint64_t ev_val, const int crop[4], int origin_ll);   // crop: x, y, w, h of the texture to show (NULL = all of it)
+#if defined(TARGET_OS_VISION) && TARGET_OS_VISION
+// Stereo 3D depth tracking & snapshot sync for external producers (dm/gfx/vk); visionOS only.
+int mtl_stereo_tracking(void);
+void mtl_stereo_ext_pass_begin(void *depth_tex, unsigned long level, unsigned long slice, unsigned long layers,
+                               int load_action, double clear_depth, int dontcare,
+                               int ncolors, const uint32_t *color_fmts);
+void mtl_stereo_ext_draw(int depth_test, unsigned mtl_cmp_fn, int depth_write);
+void mtl_stereo_ext_pass_end(void);
+// Pre-wipe depth capture (Vulkan games that clear depth by drawing a full-screen quad late in the frame).
+// note_draw: every draw of an external depth pass, before it is encoded. colour_off: the pipeline writes no colour.
+// rect: the draw's viewport intersect scissor (have_rect 0 = unknown). pass_region: union so far in this pass. area: render area.
+int mtl_stereo_ext_note_draw(void *depth_tex, int depth_write, unsigned mtl_cmp_fn, int colour_off,
+                              int have_rect, double x0, double y0, double x1, double y1,
+                              int pass_region_state, double px0, double py0, double px1, double py1,
+                              double ax, double ay, double aw, double ah);
+// note_draw returns 1 when this draw is a depth wipe whose pre-wipe copy should be taken now (before the draw is encoded).
+// wipe_copy: right after that, with the pass's encoder ended and its attachments stored by the mid-pass split, copy the depth into this frame's slot.
+void mtl_stereo_ext_wipe_copy(void *cb, void *depth_tex);
+// After an external depth pass has ended and its encoder is closed: record the pass's region for the wipe coverage test (no copy).
+void mtl_stereo_ext_pass_copy(void *cb, void *depth_tex);
+// present_enqueue of an external frame, before its depth is picked: seal the pre-wipe state recorded since the previous external present.
+void mtl_stereo_ext_frame_seal(void);
+void mtl_stereo_ext_depth_clear(void *depth_tex, unsigned long level, unsigned long slice, double clear_depth);
+int mtl_stereo_ext_take_depth_wait(void **out_ev, uint64_t *out_val);
+// DM_STEREO_DIAG=1 only (viewport/scissor diagnostic): 0 unless the flag is set, so callers skip gathering when it is off
+int mtl_stereo_diag_enabled(void);
+// while stereo tracking is on: the current external depth pass's Vulkan render area, and (DM_STEREO_DIAG=1 only) its colour attachments (root texture, size, format)
+void mtl_stereo_ext_pass_area(int32_t x, int32_t y, uint32_t w, uint32_t h, int ncolors, void *const *color_tex,
+                              const unsigned long *color_w, const unsigned long *color_h, const uint32_t *color_fmts);
+// while stereo tracking is on, once at the end of an external depth pass: union of viewport[i] intersect scissor[i] over its depth-writing draws, rounded outward.
+// state: 1 = rectangle recorded, 2 = every draw was clipped away, 3 = unknown (the fallback rejects this depth)
+void mtl_stereo_ext_pass_region(int state, double x0, double y0, double x1, double y1);
+// DM_STEREO_DIAG=1 only: a depth-writing draw of the current external depth pass: its viewports (nvp x 6 floats: x, y, w, h, minDepth, maxDepth) and scissors (nsc x 4 ints: x, y, w, h)
+void mtl_stereo_ext_draw_geom(const float *vp, uint32_t nvp, const int32_t *sc, uint32_t nsc);
+// DM_STEREO_DIAG=1 trace only: 5x5 depth probe on the Vulkan command buffer after a depth pass (rect_kind 1 = recorded region, otherwise render area)
+void mtl_stereo_diag_pass_probe(void *cb, void *depth_tex, int rect_kind, double x0, double y0, double x1, double y1);
+// DM_STEREO_DIAG=1 trace only: a depth-writing draw with compare ALWAYS; vertices: nv x nf floats, note explains missing vertices
+void mtl_stereo_diag_fulldepth_draw(double x0, double y0, double x1, double y1, int nv, int nf, const float *verts, const char *note);
+// DM_STEREO_DIAG=1 trace only: depth probe at an existing mid-pass split (adds no split), and decoded details of the preceding full-depth candidate
+void mtl_stereo_diag_split_probe(void *cb, void *depth_tex, int rect_kind, double x0, double y0, double x1, double y1);
+void mtl_stereo_diag_fulldepth_detail(const char *detail);
+// a blit, copy or resolve recorded this frame (src/dst: root textures; rects as x0, y0, x1, y1, which may be reversed for a mirrored blit)
+void mtl_stereo_ext_copy(const char *op, void *src, int src_swap, unsigned long sw, unsigned long sh, uint32_t sfmt,
+                         void *dst, int dst_swap, unsigned long dw, unsigned long dh, uint32_t dfmt,
+                         int sx0, int sy0, int sx1, int sy1, int dx0, int dy0, int dx1, int dy1);
+// DM_STEREO_DIAG=1 only: Vulkan passes with no depth attachment, or whose draws write no depth.
+#define MTL_SDG_SAMPLES 8
+typedef struct { void *tex; unsigned long w, h; uint32_t fmt; int swap; unsigned long level; } mtl_sdg_tex;
+typedef struct { uint32_t binding; uint64_t stride; int n; int nfloat[6]; float f[6][8]; const char *note; } mtl_sdg_vb;
+typedef struct { int stage, set, binding; uint32_t n; float f[16]; } mtl_sdg_const;
+typedef struct {
+    uint32_t count, inst, first; int kind;   // kind: 0 non-indexed, 1 indexed, 2 indirect
+    int nvb, vb_more; mtl_sdg_vb vb[4];
+    int npush; mtl_sdg_const push[3];
+    int nuni, uni_more; mtl_sdg_const uni[4];
+    char vs[17], fs[17];
+} mtl_sdg_detail;
+void mtl_stereo_ext_cpass_begin(int32_t x, int32_t y, uint32_t w, uint32_t h, int has_depth, int ncolors, const mtl_sdg_tex *colors);
+void mtl_stereo_ext_cpass_end(void);
+// returns 0 if not recorded; otherwise 1, plus 2 when the pass writes a swapchain image, plus 4 when this draw samples a scene colour
+int mtl_stereo_ext_cpass_draw(int depth_write, const float *vp, uint32_t nvp, const int32_t *sc, uint32_t nsc,
+                              const mtl_sdg_tex *samples, uint32_t nsamples, int samples_more);
+int mtl_stereo_ext_cpass_samples(const mtl_sdg_tex *samples, uint32_t nsamples, int samples_more);
+int mtl_stereo_ext_cpass_detail(const mtl_sdg_detail *detail);
+#endif
 void mtl_present_layer(uint32_t w, uint32_t h);   // a sized vi layer (hle_vi.c): the picture's shape instead of the display's 16:9
 void mtl_set_fstep_fine(int on);                   // late frames at a 30 fps cap's hold 2 are shown on the 60 Hz link at frame latency 2 (hle_nvn.c fstep_tick)
 void mtl_set_vrr_fps(int fps);                     // active Switch 2 VRR rate from vi::SetLayerExtendedSwapInterval (0 = none; hle_nvn.c)

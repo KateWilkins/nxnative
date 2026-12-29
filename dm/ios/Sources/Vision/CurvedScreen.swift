@@ -215,6 +215,7 @@ final class CurvedScreenEntity {
     // Asks for a texture queue for this frame format and size; it is made after a few scene updates (sceneUpdated).
     private func requestTexture(_ frame: (width: Int, height: Int, hdr: Bool), key: String) {
         teardownStereo()
+        if CurvedDiag.on { CurvedDiag.detail("request 2D texture key=\(key) \(CurvedDiag.materialState(picture, root: root))") }
         mirror.clear()   // the old queue's texture is leaving the mesh
         wanted = frame
         textureKey = key
@@ -265,7 +266,9 @@ final class CurvedScreenEntity {
             try material.setParameter(name: "leftEye", value: .textureResource(leftRes))
             try material.setParameter(name: "rightEye", value: .textureResource(rightRes))
             material.faceCulling = .none
+            if CurvedDiag.on { CurvedDiag.detail("swap 3D before \(CurvedDiag.materialState(picture, root: root)) incoming=ShaderGraphMaterial(leftEye=\(CurvedDiag.objectID(leftRes)),rightEye=\(CurvedDiag.objectID(rightRes))) lowLevel=\(CurvedDiag.objectID(left)),\(CurvedDiag.objectID(right))") }
             if var model = picture.model { model.materials = [material]; picture.model = model }
+            if CurvedDiag.on { CurvedDiag.detail("swap 3D after \(CurvedDiag.materialState(picture, root: root))") }
             textureState = .ready
             VisionStereoMirror.shared.install(left: left, right: right, width: width, height: height)
         } catch {
@@ -347,15 +350,22 @@ final class CurvedScreenEntity {
         let source: MTLPixelFormat = frame.hdr ? .rgba16Float : .bgra8Unorm
         do {
             let seed = try TextureResource(image: Self.black, options: .init(semantic: frame.hdr ? .hdrColor : .color, mipmapsMode: .none))
-            let queue = try TextureResource.DrawableQueue(VisionMirror.queueDescriptor(width: frame.width, height: frame.height, sourceFormat: source))
+            let descriptor = VisionMirror.queueDescriptor(width: frame.width, height: frame.height, sourceFormat: source)
+            CurvedDiag.queueCreated(descriptor)   // DM_STEREO_DIAG=1 trace only
+            let queue = try TextureResource.DrawableQueue(descriptor)
             seed.replace(withDrawables: queue)
+            CurvedDiag.event("seed texture replaced with drawables (queue attached to texture)")   // DM_STEREO_DIAG=1 trace only
             var material = UnlitMaterial(texture: seed)
             material.faceCulling = .none
+            if CurvedDiag.on { CurvedDiag.detail("swap 2D before \(CurvedDiag.materialState(picture, root: root)) incoming=UnlitMaterial(texture=\(CurvedDiag.objectID(seed)))") }
             if var model = picture.model { model.materials = [material]; picture.model = model }
+            if CurvedDiag.on { CurvedDiag.detail("swap 2D after \(CurvedDiag.materialState(picture, root: root))") }
+            CurvedDiag.event("material swapped onto the curved picture (model \(picture.model == nil ? "nil" : "set"), parent \(picture.parent == nil ? "nil" : "set"))")   // DM_STEREO_DIAG=1 trace only
             textureState = .ready
             mirror.install(queue, width: frame.width, height: frame.height, sourceFormat: source) { [weak self] in
                 DispatchQueue.main.async { MainActor.assumeIsolated { self?.replaceStuckQueue() } }
             }
+            CurvedDiag.event("mirror installed the queue")   // DM_STEREO_DIAG=1 trace only
         } catch {
             textureState = .none
             Engine.log("curved texture: \(error.localizedDescription)")
@@ -365,6 +375,7 @@ final class CurvedScreenEntity {
     // The mirror got no drawable for a second: make a new queue (and texture) and try again.
     private func replaceStuckQueue() {
         guard let frame = wanted else { return }
+        if CurvedDiag.on { CurvedDiag.detail("replacing stuck queue \(CurvedDiag.materialState(picture, root: root))") }
         Engine.log("curved: the texture queue gave no drawable for a second; making a new one")
         requestTexture(frame, key: textureKey)
     }

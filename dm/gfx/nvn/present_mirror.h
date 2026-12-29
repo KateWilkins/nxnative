@@ -25,6 +25,7 @@ typedef struct {
     void *hud_mask;         // id<MTLTexture> R8Unorm mask of the flat 2D HUD pixels (same ring slot and event as the depth snapshot); NULL if none
     uint64_t depth_token;   // consumer-sync release token for the depth/HUD ring slot (0 if none; release once via dm_stereo_release_depth)
     uint64_t color_token;   // consumer-sync release token for the stereo color ring slot (0 if none; release once via dm_stereo_release_color)
+    int depth_external;     // 1 when this frame was presented by an external producer (Vulkan), 0 for NVN frames
 } dm_stereo_depth_info;
 
 typedef void (*dm_present_stereo_fn)(void *color_texture, void *color_event, uint64_t color_value, const dm_stereo_depth_info *depth);

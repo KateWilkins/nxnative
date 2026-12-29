@@ -28,6 +28,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <math.h>
 #include <stdatomic.h>
+#include <stdarg.h>
 #include <time.h>
 
 int mtl_fps_target(void);   // nvn_mtl.m: 60, or 30 when the frame rate is halved
@@ -666,7 +667,157 @@ typedef struct {
 } dss_key_t;
 typedef struct { uint8_t used; dss_key_t k; __strong id<MTLDepthStencilState> dss; } dss_ent_t;
 static dss_ent_t g_dss_cache[256];   // replay is serial under g_qmu
+#if TARGET_OS_VISION
+// BEGIN TR vertex decode: pure decoding of bound vertex and index memory; used only by DM_STEREO_DIAG
+typedef struct { const uint8_t *data; uint64_t size; } tr_vbytes;
+typedef struct { uint32_t location, binding, offset, format; uint64_t stride; int per_instance; } tr_vattr;
+enum { TR_VF_UNSUPPORTED, TR_VF_F32, TR_VF_F16, TR_VF_U8N, TR_VF_S8N, TR_VF_U8, TR_VF_S8,
+       TR_VF_U16N, TR_VF_S16N, TR_VF_U16, TR_VF_S16, TR_VF_U32, TR_VF_S32, TR_VF_BGRA8N, TR_VF_BGRA8 };
+typedef struct { int type, comps, size; const char *name; } tr_vfmt;
+static tr_vfmt tr_vformat(uint32_t f) {
+    switch (f) {
+#define TR_F(fmt, type, n, bytes) case VK_FORMAT_##fmt: return (tr_vfmt){type, n, bytes, #fmt};
+        TR_F(R32_SFLOAT, TR_VF_F32, 1, 4) TR_F(R32G32_SFLOAT, TR_VF_F32, 2, 8)
+        TR_F(R32G32B32_SFLOAT, TR_VF_F32, 3, 12) TR_F(R32G32B32A32_SFLOAT, TR_VF_F32, 4, 16)
+        TR_F(R16_SFLOAT, TR_VF_F16, 1, 2) TR_F(R16G16_SFLOAT, TR_VF_F16, 2, 4)
+        TR_F(R16G16B16_SFLOAT, TR_VF_F16, 3, 6) TR_F(R16G16B16A16_SFLOAT, TR_VF_F16, 4, 8)
+        TR_F(R8G8B8A8_UNORM, TR_VF_U8N, 4, 4) TR_F(R8G8B8A8_SNORM, TR_VF_S8N, 4, 4)
+        TR_F(R8G8B8A8_UINT, TR_VF_U8, 4, 4) TR_F(R8G8B8A8_SINT, TR_VF_S8, 4, 4)
+        TR_F(R8G8B8A8_USCALED, TR_VF_U8, 4, 4) TR_F(R8G8B8A8_SSCALED, TR_VF_S8, 4, 4)
+        TR_F(B8G8R8A8_UNORM, TR_VF_BGRA8N, 4, 4)
+        TR_F(R16G16_UNORM, TR_VF_U16N, 2, 4) TR_F(R16G16_SNORM, TR_VF_S16N, 2, 4)
+        TR_F(R16G16_UINT, TR_VF_U16, 2, 4) TR_F(R16G16_SINT, TR_VF_S16, 2, 4)
+        TR_F(R16G16_USCALED, TR_VF_U16, 2, 4) TR_F(R16G16_SSCALED, TR_VF_S16, 2, 4)
+        TR_F(R16G16B16_UNORM, TR_VF_U16N, 3, 6) TR_F(R16G16B16_SNORM, TR_VF_S16N, 3, 6)
+        TR_F(R16G16B16_UINT, TR_VF_U16, 3, 6) TR_F(R16G16B16_SINT, TR_VF_S16, 3, 6)
+        TR_F(R16G16B16_USCALED, TR_VF_U16, 3, 6) TR_F(R16G16B16_SSCALED, TR_VF_S16, 3, 6)
+        TR_F(R16G16B16A16_UNORM, TR_VF_U16N, 4, 8) TR_F(R16G16B16A16_SNORM, TR_VF_S16N, 4, 8)
+        TR_F(R16G16B16A16_UINT, TR_VF_U16, 4, 8) TR_F(R16G16B16A16_SINT, TR_VF_S16, 4, 8)
+        TR_F(R16G16B16A16_USCALED, TR_VF_U16, 4, 8) TR_F(R16G16B16A16_SSCALED, TR_VF_S16, 4, 8)
+        TR_F(R32_UINT, TR_VF_U32, 1, 4) TR_F(R32_SINT, TR_VF_S32, 1, 4)
+        TR_F(R32G32_UINT, TR_VF_U32, 2, 8) TR_F(R32G32_SINT, TR_VF_S32, 2, 8)
+        TR_F(R32G32B32_UINT, TR_VF_U32, 3, 12) TR_F(R32G32B32_SINT, TR_VF_S32, 3, 12)
+        TR_F(R32G32B32A32_UINT, TR_VF_U32, 4, 16) TR_F(R32G32B32A32_SINT, TR_VF_S32, 4, 16)
+#undef TR_F
+        default: return (tr_vfmt){TR_VF_UNSUPPORTED, 0, 0, "unsupported"};
+    }
+}
+static float tr_vhalf(uint16_t h) {
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16, e = (h >> 10) & 31u, m = h & 1023u, bits;
+    if (!e) {
+        if (!m) bits = sign;
+        else {
+            e = 113;
+            while (!(m & 1024u)) { m <<= 1; e--; }
+            bits = sign | (e << 23) | ((m & 1023u) << 13);
+        }
+    } else if (e == 31) bits = sign | 0x7f800000u | (m << 13);
+    else bits = sign | ((e + 112) << 23) | (m << 13);
+    float f; memcpy(&f, &bits, 4); return f;
+}
+static int tr_vspan(uint64_t off, uint64_t n, uint64_t size) { return off <= size && n <= size - off; }
+static int tr_vdecode_attr(tr_vbytes vb, uint64_t bind_off, const tr_vattr *a, uint64_t vertex, double out[4], uint64_t *at) {
+    tr_vfmt f = tr_vformat(a->format);
+    if (!f.type || !vb.data) return 0;
+    uint64_t off = bind_off;
+    if (a->stride) {
+        if (vertex > (UINT64_MAX - off) / a->stride) return 0;
+        off += vertex * a->stride;
+    }
+    if (a->offset > UINT64_MAX - off) return 0;
+    off += a->offset;
+    if (!tr_vspan(off, (uint64_t)f.size, vb.size)) return 0;
+    const uint8_t *p = vb.data + off;
+    if (at) *at = off;
+    for (int c = 0; c < f.comps; c++) {
+        uint8_t u8; int8_t s8; uint16_t u16; int16_t s16; uint32_t u32; int32_t s32; float f32;
+        switch (f.type) {
+            case TR_VF_F32: memcpy(&f32, p + c * 4, 4); out[c] = f32; break;
+            case TR_VF_F16: memcpy(&u16, p + c * 2, 2); out[c] = tr_vhalf(u16); break;
+            case TR_VF_U8N: out[c] = p[c] / 255.0; break;
+            case TR_VF_S8N: memcpy(&s8, p + c, 1); out[c] = s8 / 127.0 < -1.0 ? -1.0 : s8 / 127.0; break;
+            case TR_VF_U8: out[c] = p[c]; break;
+            case TR_VF_S8: memcpy(&s8, p + c, 1); out[c] = s8; break;
+            case TR_VF_U16N: memcpy(&u16, p + c * 2, 2); out[c] = u16 / 65535.0; break;
+            case TR_VF_S16N: memcpy(&s16, p + c * 2, 2); out[c] = s16 / 32767.0 < -1.0 ? -1.0 : s16 / 32767.0; break;
+            case TR_VF_U16: memcpy(&u16, p + c * 2, 2); out[c] = u16; break;
+            case TR_VF_S16: memcpy(&s16, p + c * 2, 2); out[c] = s16; break;
+            case TR_VF_U32: memcpy(&u32, p + c * 4, 4); out[c] = u32; break;
+            case TR_VF_S32: memcpy(&s32, p + c * 4, 4); out[c] = s32; break;
+            case TR_VF_BGRA8N: u8 = p[c == 0 ? 2 : c == 2 ? 0 : c]; out[c] = u8 / 255.0; break;
+        }
+    }
+    return 1;
+}
+#define TR_VMAX 16
+#define TR_VSCAN 65536
+typedef struct { int kind; uint32_t count, first, first_instance; int32_t base; uint32_t isz; uint64_t ib_off; int restart; } tr_vdraw;
+typedef struct {
+    int n, comps; uint32_t scanned;
+    int have; uint64_t min_index, max_index;
+    uint32_t restarts;
+    struct { uint32_t raw; uint64_t index, at; double v[4]; } v[TR_VMAX];
+    const char *note;
+} tr_vresult;
+static void tr_vdecode_draw(const tr_vattr *a, tr_vbytes vb, uint64_t bind_off, tr_vbytes ib, const tr_vdraw *d, tr_vresult *r) {
+    memset(r, 0, sizeof *r); r->note = "";
+    tr_vfmt f = tr_vformat(a->format); r->comps = f.comps;
+    if (d->kind != 0 && d->kind != 1) { r->note = "indirect draw: arguments unavailable"; return; }
+    if (!f.type) { r->note = "unsupported position format"; return; }
+    if (d->kind == 1) {
+        if (d->isz != 1 && d->isz != 2 && d->isz != 4) { r->note = "unsupported index size"; return; }
+        if (!ib.data) { r->note = "index buffer not host-visible"; return; }
+        if (!tr_vspan(d->ib_off, ((uint64_t)d->first + d->count) * d->isz, ib.size)) { r->note = "index range out of bounds"; return; }
+    }
+    if (!vb.data) { r->note = "vertex buffer not host-visible"; return; }
+    for (uint32_t k = 0; k < d->count; k++) {
+        if (k >= TR_VSCAN) { r->note = "scan limited to first 65536 elements"; break; }
+        int64_t index = (int64_t)d->first + k; uint32_t raw = 0; r->scanned++;
+        if (d->kind == 1) {
+            memcpy(&raw, ib.data + d->ib_off + ((uint64_t)d->first + k) * d->isz, d->isz);
+            uint32_t restart = d->isz == 1 ? 0xffu : d->isz == 2 ? 0xffffu : 0xffffffffu;
+            if (d->restart && raw == restart) { r->restarts++; continue; }
+            index = (int64_t)raw + d->base;
+        }
+        if (index < 0) { r->note = "negative vertex index"; break; }
+        uint64_t vi = a->per_instance ? d->first_instance : (uint64_t)index;
+        if (!r->have || vi < r->min_index) r->min_index = vi;
+        if (!r->have || vi > r->max_index) r->max_index = vi;
+        r->have = 1;
+        if (r->n < TR_VMAX) {
+            int n = r->n;
+            if (!tr_vdecode_attr(vb, bind_off, a, vi, r->v[n].v, &r->v[n].at)) { r->note = "vertex attribute out of bounds"; break; }
+            r->v[n].raw = d->kind == 1 ? raw : (uint32_t)vi;
+            r->v[n].index = vi;
+            r->n++;
+        }
+    }
+}
+// position attribute: prefer names ending in Position/Pos, then the lowest location
+static int tr_vposition(const tr_vattr *attrs, uint32_t n, int shader_location) {
+    int low = -1;
+    for (uint32_t i = 0; i < n; i++) {
+        if (shader_location >= 0 && attrs[i].location == (uint32_t)shader_location) return (int)i;
+        if (low < 0 || attrs[i].location < attrs[low].location) low = (int)i;
+    }
+    return low;
+}
+// END TR vertex decode
+typedef struct {
+    int recorded; uint32_t nattr, total_attr, inst_mask;
+    tr_vattr attr[31];
+    int pos_location; char pos_name[64];
+    uint8_t color_mask[8], color_present, blend;
+    int raster_discard;
+} tr_vpipeline;
+#endif
 struct VkPipeline_T {
+#if TARGET_OS_VISION
+    tr_vpipeline *tr_diag;   // DM_STEREO_DIAG=1 only: layout and colour state retained at pipeline creation
+#endif
+#if TARGET_OS_VISION
+    uint8_t stereo_colour_off;   // stereo pre-wipe detection: the pipeline writes no colour (every colour write mask 0, or no colour attachment)
+#endif
     __strong id<MTLRenderPipelineState> pso; __strong id<MTLDepthStencilState> dss;
     const shinfo *vs, *fs; uint32_t vb_mask; uint8_t vb_slot[14]; uint32_t vb_stride[14];
     __strong id<MTLComputePipelineState> cpso; const shinfo *cs; MTLSize wg;
@@ -1983,6 +2134,18 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
             }
         }
         if (cb) memcpy(p->blend, cb->blendConstants, sizeof p->blend);
+#if TARGET_OS_VISION
+        {
+            int writes = 0;
+            for (uint32_t i = 0; i < ncol; i++) {
+                if (col_fmt[i] == VK_FORMAT_UNDEFINED) continue;
+                VkColorComponentFlags m = 0xf;
+                if (cb && i < cb->attachmentCount) m = cb->pAttachments[cb->attachmentCount > 1 ? i : 0].colorWriteMask;
+                if (m) writes = 1;
+            }
+            p->stereo_colour_off = !writes || (rs && rs->rasterizerDiscardEnable);
+        }
+#endif
         p->has_depth = fmt_has_depth(df); p->has_stencil = fmt_has_stencil(sf);
         if (p->has_depth) pd.depthAttachmentPixelFormat = df->pf;
         if (p->has_stencil) pd.stencilAttachmentPixelFormat = sf->pf;
@@ -2044,6 +2207,56 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
             g_n_pso++;
             if (geom_vp) OLOG("geometry viewport pipeline %s uses location %d and %u viewport(s)", keys, geom_vp - 1, p->nviewport);
         }
+#if TARGET_OS_VISION
+        if (mtl_stereo_diag_enabled()) {
+            tr_vpipeline *t = calloc(1, sizeof *t);
+            p->tr_diag = t;
+            if (t) {
+                t->recorded = 1; t->pos_location = -1;
+                const VkPipelineVertexInputStateCreateInfo *dvi = ci->pVertexInputState;
+                if (dvi) {
+                    t->total_attr = dvi->vertexAttributeDescriptionCount;
+                    for (uint32_t i = 0; i < dvi->vertexAttributeDescriptionCount && t->nattr < 31; i++) {
+                        const VkVertexInputAttributeDescription *at = &dvi->pVertexAttributeDescriptions[i];
+                        tr_vattr *a = &t->attr[t->nattr++];
+                        a->location = at->location; a->binding = at->binding; a->offset = at->offset; a->format = (uint32_t)at->format;
+                        for (uint32_t j = 0; j < dvi->vertexBindingDescriptionCount; j++)
+                            if (dvi->pVertexBindingDescriptions[j].binding == at->binding) {
+                                a->stride = dvi->pVertexBindingDescriptions[j].stride;
+                                a->per_instance = dvi->pVertexBindingDescriptions[j].inputRate == VK_VERTEX_INPUT_RATE_INSTANCE;
+                                break;
+                            }
+                    }
+                    int best = 0;
+                    NSArray<MTLVertexAttribute *> *inputs = pd.vertexFunction.functionType == MTLFunctionTypeVertex ? pd.vertexFunction.vertexAttributes : nil;
+                    for (MTLVertexAttribute *in in inputs) {
+                        NSString *name = in.name;
+                        if (!name) continue;
+                        NSString *low = name.lowercaseString;
+                        int score = 0;
+                        if ([low hasSuffix:@"position"] || [low hasSuffix:@"pos"]) score = 3;
+                        else if ([low containsString:@"position"]) score = 2;
+                        if ([low containsString:@"texel"] || [low containsString:@"texture"] || [low containsString:@"texcoord"]) score = 0;
+                        if (score > best) {
+                            best = score; t->pos_location = (int)in.attributeIndex;
+                            snprintf(t->pos_name, sizeof t->pos_name, "%s", name.UTF8String);
+                        }
+                    }
+                }
+                const VkPipelineColorBlendStateCreateInfo *cbd = ci->pColorBlendState;
+                for (uint32_t i = 0; i < 8; i++) {
+                    MTLRenderPipelineColorAttachmentDescriptor *ca = pd.colorAttachments[i];
+                    if (ca.pixelFormat == MTLPixelFormatInvalid) continue;
+                    t->color_present |= (uint8_t)(1u << i);
+                    MTLColorWriteMask m = ca.writeMask;
+                    t->color_mask[i] = (uint8_t)((m & MTLColorWriteMaskRed ? 1 : 0) | (m & MTLColorWriteMaskGreen ? 2 : 0) |
+                                                 (m & MTLColorWriteMaskBlue ? 4 : 0) | (m & MTLColorWriteMaskAlpha ? 8 : 0));
+                    if (cbd && cbd->attachmentCount && ca.blendingEnabled) t->blend |= (uint8_t)(1u << i);
+                }
+                t->raster_discard = ci->pRasterizationState && ci->pRasterizationState->rasterizerDiscardEnable;
+            }
+            }
+#endif
     }
     return p;
 }
@@ -2095,6 +2308,9 @@ VKB(vkDestroyPipeline, void, VkDevice d, VkPipeline p, const VkAllocationCallbac
     for (int i = 0; i < 3; i++) p->tess_vertex[i] = nil;
     for (uint32_t i = 0; i < p->nset; i++) dsl_put(p->set[i]);
     if (p->nviewport > 1) { free(p->vp); free(p->sc); }
+#if TARGET_OS_VISION
+    free(p->tr_diag);
+#endif
     free(p);
 }
 
@@ -2545,6 +2761,9 @@ typedef struct {
     id<MTLBuffer> vis; uint32_t nvis, cap;
     id<MTLCounterSampleBuffer> ts_buf; uint32_t nts, ts_cap, ts_seg_start;
     uint32_t nwrites, write_cap; query_write *writes;
+#if TARGET_OS_VISION
+    uint32_t wipe_splits, wipe_limit;
+#endif
 } subq_t;
 typedef struct { uint64_t offset; uint32_t count, isz, restart, inst; int32_t base; uint32_t first_inst; } fan_p;   // vk_fan.metal's Fan
 typedef struct { const void *cmd; uint64_t at; VkBuffer ib; fan_p p; } fan_job;   // an indexed fan converted ahead (fan_prepare): its arguments at s->fan_out + at, its indices 32 bytes on
@@ -2564,6 +2783,17 @@ typedef struct {
     // for a copy or dispatch in the middle of the pass and is resumed (loading the attachments) at the next draw
     MTLRenderPassDescriptor *rpd; const fmt_t *rt_color[8]; MTLStoreAction st_col[8], st_d, st_s; int cut;
     VkRect2D rp_area; id<MTLTexture> rp_res[8];   // deferred partial resolves until final end_rp
+#if TARGET_OS_VISION
+    int sdg_cp_active, sdg_cp_detail;   // DM_STEREO_DIAG=1 colour-only pass recording
+    // stereo tracking: union of the current depth pass's depth-writing viewport/scissor intersections, pushed once at the final pass end
+    struct vk_stereo_region {
+        int active, cached, seen, valid, invalid;
+        uint32_t nv, ns;
+        double x0, y0, x1, y1;
+        double vp[MAX_VIEWPORTS][4];
+        VkRect2D sc[MAX_VIEWPORTS];
+    } sreg;
+#endif
     VkQueryPool aq; uint32_t aq_first;   // the occlusion query running (occ_start)
     uint32_t sdyn[3][2]; int sdyn_set[3], s_dirty;   // dynamic stencil compare mask / write mask / reference, front and back (C_STENCIL)
     float blend[4], bias[3], db[2], db_cur[2]; int have_blend, have_bias, have_db, db_live, d_dirty;   // dynamic blend constants, depth bias and depth bounds (C_DYN); db_live/db_cur: encoder's active bounds
@@ -2631,17 +2861,63 @@ static int rect_covers_tex(VkRect2D area, id<MTLTexture> t, NSUInteger level) {
            (int64_t)area.offset.x + area.extent.width >= (int64_t)w &&
            (int64_t)area.offset.y + area.extent.height >= (int64_t)h;
 }
+#if TARGET_OS_VISION
+static void vk_stereo_region_flush(rs_t *s) {
+    struct vk_stereo_region *r = &s->sreg;
+    if (r->active && r->seen) {
+        if (r->invalid) mtl_stereo_ext_pass_region(3, 0, 0, 0, 0);
+        else if (r->valid) mtl_stereo_ext_pass_region(1, r->x0, r->y0, r->x1, r->y1);
+        else mtl_stereo_ext_pass_region(2, 0, 0, 0, 0);
+    }
+    r->active = 0; r->cached = 0; r->seen = 0; r->valid = 0; r->invalid = 0;
+}
+#endif
 // final: the pass's own store actions; otherwise everything is stored, to be loaded again when the pass resumes, and resolved: with no draw after the interruption no
 // other encoder is opened, so this one is the pass's last
 static void end_rp(rs_t *s, int final) {
     MTLRenderPassDescriptor *d = s->rpd;
+#if TARGET_OS_VISION
+    int tr_was_open = s->re != nil;
+#endif
     if (s->re) {
         for (int i = 0; i < 8; i++) if (d.colorAttachments[i].texture) [s->re setColorStoreAction:final ? s->st_col[i] : keep(s->st_col[i]) atIndex:i];
         if (d.depthAttachment.texture) [s->re setDepthStoreAction:final ? s->st_d : keep(s->st_d)];
         if (d.stencilAttachment.texture) [s->re setStencilStoreAction:final ? s->st_s : MTLStoreActionStore];
         [s->re endEncoding]; s->re = nil;
     }
+#if TARGET_OS_VISION
+    // DM_STEREO_DIAG=1: read depth only where the renderer already splits this pass; never split an encoder for the trace
+    if (!final && d && tr_was_open && d.depthAttachment.texture && mtl_stereo_diag_enabled()) {
+        struct vk_stereo_region *tr = &s->sreg;
+        int kind = tr->active && tr->seen && !tr->invalid && tr->valid ? 1 : 4;
+        if (!s->be && !s->ce) {
+            if (kind == 1) mtl_stereo_diag_split_probe((__bridge void *)s->cb, (__bridge void *)d.depthAttachment.texture, 1, tr->x0, tr->y0, tr->x1, tr->y1);
+            else mtl_stereo_diag_split_probe((__bridge void *)s->cb, (__bridge void *)d.depthAttachment.texture, 4, s->rp_area.offset.x, s->rp_area.offset.y,
+                                            s->rp_area.offset.x + (double)s->rp_area.extent.width, s->rp_area.offset.y + (double)s->rp_area.extent.height);
+        }
+    }
+#endif
     if (!final || !d) return;
+#if TARGET_OS_VISION
+    if (d.depthAttachment.texture && mtl_stereo_diag_enabled()) {   // DM_STEREO_DIAG trace: 5x5 depth probe after this pass, before its region is flushed
+        end_blit(s); end_comp(s);   // no other encoder may be open on the command buffer
+        struct vk_stereo_region *tr = &s->sreg;
+        int kind = tr->active && tr->seen ? (tr->invalid ? 3 : tr->valid ? 1 : 0) : 0;
+        if (kind == 1) mtl_stereo_diag_pass_probe((__bridge void *)s->cb, (__bridge void *)d.depthAttachment.texture, 1, tr->x0, tr->y0, tr->x1, tr->y1);
+        else mtl_stereo_diag_pass_probe((__bridge void *)s->cb, (__bridge void *)d.depthAttachment.texture, 4, s->rp_area.offset.x, s->rp_area.offset.y,
+                                        s->rp_area.offset.x + (double)s->rp_area.extent.width, s->rp_area.offset.y + (double)s->rp_area.extent.height);
+    }
+    if (d.depthAttachment.texture) {
+        vk_stereo_region_flush(s);
+        end_blit(s); end_comp(s);
+        mtl_stereo_ext_pass_copy((__bridge void *)s->cb, (__bridge void *)d.depthAttachment.texture);
+        mtl_stereo_ext_pass_end();
+    }
+    if (mtl_stereo_diag_enabled()) {
+        mtl_stereo_ext_cpass_end();
+        s->sdg_cp_active = 0; s->sdg_cp_detail = 0;
+    }
+#endif
     for (int i = 0; i < 8; i++) {
         id<MTLTexture> dst = s->rp_res[i];
         if (!dst) continue;
@@ -2696,6 +2972,31 @@ static void occ_start(rs_t *s) {
     query_record(q, s->aq, s->aq_first, q->nvis, QW_OCC);
     [s->re setVisibilityResultMode:MTLVisibilityResultModeCounting offset:q->nvis * 8]; q->nvis++;
 }
+#if TARGET_OS_VISION
+// Each kept-wipe split reopens the render encoder and takes another visibility slot when an occlusion query is active.
+enum { VK_WIPE_VIS_RESERVE = 4 };
+static uint64_t g_vk_wipe_cap_skips;
+static uint64_t g_vk_wipe_cap_last_log;
+
+static void vk_stereo_wipe_reserve(subq_t *q) {
+    if (!mtl_stereo_tracking()) return;
+    q->wipe_limit = VK_WIPE_VIS_RESERVE;
+    if (q->cap) q->cap += VK_WIPE_VIS_RESERVE;   // a submit without occlusion queries needs no visibility buffer
+}
+
+static int vk_stereo_wipe_split_allow(subq_t *q) {
+    if (q && q->wipe_splits < q->wipe_limit) { q->wipe_splits++; return 1; }
+    uint64_t n = __atomic_add_fetch(&g_vk_wipe_cap_skips, 1, __ATOMIC_RELAXED);
+    uint64_t now = now_ns(), last = __atomic_load_n(&g_vk_wipe_cap_last_log, __ATOMIC_RELAXED);
+    if (!last || now - last >= 5000000000ULL) {
+        __atomic_store_n(&g_vk_wipe_cap_last_log, now, __ATOMIC_RELAXED);
+        LOG("[vk] pre-wipe split limit reached (%u per submit, %llu skipped so far): this wipe is not captured",
+            q ? q->wipe_limit : 0, (unsigned long long)n);
+    }
+    return 0;
+}
+#endif
+
 static void load_rp(rs_t *s) {
     end_blit(s); end_comp(s);
     MTLRenderPassDescriptor *d = s->rpd;
@@ -2718,6 +3019,155 @@ static void resume_rp(rs_t *s) { load_rp(s); reopen_rp(s); }
 // DontCare load stores whatever the tiles held (t_vk_dontcare; docs/reference/rendering.md, "Attachments opened with LOAD_OP_DONT_CARE")
 static void clear_attachment_rects(rs_t *s, const VkClearAttachment *a, const VkClearRect *rects, uint32_t n);
 static MTLStoreAction store_a(VkAttachmentStoreOp o) { return o == VK_ATTACHMENT_STORE_OP_DONT_CARE ? MTLStoreActionDontCare : MTLStoreActionStore; }
+#if TARGET_OS_VISION
+static void vk_stereo_pass_begin(MTLRenderPassDescriptor *d, uint32_t layers, int was_clear, double clear_depth, MTLStoreAction st_d) {
+    if (!d || !d.depthAttachment.texture || !mtl_stereo_tracking()) return;
+    uint32_t cfmt[8]; int nc = 0;
+    for (int i = 0; i < 8; i++) if (d.colorAttachments[i].texture) cfmt[nc++] = (uint32_t)d.colorAttachments[i].texture.pixelFormat;
+    mtl_stereo_ext_pass_begin((__bridge void *)d.depthAttachment.texture, (unsigned long)d.depthAttachment.level,
+                              (unsigned long)d.depthAttachment.slice, (unsigned long)layers,
+                              was_clear ? MTLLoadActionClear : (int)d.depthAttachment.loadAction,
+                              was_clear ? clear_depth : d.depthAttachment.clearDepth,
+                              st_d == MTLStoreActionDontCare, nc, cfmt);
+}
+// depth and colour roots for stereo tracking
+static const void *vk_stereo_root(id<MTLTexture> t, NSUInteger *lv) {
+    while (t.parentTexture) { if (lv) *lv += t.parentRelativeLevel; t = t.parentTexture; }
+    return (__bridge const void *)t;
+}
+// DM_STEREO_DIAG: colour attachments; whenever stereo tracking is on: the render area of the depth pass just begun
+static void vk_stereo_pass_area(rs_t *s, MTLRenderPassDescriptor *d) {
+    s->sreg.active = 0; s->sreg.cached = 0; s->sreg.seen = 0; s->sreg.valid = 0; s->sreg.invalid = 0;
+    if (!d || !d.depthAttachment.texture || !mtl_stereo_tracking()) return;
+    void *ctex[8]; unsigned long cw[8], ch[8]; uint32_t cf[8]; int nc = 0;
+    if (mtl_stereo_diag_enabled()) {
+        for (int i = 0; i < 8; i++) {
+            id<MTLTexture> t = d.colorAttachments[i].texture; if (!t) continue;
+            NSUInteger lv = d.colorAttachments[i].level;
+            ctex[nc] = (void *)vk_stereo_root(t, &lv);
+            cw[nc] = (unsigned long)MAX(t.width >> d.colorAttachments[i].level, 1u); ch[nc] = (unsigned long)MAX(t.height >> d.colorAttachments[i].level, 1u);
+            cf[nc] = (uint32_t)t.pixelFormat; nc++;
+        }
+    }
+    mtl_stereo_ext_pass_area(s->rp_area.offset.x, s->rp_area.offset.y, s->rp_area.extent.width, s->rp_area.extent.height, nc, ctex, cw, ch, cf);
+    s->sreg.active = 1;
+}
+// Accumulates, without locks or allocation, the union over depth-writing draws of viewport i intersect scissor i. Unchanged state skips recomputation.
+static void vk_stereo_region_accum(rs_t *s, VkPipeline p) {
+    uint32_t max_vp = max_viewports();
+    uint32_t nv = (p->eds & EDS_VP_COUNT) && s->vp_n ? umin(s->vp_n, max_vp) : p->nviewport;
+    uint32_t ns = (p->eds & EDS_SC_COUNT) && s->sc_n ? umin(s->sc_n, max_vp) : p->nviewport;
+    nv = umin(nv, (uint32_t)MAX_VIEWPORTS); ns = umin(ns, (uint32_t)MAX_VIEWPORTS);
+    struct vk_stereo_region *r = &s->sreg;
+    r->seen = 1;
+    int same = r->cached && r->nv == nv && r->ns == ns;
+    double vp[MAX_VIEWPORTS][4]; VkRect2D sc[MAX_VIEWPORTS];
+    for (uint32_t i = 0; i < nv; i++) {
+        if (p->vp) { const MTLViewport *v = &p->vp[i]; vp[i][0] = v->originX; vp[i][1] = v->originY; vp[i][2] = v->width; vp[i][3] = v->height; }
+        else if (s->have_vp >> i & 1) { const VkViewport *v = &s->vp[i]; vp[i][0] = v->x; vp[i][1] = v->y; vp[i][2] = v->width; vp[i][3] = v->height; }
+        else { vp[i][0] = 0; vp[i][1] = 0; vp[i][2] = s->rt_w; vp[i][3] = s->rt_h; }
+        if (same && (r->vp[i][0] != vp[i][0] || r->vp[i][1] != vp[i][1] || r->vp[i][2] != vp[i][2] || r->vp[i][3] != vp[i][3])) same = 0;
+    }
+    for (uint32_t i = 0; i < ns; i++) {
+        sc[i] = p->sc ? p->sc[i] : s->have_sc >> i & 1 ? s->sc[i] : (VkRect2D){{0, 0}, {s->rt_w, s->rt_h}};
+        if (same && (r->sc[i].offset.x != sc[i].offset.x || r->sc[i].offset.y != sc[i].offset.y ||
+                     r->sc[i].extent.width != sc[i].extent.width || r->sc[i].extent.height != sc[i].extent.height)) same = 0;
+    }
+    if (same) return;
+    r->cached = 1; r->nv = nv; r->ns = ns;
+    const double ax0 = (double)s->rp_area.offset.x, ay0 = (double)s->rp_area.offset.y;
+    const double ax1 = ax0 + (double)s->rp_area.extent.width, ay1 = ay0 + (double)s->rp_area.extent.height;
+    if (nv == 0 || nv != ns) r->invalid = 1;
+    for (uint32_t i = 0; i < nv; i++) {
+        for (int k = 0; k < 4; k++) r->vp[i][k] = vp[i][k];
+        if (i >= ns) continue;
+        r->sc[i] = sc[i];
+        double x = r->vp[i][0], y = r->vp[i][1], w = r->vp[i][2], h = r->vp[i][3];
+        if (!isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h)) { r->invalid = 1; continue; }
+        const VkRect2D *sc = &r->sc[i];
+        double sx0 = (double)sc->offset.x, sy0 = (double)sc->offset.y;
+        double sx1 = sx0 + (double)sc->extent.width, sy1 = sy0 + (double)sc->extent.height;
+        double x0 = fmax(fmin(x, x + w), sx0), x1 = fmin(fmax(x, x + w), sx1);
+        double y0 = fmax(fmin(y, y + h), sy0), y1 = fmin(fmax(y, y + h), sy1);   // a negative height spans y+h .. y
+        if (x1 <= x0 || y1 <= y0) continue;
+        // a draw wholly outside the render area writes nothing and must not widen the union
+        if (fmin(x1, ax1) <= fmax(x0, ax0) || fmin(y1, ay1) <= fmax(y0, ay0)) continue;
+        x0 = floor(x0); y0 = floor(y0); x1 = ceil(x1); y1 = ceil(y1);
+        if (!r->valid) { r->valid = 1; r->x0 = x0; r->y0 = y0; r->x1 = x1; r->y1 = y1; }
+        else { r->x0 = fmin(r->x0, x0); r->y0 = fmin(r->y0, y0); r->x1 = fmax(r->x1, x1); r->y1 = fmax(r->y1, y1); }
+    }
+}
+// the viewports and scissors the draw uses, resolved as apply_viewports does (pipeline static state, else dynamic state, else the full render target)
+// viewport[i] intersect scissor[i], unioned, for the pre-wipe check (same resolution as vk_stereo_region_accum)
+static int vk_stereo_note_wipe(rs_t *s, VkPipeline p, int dwrite, unsigned cmp) {
+    if (!s->rpd || !s->rpd.depthAttachment.texture) return 0;
+    uint32_t max_vp = max_viewports();
+    uint32_t nv = (p->eds & EDS_VP_COUNT) && s->vp_n ? umin(s->vp_n, max_vp) : p->nviewport;
+    uint32_t ns = (p->eds & EDS_SC_COUNT) && s->sc_n ? umin(s->sc_n, max_vp) : p->nviewport;
+    nv = umin(nv, (uint32_t)MAX_VIEWPORTS); ns = umin(ns, (uint32_t)MAX_VIEWPORTS);
+    double ux0 = 0, uy0 = 0, ux1 = 0, uy1 = 0; int have = 0;
+    if (nv && nv == ns) for (uint32_t i = 0; i < nv; i++) {
+        double x, y, w, h;
+        if (p->vp) { const MTLViewport *v = &p->vp[i]; x = v->originX; y = v->originY; w = v->width; h = v->height; }
+        else if (s->have_vp >> i & 1) { const VkViewport *v = &s->vp[i]; x = v->x; y = v->y; w = v->width; h = v->height; }
+        else { x = 0; y = 0; w = s->rt_w; h = s->rt_h; }
+        VkRect2D r = p->sc ? p->sc[i] : s->have_sc >> i & 1 ? s->sc[i] : (VkRect2D){{0, 0}, {s->rt_w, s->rt_h}};
+        double x0 = fmax(fmin(x, x + w), (double)r.offset.x), x1 = fmin(fmax(x, x + w), (double)r.offset.x + r.extent.width);
+        double y0 = fmax(fmin(y, y + h), (double)r.offset.y), y1 = fmin(fmax(y, y + h), (double)r.offset.y + r.extent.height);
+        if (!isfinite(x0) || !isfinite(y0) || !isfinite(x1) || !isfinite(y1) || x1 <= x0 || y1 <= y0) continue;
+        if (!have) { have = 1; ux0 = x0; uy0 = y0; ux1 = x1; uy1 = y1; }
+        else { ux0 = fmin(ux0, x0); uy0 = fmin(uy0, y0); ux1 = fmax(ux1, x1); uy1 = fmax(uy1, y1); }
+    }
+    struct vk_stereo_region *pr = &s->sreg;
+    int pst = pr->active && pr->seen ? (pr->invalid ? 3 : pr->valid ? 1 : 2) : 0;
+    return mtl_stereo_ext_note_draw((__bridge void *)s->rpd.depthAttachment.texture, dwrite, cmp, p->stereo_colour_off,
+                             have, ux0, uy0, ux1, uy1, pst, pr->x0, pr->y0, pr->x1, pr->y1,
+                             s->rp_area.offset.x, s->rp_area.offset.y, s->rp_area.extent.width, s->rp_area.extent.height);
+}
+static void vk_stereo_draw_geom(rs_t *s, VkPipeline p, int dwrite) {
+    if (!dwrite || !s->rpd || !s->rpd.depthAttachment.texture || !mtl_stereo_tracking()) return;
+    if (s->sreg.active) vk_stereo_region_accum(s, p);
+    if (!mtl_stereo_diag_enabled()) return;
+    uint32_t max_vp = max_viewports();
+    float vp[MAX_VIEWPORTS * 6]; int32_t sc[MAX_VIEWPORTS * 4];
+    uint32_t nv = (p->eds & EDS_VP_COUNT) && s->vp_n ? umin(s->vp_n, max_vp) : p->nviewport;
+    uint32_t ns = (p->eds & EDS_SC_COUNT) && s->sc_n ? umin(s->sc_n, max_vp) : p->nviewport;
+    nv = umin(nv, (uint32_t)MAX_VIEWPORTS); ns = umin(ns, (uint32_t)MAX_VIEWPORTS);
+    for (uint32_t i = 0; i < nv; i++) {
+        float *o = vp + 6 * i;
+        if (p->vp) { const MTLViewport *v = &p->vp[i]; o[0] = v->originX; o[1] = v->originY; o[2] = v->width; o[3] = v->height; o[4] = v->znear; o[5] = v->zfar; }
+        else if (s->have_vp >> i & 1) { const VkViewport *v = &s->vp[i]; o[0] = v->x; o[1] = v->y; o[2] = v->width; o[3] = v->height; o[4] = v->minDepth; o[5] = v->maxDepth; }
+        else { o[0] = 0; o[1] = 0; o[2] = s->rt_w; o[3] = s->rt_h; o[4] = 0; o[5] = 1; }
+    }
+    for (uint32_t i = 0; i < ns; i++) {
+        VkRect2D r = p->sc ? p->sc[i] : s->have_sc >> i & 1 ? s->sc[i] : (VkRect2D){{0, 0}, {s->rt_w, s->rt_h}};
+        int32_t *o = sc + 4 * i; o[0] = r.offset.x; o[1] = r.offset.y; o[2] = (int32_t)r.extent.width; o[3] = (int32_t)r.extent.height;
+    }
+    mtl_stereo_ext_draw_geom(vp, nv, sc, ns);
+}
+static void vk_stereo_copy(const char *op, VkImage a, VkImage b, int sx0, int sy0, int sx1, int sy1, int dx0, int dy0, int dx1, int dy1) {
+    if (!a || !b || !mtl_stereo_diag_enabled()) return;
+    mtl_stereo_ext_copy(op, (__bridge void *)a->tex, a->swap, a->w, a->h, a->tex ? (uint32_t)a->tex.pixelFormat : 0,
+                        (__bridge void *)b->tex, b->swap, b->w, b->h, b->tex ? (uint32_t)b->tex.pixelFormat : 0,
+                        sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1);
+}
+// DM_STEREO_DIAG=1 only: colour-only Vulkan passes and the textures their draws sample
+static void vk_stereo_cpass_begin(rs_t *s, MTLRenderPassDescriptor *d, const int *swap) {
+    if (!mtl_stereo_diag_enabled()) return;
+    s->sdg_cp_active = 0; s->sdg_cp_detail = 0;
+    if (!d) return;
+    mtl_sdg_tex colors[8]; int nc = 0;
+    for (int i = 0; i < 8; i++) {
+        id<MTLTexture> t = d.colorAttachments[i].texture; if (!t) continue;
+        NSUInteger lv = d.colorAttachments[i].level;
+        colors[nc++] = (mtl_sdg_tex){(void *)vk_stereo_root(t, NULL), (unsigned long)MAX(t.width >> lv, 1u), (unsigned long)MAX(t.height >> lv, 1u),
+                                     (uint32_t)t.pixelFormat, swap ? swap[i] : 0, (unsigned long)lv};
+    }
+    mtl_stereo_ext_cpass_begin(s->rp_area.offset.x, s->rp_area.offset.y, s->rp_area.extent.width, s->rp_area.extent.height,
+                               d.depthAttachment.texture != nil, nc, colors);
+    s->sdg_cp_active = nc > 0;
+}
+#endif
 static void begin_rp(rs_t *s, const c_brp *c) {
     end_blit(s); end_comp(s);
     end_rp(s, 1); s->cut = 0;
@@ -2754,6 +3204,7 @@ static void begin_rp(rs_t *s, const c_brp *c) {
             }
         }
     }
+    int vk_d_was_clear = 0; double vk_d_clear_val = 1.0;
     if (rp->depth >= 0 && (uint32_t)rp->depth < fb->n) {
         int a = rp->depth; const ratt *at = &rp->att[a]; const fmt_t *f = fmt_of(at->fmt); id<MTLTexture> t = fb->v[a]->tex;
         w = umin(w, (uint32_t)t.width); h = umin(h, (uint32_t)t.height);
@@ -2761,12 +3212,19 @@ static void begin_rp(rs_t *s, const c_brp *c) {
         VkImageAspectFlags ds_partial = 0;
         if (fmt_has_depth(f)) {
             if (at->load == VK_ATTACHMENT_LOAD_OP_CLEAR && (uint32_t)a < c->nclear) {
+                vk_d_was_clear = 1; vk_d_clear_val = c->clear[a].depthStencil.depth;
                 if (full_ds) { d.depthAttachment.loadAction = MTLLoadActionClear; d.depthAttachment.clearDepth = c->clear[a].depthStencil.depth; }
                 else { d.depthAttachment.loadAction = MTLLoadActionLoad; ds_partial |= VK_IMAGE_ASPECT_DEPTH_BIT; }
             } else {
                 d.depthAttachment.loadAction = MTLLoadActionLoad;
             }
-            d.depthAttachment.texture = t; s->st_d = full_ds ? store_a(at->store) : MTLStoreActionStore; d.depthAttachment.storeAction = MTLStoreActionUnknown;
+            d.depthAttachment.texture = t;
+#if TARGET_OS_VISION
+            s->st_d = (full_ds && !mtl_stereo_tracking()) ? store_a(at->store) : MTLStoreActionStore;
+#else
+            s->st_d = full_ds ? store_a(at->store) : MTLStoreActionStore;
+#endif
+            d.depthAttachment.storeAction = MTLStoreActionUnknown;
         }
         if (fmt_has_stencil(f)) {
             if (at->sload == VK_ATTACHMENT_LOAD_OP_CLEAR && (uint32_t)a < c->nclear) {
@@ -2796,6 +3254,20 @@ static void begin_rp(rs_t *s, const c_brp *c) {
     re_state_reset(s);
     g_n_pass++;
     occ_start(s);
+#if TARGET_OS_VISION
+    vk_stereo_pass_begin(d, fb->layers, vk_d_was_clear, vk_d_clear_val, s->st_d);
+    vk_stereo_pass_area(s, d);
+    if (mtl_stereo_diag_enabled()) {
+        int sw[8] = {0};
+        for (uint32_t i = 0; i < 8 && i < rp->ncol; i++) {
+            int a = rp->col[i];
+            if (a >= 0 && (uint32_t)a < fb->n && fb->v[a] && fb->v[a]->img) sw[i] = fb->v[a]->img->swap;
+        }
+        vk_stereo_cpass_begin(s, d, sw);
+    }
+#else
+    (void)vk_d_was_clear; (void)vk_d_clear_val;
+#endif
 }
 static void begin_rend(rs_t *s, const c_brend *c) {
     end_blit(s); end_comp(s);
@@ -2834,18 +3306,26 @@ static void begin_rend(rs_t *s, const c_brend *c) {
             }
         }
     }
+    int vk_d_was_clear = 0; double vk_d_clear_val = 1.0;
     if (c->has_depth && c->depth.view && c->depth.view->tex) {
         const rend_att *at = &c->depth; const fmt_t *f = fmt_of(at->view->fmt); id<MTLTexture> t = at->view->tex;
         if (fmt_has_depth(f)) {
             any_att = 1; w = umin(w, (uint32_t)t.width); h = umin(h, (uint32_t)t.height);
             int full_d = c->layers == 1 && rect_covers_tex(c->area, t, 0);
             if (!resuming && at->load == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+                vk_d_was_clear = 1; vk_d_clear_val = at->clear.depthStencil.depth;
                 if (full_d) { d.depthAttachment.loadAction = MTLLoadActionClear; d.depthAttachment.clearDepth = at->clear.depthStencil.depth; }
                 else { d.depthAttachment.loadAction = MTLLoadActionLoad; pclears[npclear++] = (VkClearAttachment){.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT, .clearValue.depthStencil = at->clear.depthStencil}; }
             } else {
                 d.depthAttachment.loadAction = MTLLoadActionLoad;
             }
-            d.depthAttachment.texture = t; s->st_d = (!suspending && full_d) ? store_a(at->store) : MTLStoreActionStore; d.depthAttachment.storeAction = MTLStoreActionUnknown;
+            d.depthAttachment.texture = t;
+#if TARGET_OS_VISION
+            s->st_d = (!suspending && full_d && !mtl_stereo_tracking()) ? store_a(at->store) : MTLStoreActionStore;
+#else
+            s->st_d = (!suspending && full_d) ? store_a(at->store) : MTLStoreActionStore;
+#endif
+            d.depthAttachment.storeAction = MTLStoreActionUnknown;
             if (at->resolve_mode != VK_RESOLVE_MODE_NONE && at->resolve && at->resolve->tex) {
                 if (!suspending && full_d && rect_covers_tex(c->area, at->resolve->tex, 0)) {
                     d.depthAttachment.resolveTexture = at->resolve->tex;
@@ -2896,6 +3376,20 @@ static void begin_rend(rs_t *s, const c_brend *c) {
     re_state_reset(s);
     g_n_pass++;
     occ_start(s);
+#if TARGET_OS_VISION
+    vk_stereo_pass_begin(d, c->layers, vk_d_was_clear, vk_d_clear_val, s->st_d);
+    vk_stereo_pass_area(s, d);
+    if (mtl_stereo_diag_enabled()) {
+        int sw[8] = {0};
+        for (uint32_t i = 0; i < 8 && i < c->ncol; i++) {
+            VkImageView view = c->col[i].view;
+            if (view && view->img) sw[i] = view->img->swap;
+        }
+        vk_stereo_cpass_begin(s, d, sw);
+    }
+#else
+    (void)vk_d_was_clear; (void)vk_d_clear_val;
+#endif
 }
 // Bind the resources a shader's table row lists, for one stage (ST_*)
 static void put_buf(rs_t *s, int st, id<MTLBuffer> b, NSUInteger off, NSUInteger i) {
@@ -3153,6 +3647,504 @@ static void apply_viewports(rs_t *s, VkPipeline p) {
         s->sc_dirty = 0;
     }
 }
+#if TARGET_OS_VISION
+static uint32_t vk_stereo_cpass_read(id<MTLBuffer> b, uint64_t off, uint64_t avail, float *out, uint32_t n);
+static char *tr_vk_draw_detail(rs_t *s, int kind, uint32_t count, uint32_t first, int32_t base, uint32_t instances, uint32_t first_instance, const void *indirect);
+// DM_STEREO_DIAG=1 trace: a depth-writing draw whose depth compare is ALWAYS (a Wii-style full-screen depth clear is one of these).
+// Records the union of viewport[i] intersect scissor[i] and, for <= 6 vertices from host-visible buffers, the leading floats of each vertex.
+static void vk_stereo_trace_fulldepth(rs_t *s, int kind, uint32_t count, uint32_t first, int32_t base, uint32_t instances, uint32_t first_instance, const void *indirect) {
+    if (!mtl_stereo_diag_enabled() || !s->rpd || !s->rpd.depthAttachment.texture || !s->pipe) return;
+    VkPipeline p = s->pipe;
+    int dtest = p->has_depth && ((p->eds & EDS_DTEST) && s->have_dtest ? s->dtest : p->dtest);
+    int dwrite = dtest && ((p->eds & EDS_DWRITE) && s->have_dwrite ? s->dwrite : p->dwrite);
+    MTLCompareFunction dcmp = dtest ? ((p->eds & EDS_DCMP) && s->have_dcmp ? s->dcmp : p->dcmp) : MTLCompareFunctionAlways;
+    if (!dwrite || dcmp != MTLCompareFunctionAlways) return;
+    uint32_t max_vp = max_viewports();
+    uint32_t nv = (p->eds & EDS_VP_COUNT) && s->vp_n ? umin(s->vp_n, max_vp) : p->nviewport;
+    uint32_t ns = (p->eds & EDS_SC_COUNT) && s->sc_n ? umin(s->sc_n, max_vp) : p->nviewport;
+    nv = umin(nv, (uint32_t)MAX_VIEWPORTS); ns = umin(ns, (uint32_t)MAX_VIEWPORTS);
+    double ux0 = 0, uy0 = 0, ux1 = 0, uy1 = 0; int have = 0;
+    for (uint32_t i = 0; i < nv && i < ns; i++) {
+        double x, y, w, h;
+        if (p->vp) { const MTLViewport *v = &p->vp[i]; x = v->originX; y = v->originY; w = v->width; h = v->height; }
+        else if (s->have_vp >> i & 1) { const VkViewport *v = &s->vp[i]; x = v->x; y = v->y; w = v->width; h = v->height; }
+        else { x = 0; y = 0; w = s->rt_w; h = s->rt_h; }
+        VkRect2D r = p->sc ? p->sc[i] : s->have_sc >> i & 1 ? s->sc[i] : (VkRect2D){{0, 0}, {s->rt_w, s->rt_h}};
+        double x0 = fmax(fmin(x, x + w), (double)r.offset.x), x1 = fmin(fmax(x, x + w), (double)r.offset.x + r.extent.width);
+        double y0 = fmax(fmin(y, y + h), (double)r.offset.y), y1 = fmin(fmax(y, y + h), (double)r.offset.y + r.extent.height);
+        if (!isfinite(x0) || !isfinite(y0) || !isfinite(x1) || !isfinite(y1) || x1 <= x0 || y1 <= y0) continue;
+        if (!have) { have = 1; ux0 = x0; uy0 = y0; ux1 = x1; uy1 = y1; }
+        else { ux0 = fmin(ux0, x0); uy0 = fmin(uy0, y0); ux1 = fmax(ux1, x1); uy1 = fmax(uy1, y1); }
+    }
+    if (!have) { ux0 = uy0 = 0; ux1 = uy1 = 0; }
+    float verts[6 * 8]; int nvv = 0, nf = 0; const char *note = "";
+    uint64_t vi[6]; int nvi = 0;
+    if (kind == 2) note = "(indirect: vertices not captured)";
+    else if (count > 6) note = "(more than 6 vertices: not captured)";
+    else if (kind == 0) { for (uint32_t k = 0; k < count; k++) vi[nvi++] = (uint64_t)first + k; }
+    else {
+        VkBuffer ib = s->ib;
+        id<MTLBuffer> mb = ib && ib->mem ? (__bridge id<MTLBuffer>)atomic_load_explicit(&ib->mem->raw, memory_order_acquire) : nil;
+        uint64_t rel = ib ? (uint64_t)s->ibo + (uint64_t)first * s->isz : 0, bytes = (uint64_t)count * s->isz;
+        if (!mb || mb.storageMode != MTLStorageModeShared || (s->isz != 2 && s->isz != 4)) note = "(index buffer not host-visible)";
+        else if (rel > ib->size || bytes > ib->size - rel || ib->off > mb.length || rel + bytes > mb.length - ib->off) note = "(index buffer out of range)";
+        else {
+            const uint8_t *ptr = (const uint8_t *)mb.contents;
+            for (uint32_t k = 0; ptr && k < count; k++) {
+                uint32_t idx = 0;
+                if (s->isz == 2) { uint16_t i16; memcpy(&i16, ptr + ib->off + rel + k * 2, 2); idx = i16; } else memcpy(&idx, ptr + ib->off + rel + k * 4, 4);
+                int64_t v = (int64_t)idx + base;
+                if (v < 0) { note = "(index out of range)"; nvi = 0; break; }
+                vi[nvi++] = (uint64_t)v;
+            }
+        }
+    }
+    if (nvi) {   // first bound vertex binding
+        int b = -1;
+        for (uint32_t i = 0; i < 14; i++) if (p->vb_mask >> i & 1) { b = (int)i; break; }
+        VkBuffer vb = b >= 0 ? s->vb[b] : NULL;
+        id<MTLBuffer> mb = vb && vb->mem ? (__bridge id<MTLBuffer>)atomic_load_explicit(&vb->mem->raw, memory_order_acquire) : nil;
+        uint64_t stride = b < 0 ? 0 : ((p->eds & EDS_STRIDE) && (s->vb_smask >> b & 1)) ? s->vbs[b] : p->vb_stride[b];
+        if (!mb || mb.storageMode != MTLStorageModeShared) note = "(vertex buffer not host-visible)";
+        else for (int k = 0; k < nvi; k++) {
+            uint64_t rel = (uint64_t)s->vbo[b] + vi[k] * stride;
+            if (rel >= vb->size || vb->off > mb.length || rel >= mb.length - vb->off) { note = "(vertex buffer out of range)"; break; }
+            float tmp[8];
+            uint32_t n = vk_stereo_cpass_read(mb, vb->off + rel, vb->size - rel, tmp, 8);
+            if (!n) { note = "(vertex data not readable)"; break; }
+            if (!nf) nf = (int)n;
+            for (int c = 0; c < nf; c++) verts[nvv * 8 + c] = c < (int)n ? tmp[c] : 0;
+            nvv++;
+        }
+    }
+    mtl_stereo_diag_fulldepth_draw(ux0, uy0, ux1, uy1, nvv, nf, verts, note);
+    char *detail = tr_vk_draw_detail(s, kind, count, first, base, instances, first_instance, indirect);
+    if (detail) { mtl_stereo_diag_fulldepth_detail(detail); free(detail); }
+}
+// Reads up to n floats from a host-visible shared buffer without allocating or reading past either bound.
+static uint32_t vk_stereo_cpass_read(id<MTLBuffer> b, uint64_t off, uint64_t avail, float *out, uint32_t n) {
+    if (!mtl_stereo_diag_enabled() || !b) return 0;
+    if (b.storageMode != MTLStorageModeShared) return 0;
+    uint64_t len = (uint64_t)b.length;
+    if (off >= len) return 0;
+    if (avail > len - off) avail = len - off;
+    uint32_t k = (uint32_t)MIN((uint64_t)n, avail / 4);
+    if (!k) return 0;
+    @autoreleasepool {
+        const uint8_t *p = (const uint8_t *)b.contents;
+        if (!p) k = 0; else memcpy(out, p + off, (size_t)k * 4);
+    }
+    return k;
+}
+static const shinfo *vk_stereo_cpass_shader(VkPipeline p, int st) {
+    if (!mtl_stereo_diag_enabled()) return NULL;
+    switch (st) {
+        case ST_VERT: return p->vs;
+        case ST_FRAG: return p->fs;
+        case ST_TESS_CTRL: return p->tc;
+        case ST_TESS_EVAL: return p->te;
+        case ST_GEOM: return p->geom ? p->gs : NULL;
+        default: return NULL;
+    }
+}
+static void vk_stereo_cpass_draw(rs_t *s, VkPipeline p) {
+    if (!mtl_stereo_diag_enabled()) return;
+    if (!s->sdg_cp_active || !s->rpd) return;
+    s->sdg_cp_detail = 0;
+    int dwrite = 0;
+    if (s->rpd.depthAttachment.texture) {
+        int dtest = p->has_depth && ((p->eds & EDS_DTEST) && s->have_dtest ? s->dtest : p->dtest);
+        dwrite = dtest && ((p->eds & EDS_DWRITE) && s->have_dwrite ? s->dwrite : p->dwrite);
+        if (dwrite) {
+            mtl_stereo_ext_cpass_draw(1, NULL, 0, NULL, 0, NULL, 0, 0);
+            s->sdg_cp_active = 0;
+            return;
+        }
+    }
+    uint32_t max_vp = max_viewports();
+    float vp[MAX_VIEWPORTS * 6]; int32_t sc[MAX_VIEWPORTS * 4];
+    uint32_t nv = (p->eds & EDS_VP_COUNT) && s->vp_n ? umin(s->vp_n, max_vp) : p->nviewport;
+    uint32_t ns = (p->eds & EDS_SC_COUNT) && s->sc_n ? umin(s->sc_n, max_vp) : p->nviewport;
+    nv = umin(nv, (uint32_t)MAX_VIEWPORTS); ns = umin(ns, (uint32_t)MAX_VIEWPORTS);
+    for (uint32_t i = 0; i < nv; i++) {
+        float *o = vp + 6 * i;
+        if (p->vp) { const MTLViewport *v = &p->vp[i]; o[0] = v->originX; o[1] = v->originY; o[2] = v->width; o[3] = v->height; o[4] = v->znear; o[5] = v->zfar; }
+        else if (s->have_vp >> i & 1) { const VkViewport *v = &s->vp[i]; o[0] = v->x; o[1] = v->y; o[2] = v->width; o[3] = v->height; o[4] = v->minDepth; o[5] = v->maxDepth; }
+        else { o[0] = 0; o[1] = 0; o[2] = s->rt_w; o[3] = s->rt_h; o[4] = 0; o[5] = 1; }
+    }
+    for (uint32_t i = 0; i < ns; i++) {
+        VkRect2D r = p->sc ? p->sc[i] : s->have_sc >> i & 1 ? s->sc[i] : (VkRect2D){{0, 0}, {s->rt_w, s->rt_h}};
+        int32_t *o = sc + 4 * i; o[0] = r.offset.x; o[1] = r.offset.y; o[2] = (int32_t)r.extent.width; o[3] = (int32_t)r.extent.height;
+    }
+    int state = mtl_stereo_ext_cpass_draw(0, vp, nv, sc, ns, NULL, 0, 0);
+    if (!state) { s->sdg_cp_active = 0; return; }
+    // The textures this draw's shaders read, from the bound descriptor sets (direct bindings and argument buffers alike)
+    mtl_sdg_tex samples[MTL_SDG_SAMPLES]; uint32_t n = 0;
+    void *seen[32]; uint32_t nseen = 0;
+    for (int st = 0; st < ST_COUNT; st++) {
+        const shinfo *si = vk_stereo_cpass_shader(p, st);
+        if (!si) continue;
+        for (int i = 0; i < si->nres; i++) {
+            const shres *r = &si->res[i];
+            if (r->kind != 't' && r->kind != 'c' && r->kind != 'T') continue;
+            VkDescriptorSet ds = shader_set(s->set, p, r->set);
+            if (!ds || !ds->L || !ds->d) continue;
+            const VkDescriptorSetLayout L = ds->L;
+            int bi = r->binding < 128 ? L->idx[r->binding] : -1;
+            if (bi < 0 || (uint32_t)bi >= L->n || !L->b[bi].count) continue;
+            const lbind *lb = &L->b[bi];
+            if (lb->type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && lb->type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) continue;
+            uint32_t count = umin(r->count, lb->count);
+            for (uint32_t k = 0; k < count; k++) {
+                if (lb->base + k >= L->total) break;
+                id<MTLTexture> t = ds->d[lb->base + k].tex;
+                if (!t) continue;
+                void *root = (void *)vk_stereo_root(t, NULL);
+                uint32_t j = 0;
+                for (; j < nseen; j++) if (seen[j] == root) break;
+                if (j < nseen) continue;
+                if (nseen < 32) seen[nseen++] = root;
+                samples[n++] = (mtl_sdg_tex){root, (unsigned long)t.width, (unsigned long)t.height, (uint32_t)t.pixelFormat, 0, 0};
+                if (n == MTL_SDG_SAMPLES) {
+                    state = mtl_stereo_ext_cpass_samples(samples, n, 0);
+                    n = 0;
+                }
+            }
+        }
+    }
+    if (n) state = mtl_stereo_ext_cpass_samples(samples, n, 0);
+    s->sdg_cp_detail = (state & (2 | 4)) ? 1 : 0;
+}
+static void vk_stereo_cpass_constants(rs_t *s, VkPipeline p, mtl_sdg_detail *out, int vertex_only) {
+    if (!mtl_stereo_diag_enabled()) return;
+    mtl_sdg_detail *dp = out;
+    for (int st = 0; st < ST_COUNT; st++) {
+        if (vertex_only && st != ST_VERT) continue;
+        const shinfo *si = vk_stereo_cpass_shader(p, st);
+        if (!si) continue;
+        int pushed = 0;
+        for (int i = 0; i < si->nres; i++) {
+            const shres *r = &si->res[i];
+            if (r->kind == 'p' && !pushed) {
+                pushed = 1;
+                uint32_t bytes = umin(p->pc_size, 64);
+                if (bytes && dp->npush < 3) {
+                    mtl_sdg_const *c = &dp->push[dp->npush++];
+                    c->stage = st; c->n = (bytes + 3) / 4;
+                    memcpy(c->f, s->pc[st], bytes);
+                }
+            }
+            if (r->kind != 'u' && r->kind != 'U') continue;
+            VkDescriptorSet ds = shader_set(s->set, p, r->set);
+            if (!ds || !ds->L || !ds->d) continue;
+            const VkDescriptorSetLayout L = ds->L;
+            int bi = r->binding < 128 ? L->idx[r->binding] : -1;
+            if (bi < 0 || (uint32_t)bi >= L->n || !L->b[bi].count) continue;
+            const lbind *lb = &L->b[bi];
+            if (lb->type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && lb->type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) continue;
+            if (lb->base >= L->total) continue;
+            const desc_t *e = &ds->d[lb->base];
+            if (!e->buf) continue;
+            if (dp->nuni >= 4) { dp->uni_more = 1; continue; }
+            uint64_t off = e->off;
+            if (lb->dyn >= 0 && lb->dyn < 16) off += s->set[r->set].dyn[lb->dyn];
+            mtl_sdg_const c; memset(&c, 0, sizeof c);
+            c.stage = st; c.set = r->set; c.binding = r->binding;
+            c.n = vk_stereo_cpass_read(e->buf, off, 64, c.f, 16);
+            if (c.n) dp->uni[dp->nuni++] = c;
+        }
+    }
+}
+static void vk_stereo_cpass_detail(rs_t *s, int kind, uint32_t count, uint32_t inst, uint32_t first, int32_t base) {
+    if (!mtl_stereo_diag_enabled()) return;
+    if (!s->sdg_cp_active || !s->sdg_cp_detail || !s->pipe) return;
+    s->sdg_cp_detail = 0;
+    if (!mtl_stereo_ext_cpass_detail(NULL)) return;
+    VkPipeline p = s->pipe;
+    mtl_sdg_detail d; memset(&d, 0, sizeof d);
+    d.kind = kind; d.count = count; d.inst = inst; d.first = first;
+    if (p->vs) { memcpy(d.vs, p->vs->key, 16); d.vs[16] = 0; }
+    if (p->fs) { memcpy(d.fs, p->fs->key, 16); d.fs[16] = 0; }
+
+    // Vertex indices for this draw: the vertices themselves, or those named by a small index list
+    uint64_t vi[6]; int nvi = 0; const char *vnote = NULL;
+    if (kind == 2) vnote = "(indirect: vertex count is on the GPU)";
+    else if (count > 6) vnote = "(more than 6 vertices: data not captured)";
+    else if (kind == 0) { for (uint32_t k = 0; k < count; k++) vi[nvi++] = (uint64_t)first + k; }
+    else {
+        VkBuffer ib = s->ib;
+        if (!ib || !ib->mem || !ib->mem->type || (s->isz != 2 && s->isz != 4)) vnote = "(index buffer not host-visible)";
+        else {
+            id<MTLBuffer> mb = (__bridge id<MTLBuffer>)atomic_load_explicit(&ib->mem->raw, memory_order_acquire);
+            uint64_t rel = (uint64_t)s->ibo + (uint64_t)first * s->isz;
+            uint64_t bytes = (uint64_t)count * s->isz;
+            if (!mb || mb.storageMode != MTLStorageModeShared) vnote = "(index buffer not host-visible)";
+            else if (rel > ib->size || bytes > ib->size - rel || ib->off > mb.length || rel > mb.length - ib->off || bytes > mb.length - ib->off - rel)
+                vnote = "(index buffer out of range)";
+            else @autoreleasepool {
+                const uint8_t *ptr = (const uint8_t *)mb.contents;
+                if (!ptr) vnote = "(index buffer not readable)";
+                else for (uint32_t k = 0; k < count; k++) {
+                    uint32_t idx = 0;
+                    if (s->isz == 2) { uint16_t i16; memcpy(&i16, ptr + ib->off + rel + k * 2, 2); idx = i16; }
+                    else memcpy(&idx, ptr + ib->off + rel + k * 4, 4);
+                    int64_t v = (int64_t)idx + base;
+                    if (v < 0) { vnote = "(index out of range)"; nvi = 0; break; }
+                    vi[nvi++] = (uint64_t)v;
+                }
+            }
+        }
+    }
+    uint32_t bindings = 0;
+    for (uint32_t i = 0; i < 14; i++) {
+        if (!(p->vb_mask >> i & 1)) continue;
+        if (bindings++ >= 4) { d.vb_more = 1; break; }
+        mtl_sdg_vb *o = &d.vb[d.nvb++];
+        o->binding = i; o->note = vnote;
+        o->stride = ((p->eds & EDS_STRIDE) && (s->vb_smask >> i & 1)) ? s->vbs[i] : p->vb_stride[i];
+        VkBuffer b = s->vb[i];
+        if (!b || !b->mem) { o->note = "(vertex buffer not bound)"; continue; }
+        id<MTLBuffer> mb = (__bridge id<MTLBuffer>)atomic_load_explicit(&b->mem->raw, memory_order_acquire);
+        if (!b->mem->type || !mb || mb.storageMode != MTLStorageModeShared) { o->note = "(vertex buffer not host-visible)"; continue; }
+        if (vnote) continue;
+        for (int k = 0; k < nvi; k++) {
+            uint64_t rel = (uint64_t)s->vbo[i];
+            if (o->stride && vi[k] > (UINT64_MAX - rel) / o->stride) { o->note = "(vertex buffer out of range)"; break; }
+            rel += vi[k] * o->stride;
+            if (rel >= b->size || b->off > UINT64_MAX - rel) { o->note = "(vertex buffer out of range)"; break; }
+            uint64_t avail = b->size - rel;
+            if (o->stride && avail > o->stride) avail = o->stride;
+            uint32_t n = vk_stereo_cpass_read(mb, b->off + rel, avail, o->f[o->n], 8);
+            if (!n) { o->note = "(vertex data not readable)"; break; }
+            o->nfloat[o->n++] = (int)n;
+        }
+    }
+    vk_stereo_cpass_constants(s, p, &d, 0);
+    mtl_stereo_ext_cpass_detail(&d);
+}
+typedef struct { char *p; size_t n, cap; } tr_text;
+static void tr_add(tr_text *t, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void tr_add(tr_text *t, const char *fmt, ...) {
+    va_list ap, cp; va_start(ap, fmt); va_copy(cp, ap);
+    int n = vsnprintf(NULL, 0, fmt, ap); va_end(ap);
+    if (n > 0) {
+        size_t need = t->n + (size_t)n + 1;
+        if (need > t->cap) {
+            size_t cap = t->cap ? t->cap * 2 : 2048;
+            while (cap < need) cap *= 2;
+            char *q = cap <= 65536 ? realloc(t->p, cap) : NULL;
+            if (!q) { va_end(cp); return; }
+            t->p = q; t->cap = cap;
+        }
+        vsnprintf(t->p + t->n, t->cap - t->n, fmt, cp);
+        t->n += (size_t)n;
+    }
+    va_end(cp);
+}
+static tr_vbytes tr_vk_buffer(VkBuffer b) {
+    tr_vbytes v = {0};
+    if (!b || !b->mem || !b->mem->type) return v;
+    id<MTLBuffer> mb = (__bridge id<MTLBuffer>)atomic_load_explicit(&b->mem->raw, memory_order_acquire);
+    if (!mb || mb.storageMode != MTLStorageModeShared || !mb.contents || b->off > mb.length) return v;
+    uint64_t size = (uint64_t)mb.length - b->off;
+    if (size > b->size) size = b->size;
+    v.data = (const uint8_t *)mb.contents + b->off; v.size = size;
+    return v;
+}
+static const char *tr_vk_cmp(unsigned c) {
+    static const char *const names[] = {"never", "less", "equal", "less-equal", "greater", "not-equal", "greater-equal", "always"};
+    return c < 8 ? names[c] : "unknown";
+}
+static void tr_float_list(tr_text *t, const float *f, uint32_t n) {
+    tr_add(t, "[");
+    for (uint32_t i = 0; i < n; i++) tr_add(t, "%s%.7g", i ? "," : "", f[i]);
+    tr_add(t, "]");
+}
+static const char *tr_stencil_op(VkStencilOp o) {
+    static const char *const names[] = {"keep", "zero", "replace", "increment-clamp", "decrement-clamp", "invert", "increment-wrap", "decrement-wrap"};
+    return (unsigned)o < 8 ? names[(unsigned)o] : "unknown";
+}
+static void tr_stencil(tr_text *t, const char *face, VkStencilOpState st, uint32_t ref) {
+    tr_add(t, " %s={cmp:%s fail:%s depthfail:%s pass:%s compare_mask:0x%x write_mask:0x%x ref:0x%x}", face,
+           tr_vk_cmp((unsigned)st.compareOp), tr_stencil_op(st.failOp), tr_stencil_op(st.depthFailOp), tr_stencil_op(st.passOp),
+           st.compareMask, st.writeMask, ref);
+}
+
+static char *tr_vk_draw_detail(rs_t *s, int kind, uint32_t count, uint32_t first, int32_t base, uint32_t instances, uint32_t first_instance, const void *indirect) {
+    if (!mtl_stereo_diag_enabled() || !s->pipe) return NULL;
+    tr_text t = {0};
+    @autoreleasepool {
+        VkPipeline p = s->pipe;
+        tr_vpipeline *meta = p->tr_diag;
+        tr_vdraw d = {kind, count, first, first_instance, base, s->isz, s->ibo, p->restart};
+        const char *indirect_note = NULL;
+        if (kind == 2 && indirect) {
+            const c_drawind *x = indirect;
+            tr_vbytes arg = tr_vk_buffer(x->b);
+            size_t need = x->indexed ? sizeof(VkDrawIndexedIndirectCommand) : sizeof(VkDrawIndirectCommand);
+            if (!arg.data || !tr_vspan(x->o, need, arg.size)) indirect_note = "indirect arguments not host-visible";
+            else if (x->indexed) {
+                VkDrawIndexedIndirectCommand c; memcpy(&c, arg.data + x->o, sizeof c);
+                d.kind = 1; d.count = c.indexCount; d.first = c.firstIndex; d.base = c.vertexOffset;
+                instances = c.instanceCount; d.first_instance = c.firstInstance;
+            } else {
+                VkDrawIndirectCommand c; memcpy(&c, arg.data + x->o, sizeof c);
+                d.kind = 0; d.count = c.vertexCount; d.first = c.firstVertex;
+                instances = c.instanceCount; d.first_instance = c.firstInstance;
+            }
+            tr_add(&t, "indirect commands=%u (first command decoded from CPU-visible memory)\n", x->count);
+        }
+        tr_add(&t, "draw=%s count=%u %s=%u vertex_offset=%d instances=%u first_instance=%u restart=%d primitive=%lu vs=%s vs_entry=%s fs=%s\n",
+               kind == 2 ? (d.kind == 1 ? "indirect-indexed" : d.kind == 0 ? "indirect-non-indexed" : "indirect") : d.kind == 1 ? "indexed" : "non-indexed",
+               d.count, d.kind == 1 ? "first_index" : "first_vertex", d.first, d.kind == 1 ? d.base : 0, instances, d.first_instance,
+               p->restart, (unsigned long)p->prim, p->vs ? p->vs->key : "none", p->vs && p->vs->entry[0] ? p->vs->entry : "-", p->fs ? p->fs->key : "none");
+
+        if (!meta || !meta->recorded) tr_add(&t, "position unavailable: pipeline input layout was not recorded\n");
+        else {
+            tr_add(&t, "layout attributes=%u", meta->total_attr);
+            for (uint32_t i = 0; i < meta->nattr; i++) {
+                const tr_vattr *a = &meta->attr[i];
+                tr_add(&t, " [location=%u binding=%u offset=%u format=%s(%u)]", a->location, a->binding, a->offset, tr_vformat(a->format).name, a->format);
+            }
+            tr_add(&t, "\n");
+            int pi = tr_vposition(meta->attr, meta->nattr, meta->pos_location);
+            if (pi < 0) tr_add(&t, "position unavailable: pipeline has no vertex attributes (shader may use vertex index)\n");
+            else {
+                tr_vattr a = meta->attr[pi];
+                int dynamic = 0;
+                if (a.binding < 14 && (p->eds & EDS_STRIDE) && (s->vb_smask >> a.binding & 1)) { a.stride = s->vbs[a.binding]; dynamic = 1; }
+                tr_vfmt f = tr_vformat(a.format);
+                const char *type = "unsupported";
+                switch (f.type) {
+                    case TR_VF_F32: type = "float"; break;
+                    case TR_VF_F16: type = "half"; break;
+                    case TR_VF_U8: case TR_VF_U16: case TR_VF_U32: type = "uint"; break;
+                    case TR_VF_S8: case TR_VF_S16: case TR_VF_S32: type = "int"; break;
+                    case TR_VF_U8N: case TR_VF_U16N: case TR_VF_BGRA8N: type = "unorm"; break;
+                    case TR_VF_S8N: case TR_VF_S16N: type = "snorm"; break;
+                }
+                uint64_t bo = a.binding < 14 ? s->vbo[a.binding] : 0;
+                tr_add(&t, "position location=%u name=%s selected_by=%s binding=%u offset=%u format=%s(%u) type=%s%d stride=%llu%s buffer_offset=%llu rate=%s\n",
+                       a.location, meta->pos_name[0] ? meta->pos_name : "-", meta->pos_location >= 0 && a.location == (uint32_t)meta->pos_location ? "shader-input-name" : "lowest-location",
+                       a.binding, a.offset, f.name, a.format, type, f.comps, (unsigned long long)a.stride, dynamic ? " (dynamic)" : "",
+                       (unsigned long long)bo, a.per_instance ? "instance" : "vertex");
+                if (a.binding >= 14) tr_add(&t, "values unavailable: binding out of range\n");
+                else if (indirect_note) tr_add(&t, "values unavailable: %s\n", indirect_note);
+                else {
+                    VkBuffer vb = s->vb[a.binding];
+                    tr_vresult r;
+                    tr_vbytes vbytes = tr_vk_buffer(vb);
+                    tr_vbytes ibytes = d.kind == 1 ? tr_vk_buffer(s->ib) : (tr_vbytes){0};
+                    tr_vdecode_draw(&a, vbytes, bo, ibytes, &d, &r);
+                    tr_add(&t, "values decoded=%d scanned=%u restarts=%u", r.n, r.scanned, r.restarts);
+                    if (r.have) tr_add(&t, " vertex_range=%llu..%llu", (unsigned long long)r.min_index, (unsigned long long)r.max_index);
+                    if (d.kind == 1) tr_add(&t, " index_size=%u index_buffer_offset=%llu", d.isz, (unsigned long long)d.ib_off);
+                    if (r.note[0]) tr_add(&t, " note=%s", r.note);
+                    tr_add(&t, "\n");
+                    int integer = f.type == TR_VF_U8 || f.type == TR_VF_S8 || f.type == TR_VF_U16 || f.type == TR_VF_S16 || f.type == TR_VF_U32 || f.type == TR_VF_S32;
+                    for (int k = 0; k < r.n; k++) {
+                        tr_add(&t, "position[%d]", k);
+                        if (d.kind == 1) tr_add(&t, " index=%u", r.v[k].raw);
+                        tr_add(&t, " vertex=%llu byte=%llu %s%d(", (unsigned long long)r.v[k].index, (unsigned long long)r.v[k].at, type, r.comps);
+                        for (int c = 0; c < r.comps; c++) tr_add(&t, integer ? "%s%.0f" : "%s%.9g", c ? "," : "", r.v[k].v[c]);
+                        tr_add(&t, ")\n");
+                    }
+                }
+            }
+        }
+
+        int dtest = p->has_depth && ((p->eds & EDS_DTEST) && s->have_dtest ? s->dtest : p->dtest);
+        int dwrite = dtest && ((p->eds & EDS_DWRITE) && s->have_dwrite ? s->dwrite : p->dwrite);
+        MTLCompareFunction dcmp = dtest ? ((p->eds & EDS_DCMP) && s->have_dcmp ? s->dcmp : p->dcmp) : MTLCompareFunctionAlways;
+        float bc = p->bias ? p->bias_c : 0, bs = p->bias ? p->bias_s : 0, bcl = p->bias ? p->bias_cl : 0;
+        if (p->dyn_bias && p->bias && s->have_bias) { bc = s->bias[0]; bs = s->bias[2]; bcl = s->bias[1]; }
+        double znear = 0, zfar = 1;
+        if (p->vp) { znear = p->vp[0].znear; zfar = p->vp[0].zfar; }
+        else if (s->have_vp & 1) { znear = s->vp[0].minDepth; zfar = s->vp[0].maxDepth; }
+        tr_add(&t, "depth test=%d write=%d compare=%s bias_enabled=%d bias_constant=%.7g bias_slope=%.7g bias_clamp=%.7g bias_dynamic=%d viewport0_depth=[%.7g,%.7g] depth_clip=%d\n",
+               dtest, dwrite, tr_vk_cmp((unsigned)dcmp), p->bias, bc, bs, bcl, p->dyn_bias, znear, zfar, (int)p->clip);
+
+        int stest = p->has_stencil && ((p->eds & EDS_STEST) && s->have_stest ? s->stest : p->stencil);
+        VkStencilOpState sf = p->sf, sb = p->sb;
+        if ((p->dyn_smask & 1) && s->sdyn_set[0]) { sf.compareMask = s->sdyn[0][0]; sb.compareMask = s->sdyn[0][1]; }
+        if ((p->dyn_smask & 2) && s->sdyn_set[1]) { sf.writeMask = s->sdyn[1][0]; sb.writeMask = s->sdyn[1][1]; }
+        if ((p->eds & EDS_SOP) && s->have_sop[0]) { sf.failOp = s->sop[0].failOp; sf.passOp = s->sop[0].passOp; sf.depthFailOp = s->sop[0].depthFailOp; sf.compareOp = s->sop[0].compareOp; }
+        if ((p->eds & EDS_SOP) && s->have_sop[1]) { sb.failOp = s->sop[1].failOp; sb.passOp = s->sop[1].passOp; sb.depthFailOp = s->sop[1].depthFailOp; sb.compareOp = s->sop[1].compareOp; }
+        uint32_t rf = p->dyn_sref && s->sdyn_set[2] ? s->sdyn[2][0] : p->sref_f;
+        uint32_t rb = p->dyn_sref && s->sdyn_set[2] ? s->sdyn[2][1] : p->sref_b;
+        tr_add(&t, "stencil enabled=%d", stest);
+        tr_stencil(&t, "front", sf, rf); tr_stencil(&t, "back", sb, rb);
+        tr_add(&t, "\n");
+
+        if (meta) {
+            int enabled = 0;
+            tr_add(&t, "colour masks_rgba(R=1,G=2,B=4,A=8)=");
+            for (int i = 0; i < 8; i++) if (meta->color_present >> i & 1) {
+                int attached = s->rpd && s->rpd.colorAttachments[i].texture != nil;
+                tr_add(&t, "[%d:0x%x attached=%d blend=%d]", i, meta->color_mask[i], attached, (meta->blend >> i) & 1);
+                if (attached && meta->color_mask[i] && p->fs && !meta->raster_discard) enabled = 1;
+            }
+            tr_add(&t, " colour_writes=%s rasterizer_discard=%d\n", enabled ? "enabled" : "disabled", meta->raster_discard);
+        } else tr_add(&t, "colour unavailable\n");
+
+        mtl_sdg_detail *c = calloc(1, sizeof *c);
+        if (c) {
+            vk_stereo_cpass_constants(s, p, c, 1);
+            for (int i = 0; i < c->npush; i++) {
+                tr_add(&t, "push vertex capture_cpass="); tr_float_list(&t, c->push[i].f, c->push[i].n); tr_add(&t, "\n");
+            }
+            for (int i = 0; i < c->nuni; i++) {
+                tr_add(&t, "uniform vertex set=%d binding=%d first=", c->uni[i].set, c->uni[i].binding);
+                tr_float_list(&t, c->uni[i].f, c->uni[i].n); tr_add(&t, "\n");
+            }
+            free(c);
+        }
+        // Full vertex push constants and vertex uniform blocks, so a Z computed from them can be reconstructed with the shader id
+        int uses_push = 0;
+        if (p->vs) for (int i = 0; i < p->vs->nres; i++) if (p->vs->res[i].kind == 'p') uses_push = 1;
+        if (uses_push) {
+            uint32_t bytes = umin(p->pc_size, (uint32_t)sizeof s->pc[ST_VERT]);
+            float f[64] = {0}; memcpy(f, s->pc[ST_VERT], bytes);
+            uint32_t n = (bytes + 3) / 4;
+            for (uint32_t o = 0; o < n; o += 16) {
+                tr_add(&t, "push-full vertex byte=%u total_bytes=%u floats=", o * 4, bytes);
+                tr_float_list(&t, f + o, umin(16, n - o));
+                tr_add(&t, " hex=[");
+                for (uint32_t k = o * 4; k < bytes && k < (o + 16) * 4; k++) tr_add(&t, "%02x", s->pc[ST_VERT][k]);
+                tr_add(&t, "]\n");
+            }
+        } else tr_add(&t, "push-full vertex none\n");
+
+        if (p->vs) for (int i = 0; i < p->vs->nres; i++) {
+            const shres *r = &p->vs->res[i];
+            if (r->kind != 'u' && r->kind != 'U' && r->kind != 'b' && r->kind != 'B') continue;
+            VkDescriptorSet ds = shader_set(s->set, p, r->set);
+            if (!ds || !ds->L || !ds->d) continue;
+            const VkDescriptorSetLayout L = ds->L;
+            int bi = r->binding < 128 ? L->idx[r->binding] : -1;
+            if (bi < 0 || (uint32_t)bi >= L->n || !L->b[bi].count) continue;
+            const lbind *lb = &L->b[bi];
+            if (lb->type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && lb->type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC &&
+                lb->type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && lb->type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) continue;
+            uint32_t n = umin(umin(r->count, lb->count), 4);
+            for (uint32_t k = 0; k < n && lb->base + k < L->total; k++) {
+                const desc_t *e = &ds->d[lb->base + k];
+                if (!e->buf) continue;
+                uint64_t off = e->off;
+                if (lb->dyn >= 0 && lb->dyn + (int)k < 16) off += s->set[r->set].dyn[lb->dyn + k];
+                float f[64] = {0};
+                uint32_t got = vk_stereo_cpass_read(e->buf, off, sizeof f, f, 64);
+                if (!got) tr_add(&t, "uniform-full vertex set=%u binding=%u element=%u unreadable\n", r->set, r->binding, k);
+                for (uint32_t o = 0; o < got; o += 16) {
+                    tr_add(&t, "uniform-full vertex set=%u binding=%u element=%u byte=%u floats=", r->set, r->binding, k, o * 4);
+                    tr_float_list(&t, f + o, umin(16, got - o)); tr_add(&t, "\n");
+                }
+            }
+        }
+    }
+    return t.p;
+}
+#endif
 static int pre_draw(rs_t *s) {
     if (!s->re && s->cut) resume_rp(s);
     VkPipeline p = s->pipe; id<MTLRenderCommandEncoder> re = s->re;
@@ -3175,6 +4167,24 @@ static int pre_draw(rs_t *s) {
         else { dbk = p->dbk; dbb[0] = p->db[0]; dbb[1] = p->db[1]; }
     }
     if (dbk == DBND_EMPTY && mtl_depth_bounds_hw()) return 0;   // bounds no stored depth meets: nothing passes, and Metal refuses them (nvn_dbnd.h); drawn where the GPU has no test, as before
+#if TARGET_OS_VISION
+    // Pre-wipe depth capture: decided here, before this draw's state is bound, so that when the pass is split the resumed encoder
+    // gets its pipeline, viewport, scissor and bindings from the normal binding code below.
+    if (!(p->input_points || p->geom) && s->rpd && s->rpd.depthAttachment.texture && mtl_stereo_tracking()) {
+        int wdtest = p->has_depth && ((p->eds & EDS_DTEST) && s->have_dtest ? s->dtest : p->dtest);
+        int wdwrite = wdtest && ((p->eds & EDS_DWRITE) && s->have_dwrite ? s->dwrite : p->dwrite);
+        MTLCompareFunction wdcmp = wdtest ? ((p->eds & EDS_DCMP) && s->have_dcmp ? s->dcmp : p->dcmp) : MTLCompareFunctionAlways;
+        if (vk_stereo_note_wipe(s, p, wdwrite, (unsigned)wdcmp) && s->re && vk_stereo_wipe_split_allow(s->sq)) {
+            // Same split as a copy inside the pass (blit): end_rp(s, 0) stores every attachment; the wipe draw resumes with Load.
+            end_rp(s, 0); s->cut = 1;
+            end_blit(s); end_comp(s);
+            mtl_stereo_ext_wipe_copy((__bridge void *)s->cb, (__bridge void *)s->rpd.depthAttachment.texture);
+            resume_rp(s);
+            re = s->re;
+            if (!re) { RED1("pre-wipe split: the render pass did not resume"); return 0; }
+        }
+    }
+#endif
     if (s->applied != p) {
         [re setRenderPipelineState:p->pso];
         if (!p->dyn_smask && !(p->eds & EDS_DSS_MASK)) {
@@ -3260,6 +4270,9 @@ static int pre_draw(rs_t *s) {
     }
     if (s->pc_dirty & (1u << vert_stage)) { bind_push(s, p, vert, vert_stage); s->pc_dirty &= ~(1u << vert_stage); }
     if (s->pc_dirty & (1u << ST_FRAG)) { bind_push(s, p, p->fs, ST_FRAG); s->pc_dirty &= ~(1u << ST_FRAG); }
+#if TARGET_OS_VISION
+    if ((p->input_points || p->geom) && mtl_stereo_diag_enabled()) vk_stereo_cpass_draw(s, p);
+#endif
     if (p->input_points || p->geom) return 1;
     uint32_t vb_need = p->vb_mask & s->vb_dirty;
     if (vb_need) {
@@ -3275,6 +4288,16 @@ static int pre_draw(rs_t *s) {
         }
         s->vb_dirty &= ~vb_need;
     }
+#if TARGET_OS_VISION
+    if (s->rpd && s->rpd.depthAttachment.texture && mtl_stereo_tracking()) {
+        int dtest = p->has_depth && ((p->eds & EDS_DTEST) && s->have_dtest ? s->dtest : p->dtest);
+        int dwrite = dtest && ((p->eds & EDS_DWRITE) && s->have_dwrite ? s->dwrite : p->dwrite);
+        MTLCompareFunction dcmp = dtest ? ((p->eds & EDS_DCMP) && s->have_dcmp ? s->dcmp : p->dcmp) : MTLCompareFunctionAlways;
+        mtl_stereo_ext_draw(dtest, (unsigned)dcmp, dwrite);
+        vk_stereo_draw_geom(s, p, dwrite);
+    }
+    if (mtl_stereo_diag_enabled()) vk_stereo_cpass_draw(s, p);
+#endif
     return 1;
 }
 // Native Metal tessellation consumes three kinds of records produced by the control kernel: output vertices,
@@ -4186,6 +5209,9 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
                 if (s->pipe && s->pipe->input_points) { RED1("indirect tessellation draw not implemented"); break; }
                 if (s->pipe && s->pipe->geom) { RED1("indirect geometry draw not implemented"); break; }
                 if (!pre_draw(s)) break;
+#if TARGET_OS_VISION
+                if (mtl_stereo_diag_enabled()) { vk_stereo_cpass_detail(s, 2, x->count, 0, 0, 0); vk_stereo_trace_fulldepth(s, 2, x->count, 0, 0, 0, 0, x); }
+#endif
                 if (!x->b->mem) { RED1("indirect draw: the buffer has no bound memory"); break; }
                 if (x->indexed && (!s->ib || !s->ib->mem)) { RED1("index buffer not bound"); break; }
                 int fan = 0; MTLPrimitiveType prim = draw_prim(s, &fan);
@@ -4226,8 +5252,26 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
                 g_n_copy++;
                 break;
             }
-            case C_RESOLVE: resolve_image(s, c); break;
-            case C_BLIT: blit_image(s, c); break;
+            case C_RESOLVE: {
+                resolve_image(s, c);
+#if TARGET_OS_VISION
+                const c_resolve *x = c;
+                for (uint32_t i = 0; i < x->n; i++) { const VkImageResolve *r = &x->r[i];
+                    vk_stereo_copy("resolve", x->src, x->dst, r->srcOffset.x, r->srcOffset.y, r->srcOffset.x + (int)r->extent.width, r->srcOffset.y + (int)r->extent.height,
+                                   r->dstOffset.x, r->dstOffset.y, r->dstOffset.x + (int)r->extent.width, r->dstOffset.y + (int)r->extent.height); }
+#endif
+                break;
+            }
+            case C_BLIT: {
+                blit_image(s, c);
+#if TARGET_OS_VISION
+                const c_blit *x = c;
+                for (uint32_t i = 0; i < x->n; i++) { const VkImageBlit *r = &x->r[i];
+                    vk_stereo_copy("blit", x->src, x->dst, r->srcOffsets[0].x, r->srcOffsets[0].y, r->srcOffsets[1].x, r->srcOffsets[1].y,
+                                   r->dstOffsets[0].x, r->dstOffsets[0].y, r->dstOffsets[1].x, r->dstOffsets[1].y); }
+#endif
+                break;
+            }
             case C_CLEARA: clear_attachments(s, c); break;
             case C_BARRIER: split_for_transfer(s); break;
             case C_EV: { const c_ev *x = c; atomic_store(&x->e->val, x->set ? s->sq->v : FENCE_NONE); break; }
@@ -4302,6 +5346,9 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
                 if (s->pipe && s->pipe->geom) { geom_draw(s, x->count, x->inst, x->first, x->voff, x->first_inst, 1); break; }
                 if (!x->count || !x->inst || !pre_draw(s)) break;
                 if (!s->ib || !s->ib->mem) { RED1("index buffer not bound"); break; }
+#if TARGET_OS_VISION
+                if (mtl_stereo_diag_enabled()) { vk_stereo_cpass_detail(s, 1, x->count, x->inst, x->first, x->voff); vk_stereo_trace_fulldepth(s, 1, x->count, x->inst, x->voff, x->inst, x->first_inst, NULL); }
+#endif
                 int fan = 0; MTLPrimitiveType prim = draw_prim(s, &fan);
                 if (fan) { fan_indexed(s, x); g_n_draw++; break; }
                 [s->re drawIndexedPrimitives:prim indexCount:x->count indexType:s->it indexBuffer:mem_buf(s->ib->mem)
@@ -4342,6 +5389,9 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
                 if (s->pipe && s->pipe->input_points) { tess_draw(s, x->count, x->inst, x->first, 0, x->first_inst, 0); break; }
                 if (s->pipe && s->pipe->geom) { geom_draw(s, x->count, x->inst, x->first, 0, x->first_inst, 0); break; }
                 if (!x->count || !x->inst || !pre_draw(s)) break;
+#if TARGET_OS_VISION
+                if (mtl_stereo_diag_enabled()) { vk_stereo_cpass_detail(s, 0, x->count, x->inst, x->first, 0); vk_stereo_trace_fulldepth(s, 0, x->count, x->first, 0, x->inst, x->first_inst, NULL); }
+#endif
                 int fan = 0; MTLPrimitiveType prim = draw_prim(s, &fan);
                 if (fan) { fan_arrays(s, x); g_n_draw++; break; }
                 [s->re drawPrimitives:prim vertexStart:x->first vertexCount:x->count instanceCount:x->inst baseInstance:x->first_inst];
@@ -4374,6 +5424,11 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
                           destinationOrigin:MTLOriginMake(r->dstOffset.x, r->dstOffset.y, b3 ? r->dstOffset.z : 0)];
                 }
                 g_n_copy += x->n;
+#if TARGET_OS_VISION
+                for (uint32_t i = 0; i < x->n; i++) { const VkImageCopy *r = &x->r[i];
+                    vk_stereo_copy("copy", a, b, r->srcOffset.x, r->srcOffset.y, r->srcOffset.x + (int)r->extent.width, r->srcOffset.y + (int)r->extent.height,
+                                   r->dstOffset.x, r->dstOffset.y, r->dstOffset.x + (int)r->extent.width, r->dstOffset.y + (int)r->extent.height); }
+#endif
                 break;
             }
             case C_COPYI2B: {   // read-back into a buffer (shared storage: the CPU sees it once the submit's fence has signalled)
@@ -4450,6 +5505,11 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
                                 if (!d.depthAttachment.texture && !d.stencilAttachment.texture) continue;
                             }
                             [[s->cb renderCommandEncoderWithDescriptor:d] endEncoding];
+#if TARGET_OS_VISION
+                            if (x->ds && d.depthAttachment.texture && mtl_stereo_tracking())
+                                mtl_stereo_ext_depth_clear((__bridge void *)d.depthAttachment.texture, (unsigned long)d.depthAttachment.level,
+                                                           (unsigned long)d.depthAttachment.slice, d.depthAttachment.clearDepth);
+#endif
                         }
                     }
                 }
@@ -4678,9 +5738,19 @@ VKB(vkQueueSubmit, VkResult, VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFe
         pthread_mutex_lock(&g_qmu);
         if (!try_host_submit(n, si, f)) {
             id<MTLCommandBuffer> cb = [g_q commandBuffer];
+#if TARGET_OS_VISION
+            {
+                void *sev = NULL; uint64_t sval = 0;
+                if (mtl_stereo_ext_take_depth_wait(&sev, &sval) && sev && sval)
+                    [cb encodeWaitForEvent:(__bridge id<MTLSharedEvent>)sev value:sval];
+            }
+#endif
             subq_t *sq = zalloc(sizeof *sq); sq->v = g_ev_val + 1; uint32_t nsplit = 0, nts = 0;
             for (uint32_t i = 0; i < n; i++)   // occlusion and timestamp queries need their buffers before the first encoder
                 for (uint32_t j = 0; j < si[i].commandBufferCount; j++) { int in_q = 0; count_ops(si[i].pCommandBuffers[j], &sq->cap, &nsplit, &nts, &in_q, 0); }
+#if TARGET_OS_VISION
+            vk_stereo_wipe_reserve(sq);
+#endif
             if (sq->cap) {
                 sq->cap += nsplit;
                 sq->vis = [g_dev newBufferWithLength:sq->cap * 8 options:MTLResourceStorageModeShared]; memset(sq->vis.contents, 0, sq->cap * 8);
