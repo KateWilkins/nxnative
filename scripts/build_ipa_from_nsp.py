@@ -163,6 +163,7 @@ class Progress:
     (for output piped to a file); off = only each stage's start and end lines. Counters come from set(), or from a poll function that runs in a thread of its own (it may walk a big folder) and returns set()'s arguments.
     Messages go through say(), which prints them above the live line. json (for a program that shows the build) = one JSON object per stdout line instead: the events stage, step, progress, stage_end, say, shaders_stale and game;
     a count change goes out at most every JSON_INTERVAL seconds (the ticker sends one held back), any other change at once"""
+    ETA_WINDOW = 60
     SPIN, BLOCKS, POLL, JSON_INTERVAL = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏', ' ▏▎▍▌▋▊▉', 1.0, 0.5
 
     def __init__(self, mode='off'):
@@ -179,7 +180,7 @@ class Progress:
         with self.lock:
             self.end()
             self.k += 1; now = time.time()
-            self.cur = types.SimpleNamespace(name=name, step=step, unit='', total=None, done=None, est=False, note='', t0=now, hist=collections.deque(), beat=now, pstop=None, jlast=None, jstate=None)
+            self.cur = types.SimpleNamespace(name=name, step=step, unit='', total=None, done=None, est=False, note='', t0=now, hist=collections.deque(), beat=now, pstop=None, jlast=None, jstate=None, jeta=None)
             if self.mode == 'json':
                 self._json({'ev': 'stage', 'k': self.k, 'n': self.n, 'name': name, 'step': step, 't': round(now, 3)})
             elif self.mode != 'bar': self._out(f'[{clock()}] [{self.k}/{self.n}] {name}' + (f' · {step}' if step else '') + ' …')
@@ -212,21 +213,23 @@ class Progress:
             if total is not None: st.total = total
             if est is not None: st.est = est
             if note is not None: st.note = note
-            if done is not None:
+            if done is not None and done != st.done:
                 st.done = done; now = time.time(); st.hist.append((now, done))
-                while len(st.hist) > 2 and st.hist[1][0] < now - 60: st.hist.popleft()   # the ETA follows the rate of the last minute
+                while len(st.hist) > 2 and st.hist[1][0] < now - self.ETA_WINDOW: st.hist.popleft()   # the ETA follows the rate of the last minute
             if self.mode == 'json': self._json_progress(st)
 
     def _json_progress(self, st, force=False):   # a progress event when anything changed; a count change alone waits JSON_INTERVAL unless forced (the caller holds the lock)
         state = (st.step, st.total, st.unit, st.est, st.note, st.done)
-        if state == st.jstate: return
+        eta = self._eta(st)
+        expired = st.jeta is not None and eta is None
+        if state == st.jstate and (force or not expired): return   # clear a stale ETA once, unless stage_end follows
         now = time.monotonic()
         if not force and st.jstate is not None and state[:-1] == st.jstate[:-1] and now - st.jlast < self.JSON_INTERVAL: return
-        st.jlast, st.jstate = now, state
+        st.jlast, st.jstate, st.jeta = now, state, eta
         self._json({'ev': 'progress', 'k': self.k, 'name': st.name, 'step': st.step, 'done': st.done, 'total': st.total,
                     'unit': st.unit, 'est': st.est, 'note': st.note,
                     'frac': min(st.done / st.total, 0.99) if st.total and st.done is not None else None,
-                    'eta': self._eta(st), 'elapsed': round(time.time() - st.t0, 3)})
+                    'eta': eta, 'elapsed': round(time.time() - st.t0, 3)})
 
     def _json(self, obj):   # one JSON object per stdout line (a message's newlines are escaped)
         obj.setdefault('t', round(time.time(), 3))
@@ -271,7 +274,10 @@ class Progress:
         if not st.total or len(st.hist) < 2: return None
         (t1, d1), (t2, d2) = st.hist[0], st.hist[-1]
         if t2 - t1 < 3 or d2 <= d1: return None
-        return max(st.total - st.done, 0) * (t2 - t1) / (d2 - d1)
+        left = (st.total - d2) * (t2 - t1) / (d2 - d1)
+        age = max(0, time.time() - t2)
+        if age >= self.ETA_WINDOW or age >= left: return None
+        return left - age
 
     def _fields(self, st):   # (head, fraction done or None, count, note, times)
         head = f'[{self.k}/{self.n}] {st.name}' + (f' · {st.step}' if st.step else '')
@@ -1169,7 +1175,7 @@ def survey(nsp_dir, app, fam, keys, repo, py, env, home=None, nsz=None, requeste
                           rom['mags']['SPIR-V'] + rom['mags']['FSL shader'] + rom['mags']['RenderDragon material'],
                           rom['exts'].get('.pak', 0) if 'Unreal' in F.get('main_markers', set()) else 0, rom['mags']['Trinity pack'], gl_names=F.get('gl_names', 0),
                           gl_src=F.get('gl_src', 0), gl_files=sum(rom['exts'].get(e, 0) for e in pg.GL_FILES), oodle_pkz=rom['mags']['PlatinumGames PKZ'],   # the manifest has no name tables: every PKZ counts
-                          nro_imports=frozenset(pg.romfs_nro_imports(ex / 'romfs_nro')), gl_fixed_calls=F.get('gl_fixed_calls', False), vk_named=F.get('named_vulkan', False))
+                          nro_imports=frozenset(pg.romfs_nro_imports(ex / 'romfs_nro')), gl_fixed_calls=F.get('gl_fixed_calls', False), vk_named=F.get('named_vulkan', False), dxlib_glsl=F.get('dxlib_glsl', 0))
     vulkan, gl = S['graphics'][0] == 'vulkan', S['graphics'][0] == 'gl'
     notes = []
     if not vulkan and not gl and 'nvnBootstrapLoader' not in mods['main']['imports']: notes.append('main imports neither nvnBootstrapLoader nor Vulkan functions nor OpenGL through EGL: the host implements only NVN, Vulkan and OpenGL')
@@ -1177,7 +1183,7 @@ def survey(nsp_dir, app, fam, keys, repo, py, env, home=None, nsz=None, requeste
     if S['gl_fixed'][0]: notes.append(f'{S["graphics"][1]}; {S["gl_fixed"][1]}')
     elif gl: notes.append(f'{S["graphics"][1]}; gl_shaders.py translates GLSL from the RomFS and main'
                         + ('. The build checks extracted .vs / .fs files for standalone shaders before deciding whether to capture on the Mac' if S['gl_capture'][0] else ''))
-    notes += [S[k][1] for k in ('glslc_capture',) if S[k][0]]
+    notes += [S[k][1] for k in ('glslc_capture', 'glslc_serve') if S[k][0]]
     if S['ue_decode'][0]:   # the manifest has no pak indexes, so both kinds are named; the build tells them apart by the footer's version and the index (uepak.py inline_shaders)
         notes.append(f'{rom["exts"].get(".pak", 0)} Unreal pak(s): version 11 paks keep the shaders compressed in shader code archives (Octopath Traveler 0), decoded by booting the game on the Mac; '
                      'legacy paks (version 4, DRAGON QUEST XI S) and version 11 paks without shader code archives (OCTOPATH TRAVELER II) keep them inline in the cooked packages, which the shader split reads file by file')
@@ -1872,14 +1878,26 @@ def scan_nup(paths, want=None, program=None, packed_with=None):
     return app, {'base': base, 'updates': sorted(vers.items()), 'dlc': [(tid, None, k) for tid, k in sorted(dlc.items())], 'nup': n}
 
 
-def extract_nup(ex, name, k, base, app, n, total=None):   # one version of a NUP (k: its base or an update package) into the layout extract makes; the code modules and the image are kept while unchanged
-    dst = ex / name; part = dst / 'RomFS.img.part'
+def romfs_progress(dst, siblings):
+    # Both packers write the main image, then siblings by program index. Later images can still be from a previous build.
+    parts = [dst / 'RomFS.img.part'] + [dst / pack_nup.PROGRAMS / f'{i}.img.part' for i in sorted(siblings)]
     def poll():
-        try: return {'done': part.stat().st_size}
-        except OSError: return None
+        for i, part in enumerate(parts):
+            try: size = part.stat().st_size
+            except OSError: continue
+            return {'done': size + sum(p.with_suffix('').stat().st_size for p in parts[:i])}
+    return poll
+
+
+def extract_nup(ex, name, k, base, app, n, total=None):   # one version of a NUP (k: its base or an update package) into the layout extract makes; the code modules and the image are kept while unchanged
+    dst = ex / name
     try:
-        PROG.stage(f'unpack {name}', poll=poll, unit='B', total=pack_nup.romfs_bytes(n, k, base) if total is None else total, est=True)
-        how = pack_nup.pack_version(n, k, base, app, dst, say=lambda s: None, step=lambda s: PROG.set(step=s), note=say)
+        if total is None: total = pack_nup.romfs_bytes(n, k, base)
+        PROG.stage(f'unpack {name}', poll=romfs_progress(dst, pack_nup.sibling_romfs(n, k)), unit='B', total=total, est=True)
+        def step(s):
+            if s == 'unpacking': PROG.set(step=s, unit='B', total=total, est=True)
+            else: PROG.set(step=s)
+        how = pack_nup.pack_version(n, k, base, app, dst, say=lambda s: None, step=step, note=say)
     except pack_nup.Error as e: raise BuildError(str(e)) from e
     PROG.end(amount((dst / 'RomFS.img').stat().st_size, 'B') + {'kept': ', reused (inputs unchanged)', 'verified': ', reused (image checked)'}.get(how, ''))
     return dst
@@ -2020,13 +2038,10 @@ def scan_dump(dump, want=None, package='', program=None, packed_with=None):
 
 
 def extract_dump(ex, name, src, app, total=None, under=None, siblings=None):   # one version of a dump folder (src: base/, updates/<version>/, or game_switch*/) into the layout extract makes; the code modules and the image are kept while unchanged
-    dst = ex / name; part = dst / 'RomFS.img.part'
-    def poll():
-        try: return {'done': part.stat().st_size}
-        except OSError: return None
+    dst = ex / name
     if total is None:
         total = (pack_dump.layered_size(under, src / 'romfs') if under is not None else tree_size(src / 'romfs')[1]) + sum(tree_size(d)[1] for d in (siblings or {}).values())
-    PROG.stage(f'pack {name}', poll=poll, unit='B', total=total, est=True)
+    PROG.stage(f'pack {name}', poll=romfs_progress(dst, siblings or {}), unit='B', total=total, est=True)
     try: pack_dump.pack_version(src, app, dst, say=lambda s: None, under=under, siblings=siblings)
     except pack_dump.Error as e: raise BuildError(str(e)) from e
     PROG.end(amount((dst / 'RomFS.img').stat().st_size, 'B'))
@@ -2124,10 +2139,13 @@ def stage_upgrade_split(game, app, dlc_roms):
     return rfs.Path(stub), keep_base_shaders
 
 
-def packed_romfs(repo, game, app, *, trinity_overlay=None, source=None):
+def packed_romfs(repo, game, app, *, profile_dir=None, trinity_overlay=None, source=None):
     source = rfs.source(game) if source is None else source
     profile = repo / 'dm/games' / f'{app:016X}'
-    defaults = profile / 'romfs_defaults'
+    profiles = [profile]
+    if profile_dir is not None and Path(profile_dir).resolve() != profile.resolve():
+        profiles.append(Path(profile_dir))
+    defaults = next((p / 'romfs_defaults' for p in profiles if (p / 'romfs_defaults').is_dir()), profile / 'romfs_defaults')
     files = sorted(p for p in defaults.rglob('*') if p.is_file())
     # REDengine 3 Switch 2 startup reads bin/commandline.txt. Some dumps have the original options at the root instead.
     commandline = Path('bin/commandline.txt')
@@ -2139,13 +2157,14 @@ def packed_romfs(repo, game, app, *, trinity_overlay=None, source=None):
                        and (source / 'arc/data.trpfs').is_file() and (source / TRINITY_DESCRIPTOR).is_file()
                        and not (source / TRINITY_SCRIPT).exists()
                        and not (source / 'config/trinity_config/data.trowc').exists())
-    for name, adapter, path in (('feral_defaults.tsv', feral_defaults, feral_defaults.PATH),
-                                ('kt_defaults.tsv', kt_defaults, kt_defaults.PATH),
-                                ('ini_defaults.tsv', ini_defaults, None),
-                                ('basil_defaults.tsv', basil_defaults, None),
-                                ('ue3_defaults.tsv', ue3_defaults, None),
-                                ('gro_defaults.tsv', gro_defaults, None)):
-        rules = profile / name
+    adapters = (('feral_defaults.tsv', feral_defaults, feral_defaults.PATH),
+                ('kt_defaults.tsv', kt_defaults, kt_defaults.PATH),
+                ('ini_defaults.tsv', ini_defaults, None),
+                ('basil_defaults.tsv', basil_defaults, None),
+                ('ue3_defaults.tsv', ue3_defaults, None),
+                ('gro_defaults.tsv', gro_defaults, None))
+    for p, (name, adapter, path) in ((p, a) for p in profiles for a in adapters):
+        rules = p / name
         if rules.is_file():
             break
     else:
@@ -4518,7 +4537,16 @@ def mac_run(work, game, patched, host, font, msl, aoc, gfx, lang, env, logs, g, 
         PROG.add(1); PROG.stage('Pipeline prebuild', step='building')
         penv = run_saves.cloud_off(dict(env, **{k: str(v) for k, v in renv.items()}, DM_PSO_PREBUILD='tool'))   # the environment file's DM_SAVE_SYNC is for the player's runs
         if g.get('depth_mode', 'gl') == 'zero': penv['DM_PSO_PREBUILD_DEPTH'] = 'zero'   # a game that sets the near = 0 depth mode (the profile says so: the host learns it only at run time, which for a provisional or derived profile includes its check boots)
-        run([host], logs / 'pso_prebuild.log', env=penv, cwd=rd)
+        def prebuild_line(line):
+            if m := re.search(r'pipeline prebuild: (?:(\d+) of )?(\d+) (shader pairs|pairs|prewarm lines)(?: of |,)', line):
+                if total := int(m[2]):
+                    warm = m[3] == 'prewarm lines'
+                    PROG.set(step='prewarming' if warm else 'building', done=int(m[1] or 0), total=total, unit='lines' if warm else 'pairs')
+            elif m := re.search(r'pipeline prebuild done: (\d+) pairs,', line):
+                if total := int(m[1]): PROG.set(step='building', done=total, total=total, unit='pairs')
+            elif m := re.search(r"pipeline prebuild: the prewarm lists' (\d+) lines in ", line):
+                if total := int(m[1]): PROG.set(step='prewarming', done=total, total=total, unit='lines')
+        run([host], logs / 'pso_prebuild.log', env=penv, cwd=rd, on_line=prebuild_line)
         PROG.end()
     if partial: renv['DM_NVN_MISSING_KEYS'] = rd / 'shader_missing.txt'   # for the play runs only, so set after the prebuild above: what that tool loads is not what the game asked for
     q = lambda v: shlex.quote(str(v))
@@ -5376,7 +5404,7 @@ def _main(args, cleanup):
     if gfx == 'gl': say(f'OpenGL game ({src["graphics"][1]}): gl_shaders.py translates the shaders instead of the NVN shader chain')
     if seen_shaders and gfx not in ('nvn', 'none'): raise BuildError(f'--seen-shaders is for NVN games: this one is {gfx}, whose shaders build whole in minutes')
     if gfx == 'nvn': check_metal(py, repo, env)   # before the captures and the shader split, which take minutes
-    for on, k in ((glslc, 'glslc_capture'), (vkcap, 'vk_capture'), (glcap, 'gl_capture'), (uedec, 'ue_decode'), (gfx == 'nvn' and src['oodle_packs'][0], 'oodle_packs'), (gfx == 'nvn' and src['ue_legacy'][0], 'ue_legacy')):
+    for on, k in ((glslc, 'glslc_capture'), (gfx == 'nvn' and bool((src.get('glslc_serve') or (False,))[0]), 'glslc_serve'), (vkcap, 'vk_capture'), (glcap, 'gl_capture'), (uedec, 'ue_decode'), (gfx == 'nvn' and src['oodle_packs'][0], 'oodle_packs'), (gfx == 'nvn' and src['ue_legacy'][0], 'ue_legacy')):
         if on: say(src[k][1])
     PROG.add(glslc + vkcap + glcap + uedec + (gfx == 'nvn') + 2 * nvn_gl)
     aoc = stage_external_dlc(work, aoc_dir) if aoc_dir is not None else extract_aoc(nx, keys, repo, work, app, fam, logs, **({'nsz': nsz} if nsz is not None else {}))
@@ -5492,7 +5520,7 @@ def _main(args, cleanup):
         # Decoder-backed archives (Trinity, PKZ, GFPAK, UE3, Frostbite, TT Games DAT, Anvil / Scimitar .forge, legacy Unreal paks):
         # the split decodes them with the packed version's own decoder (Oodle, LZ5), in the Mac host built for the profile.
         # Check DLC roots too when the program's own RomFS had none (The Ezio Collection's Brotherhood and Revelations keep their .forge files in DLC).
-        needs_oodle = src['oodle_packs'][0] or src['ue_legacy'][0]
+        needs_oodle = src['oodle_packs'][0] or src['ue_legacy'][0] or bool((src.get('glslc_serve') or (False,))[0])
         if not needs_oodle and dlc_roms:
             dlc_src = dlc_decoder_sources(repo, work, game, dlc_roms)
             for k in ('oodle_packs', 'ue_legacy'):
@@ -5549,7 +5577,7 @@ def _main(args, cleanup):
         if run([py, repo / 'dm/gfx/tools/trinity_steps.py', source, overlay], log, env=dict(env, **oodle()), fatal=False):
             raise ValueError(f'could not prepare the Trinity movement script (see {log})')
     trinity_overlay = make_trinity_overlay if gfx == 'nvn' and oodle and trinity_refresh_matched(patched) else None
-    romfs = packed_romfs(repo, game, app, trinity_overlay=trinity_overlay, source=game_romfs)
+    romfs = packed_romfs(repo, game, app, profile_dir=reg.dir, trinity_overlay=trinity_overlay, source=game_romfs)
     if not motion: say('motion (gyro): off, DM_MOTION=0 is built in (on the iPhone, DM_MOTION=1 in the app\'s Documents/env.txt turns it back on)')
     discovered = {}
     if provisional and not PROGRAM_INDEX and getattr(args, 'in_programs', None) is None and not g.get('programs', ''):

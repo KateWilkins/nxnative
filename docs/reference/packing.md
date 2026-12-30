@@ -90,6 +90,13 @@
 - **Check:** `test_nsp_nup` covers survey, disk sizing and image packing with two program directories and a separate add-on.
 - **Found on:** [Xenoblade Chronicles 3 – Nintendo Switch 2 Edition](../../dm/games/040074F013262001/README.md), 3.0.0, program 1.
 
+### Unpacking a NUP shows a bare byte count
+
+- **Symptom:** `unpack v0 · unpacking` shows a number such as `8,284,518,369` without a unit, total or percentage. In `--progress json` the count has an empty `unit` and a null `total`.
+- **Cause:** `extract_nup` gave the estimated size to the stage. Starting a step clears the counters, and the poll of `RomFS.img.part` supplied only the number of bytes written. The estimate included the other programs, but the counter stopped when the first image finished.
+- **Fix:** pass the byte unit and the estimate from the disk space check to the `unpacking` step (keeping `checking the image` indeterminate). For NUPs and dump folders, add the sizes of the completed images to the bytes written so far in the current one.
+- **Found on:** [Mario Kart World](../../dm/games/0400C3F00006E000/README.md) 1.8.0 on the Mac.
+
 ### A completed build still needs its original package or NUP
 
 - **Symptom:** after a successful build, removing the original NSPs or NUP saves tens of gigabytes, but the next `build_ipa_from_nsp.py` run asks for `prod.keys` or reports no package. The build already holds the complete `extract/v*/ExeFS` and `RomFS.img` that the game runs from.
@@ -313,12 +320,26 @@
 - **Fix:** `metallib()` runs from the files' common folder with relative paths and an absolute output path, so the command length no longer depends on the work folder's name.
 - **Found on:** [Super Mario Galaxy](../../dm/games/010099C022B96000/README.md), with its dump in a folder named after both games of the cartridge. Applies to every Vulkan game's shader step.
 
+### The build keeps showing the same ETA
+
+- **Symptom:** the rewrite still shows `ETA 0:06` at 31, 61 and 91 seconds, with three of four modules finished. The last module finishes at 119 seconds.
+- **Cause:** `Progress._eta` projected the time left at the last count. Redrawing the line reused that value, and polling the same count could move the sample time forward without any work finishing.
+- **Fix:** sample changes in the count, subtract the time since the last change and hide the estimate once its predicted finish passes or its last sample is a minute old. The next count can give a new estimate. JSON sends a single `eta: null` update when the estimate expires.
+- **Found on:** [Mario Kart World](../../dm/games/0400C3F00006E000/README.md#found-on-this-game) 1.8.0, Mac development build on an M5 Pro.
+
 ### Pipeline compilation estimates hours until the merge
 
 - **Symptom:** after 11 of 293 batches the build estimated 2 h 29 min until the merge. The remaining batches took 14 min 36 s, and concurrent compute workers occasionally glued two status lines together, dropping ready counts.
 - **Cause:** `pso_offline.py` numbered the 35 serial render batches (up to 1,000 bases each) and 258 parallel compute batches (up to 16 pipelines each) in one `1..293` sequence, so `Progress._eta` projected the slow render-batch rate across all compute batches; worker threads in `ThreadPoolExecutor` also called unsynchronized `print(..., flush=True)`, interleaving text before newlines.
 - **Fix:** `pso_offline.py` now writes concurrent worker lines atomically under a lock (`_say`) and reports `render batch` and `compute batch` counts separately. `PsoLines` maps them to `<arch>: render` and `<arch>: compute` steps (restarting the count and ETA for compute), and `Progress._line` drops `unit` on narrow terminals before clipping the ETA.
 - **Found on:** [Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game) v131072 on an M5 ([PR #4237](https://github.com/seedds/nxnative/pull/4237)). Checked in `dm/tools/tests/test_pso_offline.py` and `dm/tools/tests/test_nsp_progress.py`.
+
+### Pipeline prebuild shows only elapsed time on the Mac
+
+- **Symptom:** `Pipeline prebuild · building` keeps reporting elapsed time with no count, even as `logs/pso_prebuild.log` reports progress.
+- **Cause:** the Mac development build (`--platform mac`) saved the host's output without forwarding its shader pair and prewarm counts to the progress display.
+- **Fix:** `mac_run` reads the totals, intermediate counts and completion lines as the host prints them. The `building` step counts pairs. The `prewarming` step starts a new count and ETA in lines. A cached build can skip the pairs, and an empty prewarm list is ignored.
+- **Found on:** [Mario Kart World](../../dm/games/0400C3F00006E000/README.md#found-on-this-game) 1.8.0 on an M5 Pro ([PR #4694](https://github.com/seedds/nxnative/pull/4694)). A single worker took 32 min 24 s for 9,591 pairs and 14,189 prewarm lines. Checked in `dm/tools/tests/test_nsp_progress.py`.
 
 ### The shader step stands at 99% after the last shader
 
@@ -1163,8 +1184,16 @@
 - **Symptom:** a game packed under another title ID than its profile's (another region's edition of the same `main` build) builds its shaders, then stops at the app step with `no RomFS at …/RomFS.img (missing CPK/ALL_USEU.CPK)` (on iOS also `[RED] missing RomFS marker`). Every build of it extracts the whole package again, though nothing changed.
 - **Cause:** `romfs_marker` names a file of the edition the profile was brought up on, and another edition may name its files differently: Persona 5 Royal's Asian title has `CPK/ALL_ASIA.CPK` where the registered one has `CPK/ALL_USEU.CPK`. `derive_profile` copied the marker unchanged, so the app step checked the RomFS for a file it never holds. `extract` also took the image for reuse only when it held the marker, read from the registered profile before any derivation, so it never reused this edition's image.
 - **Fix:** general, in `scripts/build_ipa_from_nsp.py`. `derive_profile`, for a profile derived under another title ID, keeps a marker the version's RomFS holds and otherwise takes the largest file it holds, as a provisional profile does; the choice is in the derived key. A profile derived under its own title keeps a missing marker, so the app step still stops on a damaged or mixed-up RomFS, as does an empty one. `extract` reuses an image by its [extraction key](#extractions-kept-from-an-older-nx_extract-or-another-copy-of-the-game) and a valid index (`romfs` reads it as a directory), not by the marker: the key names the packages, the options and the `nx_extract` that made it, and `swap_in` never leaves a half-replaced image in place ([Stopping a build while it replaced an output](#stopping-a-build-while-it-replaced-an-output-left-that-output-half-deleted)).
-- **Found on:** [Persona 5 Royal](../../dm/games/01005CA01580E000/README.md)'s Asian title `01004B10157F2000` v65536 ([PR #1882](https://github.com/seedds/nxnative/pull/1882)): on the reporter's RomFS the rule takes `CPK/ALL_ASIA.CPK`, and the Mac app packed and passed its codesign check with that marker. Its gameplay and iOS are not tested. The extraction reuse is inferred from the code and checked by the tests, not timed on the game.
+- **Found on:** [Persona 5 Royal](../../dm/games/01005CA01580E000/README.md)'s Asian title `01004B10157F2000` v65536 ([PR #1882](https://github.com/seedds/nxnative/pull/1882)): on the reporter's RomFS the rule takes `CPK/ALL_ASIA.CPK`, and the Mac app packed and passed its codesign check with that marker. That check did not cover gameplay or iOS. The extraction reuse is inferred from the code and checked by the tests, not timed on the game.
 - **Check:** `test_nsp_incremental` (`test_cross_title_marker_uses_actual_regional_resources`: folder and image, with and without the inherited marker, then reuse; the same title, an empty RomFS and a shader-only derivation keep the marker) and `test_nsp_extraction_key` `Program` (an image without the registered profile's files is reused under its key; one with a cut index is extracted again).
+
+### Another edition misses the profile's native RomFS defaults
+
+- **Symptom:** a regional release runs at 30 fps even though its `main` matches a profile that supplies native 60 fps RomFS defaults (`romfs_defaults/` or `*_defaults.tsv`).
+- **Cause:** `packed_romfs` looked for `romfs_defaults/` and `*_defaults.tsv` only under `dm/games/<app>`, the packaged title ID, ignoring the matched profile directory (`reg.dir`).
+- **Fix:** pass `profile_dir=reg.dir` into `packed_romfs` in `scripts/build_ipa_from_nsp.py` and fall back from `dm/games/<app>` to `profile_dir` for both `romfs_defaults/` and all six `*_defaults.tsv` adapters. Existing RomFS files and any edition-specific defaults under `dm/games/<app>` keep precedence, and each defaults mechanism still fails closed to the stock RomFS image on mismatch.
+- **Found on:** [Persona 5 Royal](../../dm/games/01005CA01580E000/README.md#frame-rate), Asian title `01004B10157F2000` v65536.
+- **Check:** `test_nsp_romfs` covers `romfs_defaults/` and `*_defaults.tsv` fallback to `profile_dir`, edition-specific precedence (including across adapter types), pre-existing RomFS files, non-matching `main` updates, and fail-closed mismatch handling.
 
 ### A game packed under another title ID starts without its players' prewarm list
 
