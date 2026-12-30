@@ -3034,8 +3034,8 @@ static void vk_stereo_pass_begin(MTLRenderPassDescriptor *d, uint32_t layers, in
     for (int i = 0; i < 8; i++) if (d.colorAttachments[i].texture) cfmt[nc++] = (uint32_t)d.colorAttachments[i].texture.pixelFormat;
     mtl_stereo_ext_pass_begin((__bridge void *)d.depthAttachment.texture, (unsigned long)d.depthAttachment.level,
                               (unsigned long)d.depthAttachment.slice, (unsigned long)layers,
-                              was_clear ? MTLLoadActionClear : (int)d.depthAttachment.loadAction,
-                              was_clear ? clear_depth : d.depthAttachment.clearDepth,
+                              was_clear ? MTLLoadActionClear : (int)MTLLoadActionLoad,
+                              was_clear ? clear_depth : 1.0,
                               st_d == MTLStoreActionDontCare, nc, cfmt);
 }
 // depth and colour roots for stereo tracking
@@ -3212,10 +3212,6 @@ static int hold_rp(rs_t *s) {
     static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_PASS_JOIN"); on = !e || atoi(e) != 0; }
     MTLRenderPassDescriptor *d = s->rpd;
     if (!on || !s->re || s->stored || s->aq || s->rt_layers != 1 || d.depthAttachment.resolveTexture) return 0;
-#if TARGET_OS_VISION
-    // Stereo tracking records each depth pass from begin_rp to end_rp (vk_stereo_pass_begin/_area); a joined pass would skip both, so passes are not joined while it runs
-    if (mtl_stereo_tracking()) return 0;
-#endif
     for (int i = 0; i < 8; i++) if (s->rp_res[i] || d.colorAttachments[i].resolveTexture) return 0;
     return 1;
 }
@@ -3244,14 +3240,43 @@ static int join_rp(rs_t *s, const c_brp *c) {
     if (t) {
         w = umin(w, (uint32_t)t.width); h = umin(h, (uint32_t)t.height);
         int full = rect_covers_tex(c->area, t, 0);
-        sd = full ? store_a(at->store) : MTLStoreActionStore; ss = full ? store_a(at->sstore) : MTLStoreActionStore;
+#if TARGET_OS_VISION
+        sd = (full && !mtl_stereo_tracking()) ? store_a(at->store) : MTLStoreActionStore;
+#else
+        sd = full ? store_a(at->store) : MTLStoreActionStore;
+#endif
+        ss = full ? store_a(at->sstore) : MTLStoreActionStore;
         root[n++] = tex_root(t);
     }
     if (!n || w != s->rt_w || h != s->rt_h) return 0;
     for (uint32_t i = 0; i < n; i++) if (root[i].buffer) return 0;   // a linear image: shaders can also read its memory as a buffer
+#if TARGET_OS_VISION
+    // Logical pass boundary inside a joined Metal encoder: close the held pass's stereo bookkeeping and open the joined pass's without ending s->re
+    if (d.depthAttachment.texture) {
+        vk_stereo_region_flush(s);
+        mtl_stereo_ext_pass_copy((__bridge void *)s->cb, (__bridge void *)d.depthAttachment.texture);
+        mtl_stereo_ext_pass_end();
+    }
+    if (mtl_stereo_diag_enabled()) {
+        mtl_stereo_ext_cpass_end();
+        s->sdg_cp_active = 0; s->sdg_cp_detail = 0;
+    }
+#endif
     for (uint32_t i = 0; i < n; i++) s->rt_root[i] = root[i];
     memcpy(s->st_col, col, sizeof col); s->st_d = sd; s->st_s = ss;
     s->nroot = n; s->rp_area = c->area; s->joined = s->join_chk = 1; g_n_join++;
+#if TARGET_OS_VISION
+    vk_stereo_pass_begin(d, fb->layers, 0, 1.0, s->st_d);
+    vk_stereo_pass_area(s, d);
+    if (mtl_stereo_diag_enabled()) {
+        int sw[8] = {0};
+        for (uint32_t i = 0; i < 8 && i < rp->ncol; i++) {
+            int a = rp->col[i];
+            if (a >= 0 && (uint32_t)a < fb->n && fb->v[a] && fb->v[a]->img) sw[i] = fb->v[a]->img->swap;
+        }
+        vk_stereo_cpass_begin(s, d, sw);
+    }
+#endif
     return 1;
 }
 static VkDescriptorSet shader_set(const replay_set *sets, VkPipeline p, uint32_t i) {

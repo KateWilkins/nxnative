@@ -14651,6 +14651,9 @@ static id<MTLTexture> stereo_depth_snapshot(id<MTLTexture> dsrc, uint64_t *out_e
 // full-screen depth-writing draws with cmp=always, the snapshot copy path, and g_q4 commit errors after a 3D->2D switch ----------
 // Nothing here changes what is drawn or copied: every entry point returns at once unless DM_STEREO_DIAG=1, and the GPU work is read-only copies
 // into diagnostic buffers.
+// Vulkan: the per-pass 5x5 depth probe is encoded at the final end_rp of a pass. When render-pass joining merges a held pass into the
+// next one (join_rp in hle_vk.m), that pass's encoder does not end there, so it gets no probe of its own: with DM_STEREO_DIAG=1 the
+// probe logs then show fewer passes than the game began, and a probe appears only where the joined encoder ends.
 #define TR_ROW 256            // bytes per copied texel row in a diagnostic buffer (blit row alignment)
 #define TR_PROBES 96          // initial capacity of the per-pass probe list (it grows; sampled probes are not dropped at this size)
 #define TR_SPLIT_PROBES 8     // probes at existing mid-pass splits, per pass

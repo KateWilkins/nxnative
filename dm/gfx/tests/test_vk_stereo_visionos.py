@@ -444,8 +444,8 @@ class VkStereoDiagGeomTests(unittest.TestCase):
         # pass area recorded right after both Vulkan pass begins
         for sig in ('static void vk_stereo_pass_area(', 'static void vk_stereo_draw_geom('):
             self.assertIn('mtl_stereo_tracking()', extract_fn(vk, sig))
-        self.assertEqual(vk.count('vk_stereo_pass_area(s, d);'), 2)
-        self.assertEqual(vk.count('vk_stereo_pass_begin('), 3)   # definition + two callers
+        self.assertEqual(vk.count('vk_stereo_pass_area(s, d);'), 3)
+        self.assertEqual(vk.count('vk_stereo_pass_begin('), 4)   # definition + begin_rp + begin_rend + join_rp
         # draw geometry captured in pre_draw beside the existing depth draw hook, depth-writing draws only
         pre = extract_fn(vk, 'static int pre_draw(')
         self.assertIn('mtl_stereo_ext_draw(dtest, (unsigned)dcmp, dwrite);', pre)
@@ -2058,6 +2058,648 @@ int main(void) {
         self.assertNotIn('searly', pick)
         self.assertNotIn('wipe', pick)
 
+
+class VkStereoPassJoinTests(unittest.TestCase):
+    # Upstream Vulkan render-pass joining (hold_rp/join_rp) integrated with visionOS stereo tracking.
+    _join_lines = None
+
+    @classmethod
+    def setUpClass(cls):
+        cls._join_lines = None
+
+    def test_hold_rp_and_join_rp_visionos_wiring(self):
+        # Behavioural replacement for the former source-text checks of hold_rp/join_rp: the compiled harness runs the real
+        # hold_rp, join_rp and vk_stereo_pass_begin. Platform guards stay source checks, since the harness builds for visionOS only.
+        vk = HLE_VK_M.read_text()
+        join = extract_fn(vk, 'static int join_rp(')
+        self.assertIn('#if TARGET_OS_VISION', join)
+        if type(self)._join_lines is None:
+            self.test_joined_passes_and_mid_join_wipe_split_behavior()
+        lines = type(self)._join_lines
+        # hold_rp no longer refuses to hold a pass while stereo tracking is on (tracking is on throughout the harness)
+        self.assertEqual(lines['hold'].split()[0], 'on=1')
+        # the join commits while tracking is on, keeps the encoder open, and records the joined pass as a second stereo pass
+        self.assertEqual(lines['join'], 'ok=1 joined=1 join_chk=1 njoin=1 enc_ended=0 st_d=1 passes=2 cur=1')
+        # the closing hooks ran for the held pass before the joined pass opened: its region was flushed and recorded,
+        # and it was not counted as a later clear
+        self.assertEqual(lines['p1'], 'load=2 later_uses=1 later_clears=0 rstate=1 region=0,0..1280,720')
+        # the joined pass loads depth: it does not inherit the held pass's Clear from the reused descriptor, and its depth is stored
+        self.assertEqual(lines['p2'], 'load=1 dontcare=0 searly_have=1 searly_reg=0,0..1280,720')
+        # with tracking off, a full-area join keeps upstream's depth store action (DONT_CARE here)
+        self.assertEqual(lines['join_off'], 'ok=1 st_d_dontcare=1')
+
+    def test_joined_passes_and_mid_join_wipe_split_behavior(self):
+        vk = HLE_VK_M.read_text()
+        m = NVN_MTL_M.read_text()
+
+        fn_rect_covers = extract_fn(vk, 'static int rect_covers_tex(')
+        fn_store_a = [l for l in vk.splitlines() if l.startswith('static MTLStoreAction store_a(')][0]
+        fn_tex_root = [l for l in vk.splitlines() if l.startswith('static id<MTLTexture> tex_root(')][0]
+        fn_same_target = extract_fn(vk, 'static int same_target(')
+        fn_hold_rp = extract_fn(vk, 'static int hold_rp(')
+        fn_join_rp = extract_fn(vk, 'static int join_rp(')
+        fn_region_flush = extract_fn(vk, 'static void vk_stereo_region_flush(')
+        fn_pass_begin = extract_fn(vk, 'static void vk_stereo_pass_begin(')
+        fn_stereo_root = extract_fn(vk, 'static const void *vk_stereo_root(')
+        fn_pass_area = extract_fn(vk, 'static void vk_stereo_pass_area(')
+        fn_region_accum = extract_fn(vk, 'static void vk_stereo_region_accum(')
+        fn_note_wipe = extract_fn(vk, 'static int vk_stereo_note_wipe(')
+        fn_draw_geom = extract_fn(vk, 'static void vk_stereo_draw_geom(')
+        fn_cpass_begin = extract_fn(vk, 'static void vk_stereo_cpass_begin(')
+        fn_re_state_reset = extract_fn(vk, 'static inline void re_state_reset(')
+        fn_keep = extract_fn(vk, 'static MTLStoreAction keep(')
+        fn_end_blit = [l for l in vk.splitlines() if l.startswith('static void end_blit(')][0]
+        fn_end_comp = [l for l in vk.splitlines() if l.startswith('static void end_comp(')][0]
+        fn_end_rp = extract_fn(vk, 'static void end_rp(')
+        fn_wipe_reserve = vk[vk.index('// Each kept-wipe split reopens the render encoder'):vk.index('#endif\n\nstatic void load_rp(')]
+        fn_load_rp = extract_fn(vk, 'static void load_rp(')
+        fn_reopen_rp = extract_fn(vk, 'static void reopen_rp(')
+        fn_pipe_stores = extract_fn(vk, 'static int pipe_stores(')
+        fn_shader_set = extract_fn(vk, 'static VkDescriptorSet shader_set(')
+        fn_samples_target = extract_fn(vk, 'static int samples_target(')
+        fn_vert_stage = [l for l in vk.splitlines() if l.startswith('static int vert_stage_of(')][0]
+        fn_pre_draw = extract_fn(vk, 'static int pre_draw(')
+        cut = fn_pre_draw.index('    if (s->applied != p) {')
+        assert fn_pre_draw.index('if (s->joined && (s->join_chk') < cut
+        fn_pre_draw = fn_pre_draw[:cut] + '    return 1;\n}\n'
+
+        fn_ext_pass_begin = extract_fn(m, 'void mtl_stereo_ext_pass_begin(')
+        fn_ext_draw = extract_fn(m, 'void mtl_stereo_ext_draw(')
+        fn_ext_pass_end = extract_fn(m, 'void mtl_stereo_ext_pass_end(')
+        fn_ext_pass_area = extract_fn(m, 'void mtl_stereo_ext_pass_area(')
+        fn_ext_pass_region = extract_fn(m, 'void mtl_stereo_ext_pass_region(')
+        fn_wipe_rule = extract_fn(m, 'static int stereo_wipe_draw(')
+        fn_fullcov = extract_fn(m, 'static int stereo_fullcov_always(')
+        fn_replaces = extract_fn(m, 'static int searly_wipe_replaces(')
+        fn_ring_choose = extract_fn(m, 'static int searly_ring_choose(')
+        fn_note_draw = extract_fn(m, 'int mtl_stereo_ext_note_draw(')
+        fn_pass_copy = extract_fn(m, 'void mtl_stereo_ext_pass_copy(')
+
+        harness = r'''
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <os/lock.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#undef TARGET_OS_VISION
+#define TARGET_OS_VISION 1
+
+typedef struct { int32_t x, y; } VkOffset2D;
+typedef struct { uint32_t width, height; } VkExtent2D;
+typedef struct { VkOffset2D offset; VkExtent2D extent; } VkRect2D;
+typedef struct { float x, y, width, height, minDepth, maxDepth; } VkViewport;
+typedef int VkAttachmentLoadOp;
+typedef int VkAttachmentStoreOp;
+typedef uint32_t VkFormat;
+enum { VK_ATTACHMENT_LOAD_OP_LOAD = 0, VK_ATTACHMENT_LOAD_OP_CLEAR = 1, VK_ATTACHMENT_LOAD_OP_DONT_CARE = 2 };
+enum { VK_ATTACHMENT_STORE_OP_STORE = 0, VK_ATTACHMENT_STORE_OP_DONT_CARE = 1 };
+enum { MAX_VIEWPORTS = 8, EDS_VP_COUNT = 1u << 3, EDS_SC_COUNT = 1u << 4 };
+static inline uint32_t umin(uint32_t a, uint32_t b) { return a < b ? a : b; }
+static inline uint32_t max_viewports(void) { return MAX_VIEWPORTS; }
+static inline unsigned long mip_extent(unsigned long v, NSUInteger lv) { unsigned long r = v >> lv; return r ? r : 1; }
+
+@interface FakeTex : NSObject
+@property NSUInteger width, height, sampleCount, arrayLength, parentRelativeLevel, parentRelativeSlice;
+@property MTLPixelFormat pixelFormat;
+@property MTLTextureType textureType;
+@property MTLStorageMode storageMode;
+@property (strong) FakeTex *parentTexture;
+@property (strong) id buffer;
+@end
+@implementation FakeTex @end
+
+@interface FakeAtt : NSObject
+@property (strong) FakeTex *texture;
+@property (strong) id resolveTexture;
+@property NSUInteger level, slice;
+@property MTLLoadAction loadAction;
+@property double clearDepth;
+@property MTLStoreAction storeAction;
+@property NSUInteger resolveLevel, resolveSlice;
+@end
+@implementation FakeAtt @end
+
+@interface FakeRPD : NSObject
+@property (strong) NSArray<FakeAtt *> *colorAttachments;
+@property (strong) FakeAtt *depthAttachment;
+@property (strong) FakeAtt *stencilAttachment;
+@end
+@implementation FakeRPD
++ (instancetype)renderPassDescriptor { return [self new]; }
+- (instancetype)init {
+    self = [super init];
+    NSMutableArray *a = [NSMutableArray arrayWithCapacity:8];
+    for (int i = 0; i < 8; i++) [a addObject:[FakeAtt new]];
+    _colorAttachments = a;
+    _depthAttachment = [FakeAtt new];
+    _stencilAttachment = [FakeAtt new];
+    return self;
+}
+@end
+
+static int g_enc_ended = 0;
+@interface FakeEnc : NSObject
+@property int ended;
+@end
+@implementation FakeEnc
+- (void)endEncoding { self.ended = 1; g_enc_ended++; }
+- (void)setColorStoreAction:(MTLStoreAction)a atIndex:(NSUInteger)i { (void)a; (void)i; }
+- (void)setDepthStoreAction:(MTLStoreAction)a { (void)a; }
+- (void)setStencilStoreAction:(MTLStoreAction)a { (void)a; }
+- (void)setRenderPipelineState:(id)p { (void)p; }
+- (void)setDepthStencilState:(id)p { (void)p; }
+- (void)setTriangleFillMode:(MTLTriangleFillMode)m { (void)m; }
+- (void)setDepthClipMode:(MTLDepthClipMode)m { (void)m; }
+- (void)setDepthBias:(float)a slopeScale:(float)b clamp:(float)c { (void)a; (void)b; (void)c; }
+- (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a { (void)r; (void)g; (void)b; (void)a; }
+- (void)setStencilFrontReferenceValue:(uint32_t)f backReferenceValue:(uint32_t)b { (void)f; (void)b; }
+- (void)setCullMode:(MTLCullMode)m { (void)m; }
+- (void)setFrontFacingWinding:(MTLWinding)w { (void)w; }
+@end
+
+@interface FakeCB : NSObject
+@end
+@implementation FakeCB
+- (id)renderCommandEncoderWithDescriptor:(id)d { (void)d; return [FakeEnc new]; }
+- (id)blitCommandEncoder { return nil; }
+@end
+
+typedef struct { int has_d, has_s; } fmt_t;
+static fmt_t g_fmt_col = {0, 0}, g_fmt_d = {1, 0};
+static const fmt_t *fmt_of(VkFormat f) { return f == 1 ? &g_fmt_d : &g_fmt_col; }
+static int fmt_has_depth(const fmt_t *f) { return f->has_d; }
+static int fmt_has_stencil(const fmt_t *f) { return f->has_s; }
+
+typedef struct { int swap; } vk_img_t;
+typedef struct { __unsafe_unretained id<MTLTexture> tex; vk_img_t *img; } vk_view_t;
+typedef struct { VkFormat fmt; VkAttachmentLoadOp load, sload; VkAttachmentStoreOp store, sstore; } ratt;
+typedef struct { uint32_t ncol; int col[8], res[8], depth; ratt att[10]; } *VkRenderPass;
+typedef struct { uint32_t w, h, layers, n; vk_view_t *v[10]; } *VkFramebuffer;
+typedef struct { VkRenderPass rp; VkFramebuffer fb; VkRect2D area; } c_brp;
+typedef struct { char kind; uint8_t set, slot; uint16_t count, binding; } shres;
+typedef struct { int nres; uint8_t geom_out_prim; shres *res; } shinfo;
+typedef int VkDescriptorType;
+typedef int VkStencilOpState;
+typedef int VkCullModeFlags;
+typedef void *VkBuffer;
+typedef unsigned long VkDeviceSize;
+enum { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER = 7, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE = 3, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER = 5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC = 9 };
+typedef struct { uint32_t binding, count, base; VkDescriptorType type; } lbind;
+typedef struct { lbind b[4]; int8_t idx[128]; } *VkDescriptorSetLayout;
+typedef struct { id<MTLTexture> tex; } desc_t;
+typedef struct { VkDescriptorSetLayout L; void *pool; desc_t *d; } *VkDescriptorSet;
+enum { ST_VERT, ST_FRAG, ST_COMP, ST_TESS_VERT, ST_TESS_CTRL, ST_TESS_EVAL, ST_GEOM, ST_COUNT };
+enum { DBND_OFF, DBND_TEST, DBND_EMPTY };
+enum { EDS_CULL = 1u << 0, EDS_WIND = 1u << 1, EDS_DB_EN = 1u << 9, EDS_DSS_MASK_PLACEHOLDER = 0 };
+enum { VK_CULL_MODE_FRONT_AND_BACK = 3 };
+enum { EDS_STRIDE = 1u << 5, EDS_DTEST = 1u << 6, EDS_DWRITE = 1u << 7, EDS_DCMP = 1u << 8 };
+typedef struct {
+    uint32_t eds, nviewport;
+    MTLViewport *vp; VkRect2D *sc;
+    uint8_t stereo_colour_off;
+    id pso;
+    const shinfo *vs, *tc, *te, *gs, *fs;
+    int stores, told, logic, cull_both, geom, db_ok, db_en, dyn_db, dbk, input_points;
+    int has_depth, dtest, dwrite; MTLCompareFunction dcmp;
+    float db[2];
+    uint32_t nset; VkDescriptorSetLayout set[8];
+    uint64_t compat[8];
+    int dyn_smask, dyn_sref, dyn_bias, dyn_blend, bias, has_stencil, stencil;
+    MTLCullMode cull; MTLWinding wind; MTLTriangleFillMode fill; MTLDepthClipMode clip;
+    float bias_c, bias_s, bias_cl, blend[4]; uint32_t sref_f, sref_b;
+    id dss;
+    uint32_t vb_mask; uint8_t vb_slot[14]; uint32_t vb_stride[14];
+    VkStencilOpState sf, sb;
+} *VkPipeline;
+typedef void *VkQueryPool;
+
+typedef struct {
+    uint64_t v;
+    uint32_t nvis, cap;
+#if TARGET_OS_VISION
+    uint32_t wipe_splits, wipe_limit;
+#endif
+} subq_t;
+
+typedef struct {
+    __unsafe_unretained id cb;
+    __strong id re;   // strong like rs_t.re: a resumed encoder is otherwise released before the next use
+    __unsafe_unretained id be;
+    __unsafe_unretained id ce;
+    VkPipeline pipe;
+    subq_t *sq;
+    struct { VkDescriptorSet s; uint64_t compat; } set[8];
+    const void *cmd;
+    uint64_t enc_id;
+    int have_cull, have_wind, have_db_en, db_en, have_db, have_dtest, dtest, have_dwrite, dwrite, have_dcmp;
+    int have_blend, have_bias, d_dirty, s_dirty, eds_dirty, dyn_unused;
+    MTLCompareFunction dcmp;
+    VkCullModeFlags cull; MTLWinding wind;
+    float blend[4], bias[3], db[2], db_cur[2];
+    uint32_t sdyn[3][2]; int sdyn_set[3];
+    VkStencilOpState sop[2]; int have_sop[2], have_stest, stest;
+    VkBuffer vb[14]; VkDeviceSize vbo[14], vbs[14]; uint32_t vb_smask;
+    __unsafe_unretained FakeRPD *rpd;
+    const fmt_t *rt_color[8];
+    MTLStoreAction st_col[8], st_d, st_s;
+    int cut;
+    VkRect2D rp_area;
+    __unsafe_unretained id<MTLTexture> rp_res[8];
+    int sdg_cp_active, sdg_cp_detail;
+    struct vk_stereo_region {
+        int active, cached, seen, valid, invalid;
+        uint32_t nv, ns;
+        double x0, y0, x1, y1;
+        double vp[MAX_VIEWPORTS][4];
+        VkRect2D sc[MAX_VIEWPORTS];
+    } sreg;
+    int held, joined, join_chk, stored;
+    __unsafe_unretained id<MTLTexture> rt_root[10];
+    uint32_t nroot;
+    VkQueryPool aq;
+    uint32_t rt_w, rt_h, rt_layers;
+    VkPipeline applied;
+    __unsafe_unretained id cur_dss;
+    int vp_dirty, sc_dirty, db_live;
+    uint32_t vb_dirty, res_dirty, pc_dirty;
+    int enc_cull, enc_wind, enc_fill, enc_clip;
+    uint32_t vp_n, sc_n, have_vp, have_sc;
+    VkViewport vp[MAX_VIEWPORTS];
+    VkRect2D sc[MAX_VIEWPORTS];
+} rs_t;
+
+static uint64_t g_n_join = 0;
+
+static int g_track = 1, g_diag = 0, g_portal = 1;
+static int stereo_track_on(void) { return g_track; }
+static int stereo_diag_on(void) { return g_diag; }
+static int stereo_portal_on(void) { return g_portal; }
+static int mtl_stereo_tracking(void) { return g_track; }
+static int mtl_stereo_diag_enabled(void) { return g_diag; }
+
+typedef struct { void *tex; unsigned long w, h; uint32_t fmt; int swap; unsigned long level; } mtl_sdg_tex;
+static int g_cpass_begins = 0, g_cpass_ends = 0;
+static void mtl_stereo_ext_cpass_begin(int32_t x, int32_t y, uint32_t w, uint32_t h, int hd, int nc, const mtl_sdg_tex *c) { (void)x;(void)y;(void)w;(void)h;(void)hd;(void)nc;(void)c; g_cpass_begins++; }
+static void mtl_stereo_ext_cpass_end(void) { g_cpass_ends++; }
+static void mtl_stereo_ext_draw_geom(const float *vp, uint32_t nvp, const int32_t *sc, uint32_t nsc) { (void)vp;(void)nvp;(void)sc;(void)nsc; }
+
+#define MLOG(...) ((void)0)
+#define SDG_MAX 64
+#define SEARLY_TEX 16
+#define SEARLY_RING 4
+typedef struct {
+    uint64_t pass, later_first;
+    const void *depth; void *depth_ref;
+    unsigned long w, h, samples, layers, level, slice;
+    uint32_t dfmt, draws, dw_draws, later_uses, later_clears;
+    uint16_t cmp; int layered, memless, load, store_known, dontcare, dt_off, dw_seen, nc;
+    double clear; uint32_t cfmt[8];
+} sdg_pass;
+typedef struct {
+    int known, ncolors, region_state;
+    int32_t ax, ay; uint32_t aw, ah;
+    const void *ctex[8]; unsigned long cw[8], ch[8]; uint32_t cfmt[8];
+    double rx0, ry0, rx1, ry1;
+} sdg_geom;
+static sdg_pass g_sdg[SDG_MAX];
+static sdg_geom g_sdg_geo[SDG_MAX];
+static int g_sdg_n = 0, g_sdg_cur = -1;
+static uint64_t g_sdg_passes = 0, g_sdg_ext_pass = 0, g_sdg_drop = 0;
+static os_unfair_lock g_sdg_mu = OS_UNFAIR_LOCK_INIT;
+static const void *sdg_root_ptr(void *p) { return p; }
+
+typedef struct {
+    const void *depth;
+    uint64_t pass; uint32_t pass_draws, scene_dw;
+    int d1_seen, d1_dw, d1_cmp; double d1_cover;
+    int have; double x0, y0, x1, y1;
+} searly_tex;
+typedef struct {
+    uint64_t id, pass;
+    int slot, frozen;
+    uint32_t best_scene, wipe_draw;
+    int d1_dw, d1_cmp; double d1_cover;
+    const void *depth; unsigned long tw, th, rx, ry, rw, rh;
+    int tn; searly_tex t[SEARLY_TEX];
+} searly_frame;
+static os_unfair_lock g_searly_mu = OS_UNFAIR_LOCK_INIT;
+static searly_frame g_searly_open;
+static int g_searly_slot_held[SEARLY_RING];
+static uint64_t g_searly_busy_until[SEARLY_RING];
+static uint64_t g_searly_busy_fallbacks = 0;
+static id<MTLSharedEvent> g_sdepth_ev = nil;
+static const void *searly_root(void *p) {
+    FakeTex *t = (__bridge FakeTex *)p;
+    while (t.parentTexture) t = t.parentTexture;
+    return (__bridge const void *)t;
+}
+static uint64_t searly_cur_pass_locked_sdg(void) {
+    uint64_t pass = 0;
+    os_unfair_lock_lock(&g_sdg_mu);
+    if (g_sdg_cur >= 0) pass = g_sdg[g_sdg_cur].pass;
+    os_unfair_lock_unlock(&g_sdg_mu);
+    return pass;
+}
+
+@EXT_PASS_BEGIN@
+@EXT_DRAW@
+@EXT_PASS_END@
+@EXT_PASS_AREA@
+@EXT_PASS_REGION@
+@WIPE_RULE@
+@FULLCOV@
+@REPLACES@
+@RING_CHOOSE@
+@NOTE_DRAW@
+@PASS_COPY@
+
+#define MTLRenderPassDescriptor FakeRPD
+#define RED1(...) ((void)0)
+#define LOG(...) ((void)0)
+static id<MTLDevice> g_dev;
+static id<MTLDepthStencilState> g_dss_off;
+static uint64_t g_enc_id, g_n_resume, g_n_skip;
+static uint64_t g_vk_wipe_cap_skips, g_vk_wipe_cap_last_log;
+static uint64_t now_ns(void) { return 1; }
+static int mtl_depth_bounds_hw(void) { return 0; }
+static MTLPrimitiveType draw_prim(const rs_t *s, int *fan) { (void)s; *fan = 0; return MTLPrimitiveTypeTriangle; }
+static void fan_prepare(rs_t *s, const void *h) { (void)s; (void)h; }
+static void occ_start(rs_t *s) { (void)s; }
+static void apply_viewports(rs_t *s, VkPipeline p) { (void)s; (void)p; }
+static void bind_res(rs_t *s, VkPipeline p, const shinfo *sh, int st) { (void)s; (void)p; (void)sh; (void)st; }
+static int bind_args(rs_t *s, VkPipeline p, const shinfo *sh, int st) { (void)s; (void)p; (void)sh; (void)st; return 1; }
+static void bind_push(rs_t *s, VkPipeline p, const shinfo *sh, int st) { (void)s; (void)p; (void)sh; (void)st; }
+static int g_wipe_copies = 0;
+static void mtl_stereo_ext_wipe_copy(void *cb, void *depth) { (void)cb; (void)depth; g_wipe_copies++; }
+static void mtl_stereo_diag_split_probe(void *cb, void *t, int k, double a, double b, double c, double d) { (void)cb;(void)t;(void)k;(void)a;(void)b;(void)c;(void)d; }
+static void mtl_stereo_diag_pass_probe(void *cb, void *t, int k, double a, double b, double c, double d) { (void)cb;(void)t;(void)k;(void)a;(void)b;(void)c;(void)d; }
+static void vk_stereo_cpass_draw(rs_t *s, VkPipeline p) { (void)s; (void)p; }
+static int dbnd_resolve(int enable, float a, float b, float *out) { (void)enable; (void)a; (void)b; (void)out; return DBND_OFF; }
+static MTLCullMode cull_mtl(VkCullModeFlags c) { return (MTLCullMode)c; }
+typedef struct { int dtest, dwrite; uint8_t dcmp; int stest; uint8_t f_fail, f_pass, f_dfail, f_cmp, f_rmask, f_wmask, b_fail, b_pass, b_dfail, b_cmp, b_rmask, b_wmask; } dss_key_t;
+static id dss_get(const dss_key_t *k) { (void)k; return nil; }
+static id mem_buf(void *m) { (void)m; return nil; }
+@RE_STATE_RESET@
+@RECT_COVERS@
+@STORE_A@
+@REGION_FLUSH@
+@PASS_BEGIN@
+@STEREO_ROOT@
+@PASS_AREA@
+@REGION_ACCUM@
+@NOTE_WIPE@
+@DRAW_GEOM@
+@CPASS_BEGIN@
+@TEX_ROOT@
+@SAME_TARGET@
+@HOLD_RP@
+@JOIN_RP@
+@KEEP@
+@END_BLIT@
+@END_COMP@
+@END_RP@
+@WIPE_RESERVE@
+@LOAD_RP@
+typedef __typeof__(((rs_t *)0)->set[0]) replay_set;
+@REOPEN_RP@
+static void resume_rp(rs_t *s) { load_rp(s); reopen_rp(s); }
+@PIPE_STORES@
+@SHADER_SET@
+@SAMPLES_TARGET@
+@VERT_STAGE@
+@PRE_DRAW@
+
+static FakeTex *mk_tex(NSUInteger w, NSUInteger h, MTLPixelFormat pf) {
+    FakeTex *t = [FakeTex new];
+    t.width = w; t.height = h; t.sampleCount = 1; t.arrayLength = 1;
+    t.pixelFormat = pf; t.textureType = MTLTextureType2D; t.storageMode = MTLStorageModePrivate;
+    return t;
+}
+
+int main(void) { @autoreleasepool {
+    memset(&g_searly_open, 0, sizeof g_searly_open);
+    g_searly_open.slot = -1;
+
+    FakeTex *colTex = mk_tex(1920, 1080, MTLPixelFormatBGRA8Unorm);
+    FakeTex *depTex = mk_tex(1920, 1080, MTLPixelFormatDepth32Float);
+    FakeTex *otherDep = mk_tex(1920, 1080, MTLPixelFormatDepth32Float);
+    FakeRPD *rpd = [FakeRPD new];
+    rpd.colorAttachments[0].texture = colTex;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rpd.depthAttachment.texture = depTex;
+    rpd.depthAttachment.loadAction = MTLLoadActionClear;
+    rpd.depthAttachment.clearDepth = 1.0;
+
+    FakeEnc *enc1 = [FakeEnc new];
+    rs_t S; memset(&S, 0, sizeof S);
+    S.re = enc1; S.rpd = rpd;
+    S.rt_color[0] = &g_fmt_col;
+    S.st_col[0] = MTLStoreActionStore;
+    S.st_d = MTLStoreActionStore;
+    S.st_s = MTLStoreActionStore;
+    S.rt_w = 1920; S.rt_h = 1080; S.rt_layers = 1;
+    S.rp_area = (VkRect2D){{0, 0}, {1920, 1080}};
+
+    int hold_on = hold_rp(&S);
+    S.aq = (void *)1;
+    int hold_aq = hold_rp(&S);
+    S.aq = NULL;
+    printf("hold on=%d aq=%d\n", hold_on, hold_aq);
+
+    vk_stereo_pass_begin(rpd, 1, 1, 1.0, S.st_d);
+    vk_stereo_pass_area(&S, rpd);
+    struct { uint32_t eds, nviewport; MTLViewport *vp; VkRect2D *sc; uint8_t stereo_colour_off; } scene_p = {0, 1, NULL, NULL, 0};
+    S.have_vp = 1; S.vp[0] = (VkViewport){0, 0, 1280, 720, 0, 1};
+    S.have_sc = 1; S.sc[0] = (VkRect2D){{0, 0}, {1280, 720}};
+    for (int i = 0; i < 150; i++) {
+        int w = vk_stereo_note_wipe(&S, (VkPipeline)&scene_p, 1, MTLCompareFunctionLess);
+        if (w) { printf("FAIL unexpected wipe on scene draw\n"); return 1; }
+        mtl_stereo_ext_draw(1, MTLCompareFunctionLess, 1);
+        vk_stereo_draw_geom(&S, (VkPipeline)&scene_p, 1);
+    }
+
+    vk_img_t img_c = {0}, img_d = {0};
+    vk_view_t vc = {(__bridge id<MTLTexture>)((__bridge void *)colTex), &img_c};
+    vk_view_t vd = {(__bridge id<MTLTexture>)((__bridge void *)depTex), &img_d};
+    vk_view_t vd_other = {(__bridge id<MTLTexture>)((__bridge void *)otherDep), &img_d};
+    struct { uint32_t ncol; int col[8], res[8], depth; ratt att[10]; } rp2;
+    memset(&rp2, 0, sizeof rp2);
+    rp2.ncol = 1; rp2.col[0] = 0; rp2.res[0] = -1; rp2.depth = 1;
+    for (int i = 1; i < 8; i++) { rp2.col[i] = -1; rp2.res[i] = -1; }
+    rp2.att[0] = (ratt){0, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_STORE_OP_STORE};
+    rp2.att[1] = (ratt){1, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE};
+    struct { uint32_t w, h, layers, n; vk_view_t *v[10]; } fb2 = {1920, 1080, 1, 2, {&vc, &vd}};
+    c_brp c2 = {(VkRenderPass)&rp2, (VkFramebuffer)&fb2, {{0, 0}, {1920, 1080}}};
+
+    struct { uint32_t w, h, layers, n; vk_view_t *v[10]; } fb_bad = {1920, 1080, 1, 2, {&vc, &vd_other}};
+    c_brp c_bad = {(VkRenderPass)&rp2, (VkFramebuffer)&fb_bad, {{0, 0}, {1920, 1080}}};
+    int j_bad = join_rp(&S, &c_bad);
+    printf("bad_join ok=%d passes=%d cur=%d enc_ended=%d\n", j_bad, g_sdg_n, g_sdg_cur, g_enc_ended);
+
+    int j_ok = join_rp(&S, &c2);
+    printf("join ok=%d joined=%d join_chk=%d njoin=%llu enc_ended=%d st_d=%lu passes=%d cur=%d\n",
+           j_ok, S.joined, S.join_chk, (unsigned long long)g_n_join, g_enc_ended, (unsigned long)S.st_d, g_sdg_n, g_sdg_cur);
+    printf("p1 load=%d later_uses=%u later_clears=%u rstate=%d region=%.0f,%.0f..%.0f,%.0f\n",
+           g_sdg[0].load, g_sdg[0].later_uses, g_sdg[0].later_clears, g_sdg_geo[0].region_state,
+           g_sdg_geo[0].rx0, g_sdg_geo[0].ry0, g_sdg_geo[0].rx1, g_sdg_geo[0].ry1);
+    printf("p2 load=%d dontcare=%d searly_have=%d searly_reg=%.0f,%.0f..%.0f,%.0f\n",
+           g_sdg[1].load, g_sdg[1].dontcare, g_searly_open.t[0].have,
+           g_searly_open.t[0].x0, g_searly_open.t[0].y0, g_searly_open.t[0].x1, g_searly_open.t[0].y1);
+
+    struct { uint32_t eds, nviewport; MTLViewport *vp; VkRect2D *sc; uint8_t stereo_colour_off; } wipe_p = {0, 1, NULL, NULL, 1};
+    int wipe_hit = vk_stereo_note_wipe(&S, (VkPipeline)&wipe_p, 1, MTLCompareFunctionAlways);
+    if (wipe_hit) {
+        [S.re endEncoding]; S.re = nil; S.cut = 1;
+        rpd.depthAttachment.loadAction = MTLLoadActionLoad;
+        FakeEnc *enc2 = [FakeEnc new]; S.re = enc2; S.cut = 0;
+        re_state_reset(&S);
+    }
+    printf("wipe hit=%d joined_after=%d join_chk_after=%d enc_ended=%d cur_pass=%d wipe_pass=%llu wipe_draw=%u best_scene=%u\n",
+           wipe_hit, S.joined, S.join_chk, g_enc_ended, g_sdg_cur,
+           (unsigned long long)g_searly_open.pass, g_searly_open.wipe_draw, g_searly_open.best_scene);
+
+
+    // Scene pass joined into a wipe pass: the wipe draw goes through the real pre_draw, which decides the pre-wipe split
+    // and then the joined-target split. The wipe pipeline samples the joined colour target, so a joined-target split would
+    // happen if the wipe split had not already ended the join.
+    g_track = 1;
+    memset(&g_sdg, 0, sizeof g_sdg); memset(&g_sdg_geo, 0, sizeof g_sdg_geo);
+    g_sdg_n = 0; g_sdg_cur = -1; g_sdg_passes = 0;
+    memset(&g_searly_open, 0, sizeof g_searly_open); g_searly_open.slot = -1;
+    g_enc_ended = 0; g_wipe_copies = 0; g_n_resume = 0;
+
+    FakeCB *cb = [FakeCB new];
+    FakeEnc *enc3 = [FakeEnc new];
+    FakeRPD *rpd3 = [FakeRPD new];
+    rpd3.colorAttachments[0].texture = colTex;
+    rpd3.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rpd3.depthAttachment.texture = depTex;
+    rpd3.depthAttachment.loadAction = MTLLoadActionClear;
+    rpd3.depthAttachment.clearDepth = 1.0;
+    rs_t W; memset(&W, 0, sizeof W);
+    W.cb = cb; W.re = enc3; W.rpd = rpd3;
+    W.rt_color[0] = &g_fmt_col;
+    W.st_col[0] = MTLStoreActionStore; W.st_d = MTLStoreActionStore; W.st_s = MTLStoreActionStore;
+    W.rt_w = 1920; W.rt_h = 1080; W.rt_layers = 1;
+    W.rp_area = (VkRect2D){{0, 0}, {1920, 1080}};
+    subq_t Q; memset(&Q, 0, sizeof Q);
+    vk_stereo_wipe_reserve(&Q);
+    W.sq = &Q;
+
+    vk_stereo_pass_begin(rpd3, 1, 1, 1.0, W.st_d);
+    vk_stereo_pass_area(&W, rpd3);
+    W.have_vp = 1; W.vp[0] = (VkViewport){0, 0, 1280, 720, 0, 1};
+    W.have_sc = 1; W.sc[0] = (VkRect2D){{0, 0}, {1280, 720}};
+    for (int i = 0; i < 150; i++) {
+        int w = vk_stereo_note_wipe(&W, (VkPipeline)&scene_p, 1, MTLCompareFunctionLess);
+        if (w) { printf("FAIL unexpected wipe on scene draw (join into wipe)\n"); return 1; }
+        mtl_stereo_ext_draw(1, MTLCompareFunctionLess, 1);
+        vk_stereo_draw_geom(&W, (VkPipeline)&scene_p, 1);
+    }
+    int held_ok = hold_rp(&W);
+    int jw = join_rp(&W, &c2);
+    printf("wipejoin hold=%d join=%d joined=%d join_chk=%d enc_ended=%d passes=%d\n", held_ok, jw, W.joined, W.join_chk, g_enc_ended, g_sdg_n);
+
+    shres fres = {'t', 0, 0, 1, 0};
+    shinfo fsi; memset(&fsi, 0, sizeof fsi); fsi.nres = 1; fsi.res = &fres;
+    static struct {
+        uint32_t eds, nviewport; MTLViewport *vp; VkRect2D *sc; uint8_t stereo_colour_off; id pso;
+        const shinfo *vs, *tc, *te, *gs, *fs;
+        int stores, told, logic, cull_both, geom, db_ok, db_en, dyn_db, dbk, input_points;
+        int has_depth, dtest, dwrite; MTLCompareFunction dcmp; float db[2];
+        uint32_t nset; VkDescriptorSetLayout set[8];
+    } wipe_pipe;
+    memset(&wipe_pipe, 0, sizeof wipe_pipe);
+    wipe_pipe.nviewport = 1; wipe_pipe.stereo_colour_off = 1; wipe_pipe.pso = [NSObject new];
+    wipe_pipe.fs = &fsi; wipe_pipe.stores = 1;
+    wipe_pipe.has_depth = 1; wipe_pipe.dtest = 1; wipe_pipe.dwrite = 1; wipe_pipe.dcmp = MTLCompareFunctionAlways;
+    lbind lb = {0, 1, 0};
+    struct { lbind b[4]; int8_t idx[128]; } layout; memset(&layout, 0, sizeof layout);
+    layout.b[0] = lb; for (int i = 0; i < 128; i++) layout.idx[i] = -1; layout.idx[0] = 0;
+    desc_t dd[1]; dd[0].tex = (id<MTLTexture>)colTex;
+    struct { VkDescriptorSetLayout L; void *pool; desc_t *d; } dset = {(VkDescriptorSetLayout)&layout, (void *)1, dd};
+    W.set[0].s = (VkDescriptorSet)&dset;
+    W.have_vp = 1; W.vp[0] = (VkViewport){0, 0, 1920, 1080, 0, 1};
+    W.have_sc = 1; W.sc[0] = (VkRect2D){{0, 0}, {1920, 1080}};
+    W.pipe = (VkPipeline)&wipe_pipe;
+    int samples = samples_target(&W, W.pipe);
+    int pd = pre_draw(&W);
+    printf("wipedraw ok=%d samples_target=%d wipe_copies=%d enc_ended=%d resumes=%llu joined=%d join_chk=%d wipe_splits=%u re_open=%d\n",
+           pd, samples, g_wipe_copies, g_enc_ended, (unsigned long long)g_n_resume, W.joined, W.join_chk, Q.wipe_splits, W.re != nil);
+
+    g_track = 0;
+    int j_off = join_rp(&S, &c2);
+    printf("join_off ok=%d st_d_dontcare=%d\n", j_off, S.st_d == MTLStoreActionDontCare);
+} return 0; }
+'''
+        src_m = (
+            harness
+            .replace('@EXT_PASS_BEGIN@', fn_ext_pass_begin)
+            .replace('@EXT_DRAW@', fn_ext_draw)
+            .replace('@EXT_PASS_END@', fn_ext_pass_end)
+            .replace('@EXT_PASS_AREA@', fn_ext_pass_area)
+            .replace('@EXT_PASS_REGION@', fn_ext_pass_region)
+            .replace('@WIPE_RULE@', fn_wipe_rule)
+            .replace('@FULLCOV@', fn_fullcov)
+            .replace('@REPLACES@', fn_replaces)
+            .replace('@RING_CHOOSE@', fn_ring_choose)
+            .replace('@NOTE_DRAW@', fn_note_draw)
+            .replace('@PASS_COPY@', fn_pass_copy)
+            .replace('@RE_STATE_RESET@', fn_re_state_reset)
+            .replace('@RECT_COVERS@', fn_rect_covers)
+            .replace('@STORE_A@', fn_store_a)
+            .replace('@REGION_FLUSH@', fn_region_flush)
+            .replace('@PASS_BEGIN@', fn_pass_begin)
+            .replace('@STEREO_ROOT@', fn_stereo_root)
+            .replace('@PASS_AREA@', fn_pass_area)
+            .replace('@REGION_ACCUM@', fn_region_accum)
+            .replace('@NOTE_WIPE@', fn_note_wipe)
+            .replace('@DRAW_GEOM@', fn_draw_geom)
+            .replace('@CPASS_BEGIN@', fn_cpass_begin)
+            .replace('@TEX_ROOT@', fn_tex_root)
+            .replace('@SAME_TARGET@', fn_same_target)
+            .replace('@HOLD_RP@', fn_hold_rp)
+            .replace('@JOIN_RP@', fn_join_rp)
+            .replace('@KEEP@', fn_keep)
+            .replace('@END_BLIT@', fn_end_blit)
+            .replace('@END_COMP@', fn_end_comp)
+            .replace('@END_RP@', fn_end_rp)
+            .replace('@WIPE_RESERVE@', fn_wipe_reserve)
+            .replace('@LOAD_RP@', fn_load_rp)
+            .replace('@REOPEN_RP@', fn_reopen_rp)
+            .replace('@PIPE_STORES@', fn_pipe_stores)
+            .replace('@SHADER_SET@', fn_shader_set)
+            .replace('@SAMPLES_TARGET@', fn_samples_target)
+            .replace('@VERT_STAGE@', fn_vert_stage)
+            .replace('@PRE_DRAW@', fn_pre_draw)
+        )
+        with tempfile.TemporaryDirectory() as td:
+            m_path = Path(td) / 'join_stereo.m'
+            bin_path = Path(td) / 'join_stereo'
+            m_path.write_text(src_m)
+            cc = subprocess.run(
+                ['xcrun', 'clang', '-fobjc-arc', '-framework', 'Foundation', '-framework', 'Metal',
+                 str(m_path), '-o', str(bin_path)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(cc.returncode, 0, f'clang failed:\n{cc.stderr}')
+            run = subprocess.run([str(bin_path)], capture_output=True, text=True, check=True)
+            lines = dict(line.split(' ', 1) for line in run.stdout.strip().splitlines())
+            self.assertEqual(lines['hold'], 'on=1 aq=0')
+            self.assertEqual(lines['bad_join'], 'ok=0 passes=1 cur=0 enc_ended=0')
+            self.assertEqual(lines['join'], 'ok=1 joined=1 join_chk=1 njoin=1 enc_ended=0 st_d=1 passes=2 cur=1')
+            self.assertEqual(lines['p1'], 'load=2 later_uses=1 later_clears=0 rstate=1 region=0,0..1280,720')
+            self.assertEqual(lines['p2'], 'load=1 dontcare=0 searly_have=1 searly_reg=0,0..1280,720')
+            self.assertEqual(lines['wipe'], 'hit=1 joined_after=0 join_chk_after=0 enc_ended=1 cur_pass=1 wipe_pass=2 wipe_draw=1 best_scene=150')
+            self.assertEqual(lines['join_off'], 'ok=1 st_d_dontcare=1')
+            self.assertEqual(lines['wipejoin'], 'hold=1 join=1 joined=1 join_chk=1 enc_ended=0 passes=2')
+            # in order: exactly one wipe split (one wipe copy, one encoder end), no joined-target split (no second end or resume),
+            # joined == 0 after the resume, and wipe_splits incremented exactly once
+            self.assertEqual(lines['wipedraw'], 'ok=1 samples_target=1 wipe_copies=1 enc_ended=1 resumes=1 joined=0 join_chk=0 wipe_splits=1 re_open=1')
+            type(self)._join_lines = lines
 
 if __name__ == '__main__':
     unittest.main()
