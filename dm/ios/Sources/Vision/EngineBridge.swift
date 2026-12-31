@@ -153,8 +153,9 @@ struct GameHostView: UIViewControllerRepresentable {
 //
 // On the main actor: the newest frame replaces any frame still waiting (latest wins), and one command buffer waits for the present queue's
 // shared event, draws the frame into the texture RealityKit returns from LowLevelTexture.replace(using:), and commits. RealityKit uses that
-// texture for rendering only once the command buffer has completed, so it never samples a half-written frame. At most two copies are in
-// flight; a frame that arrives while both are busy stays pending (replacing an older pending one) and is drawn when a copy completes.
+// texture for rendering only once the command buffer has completed, so it never samples a half-written frame. At most one copy is in
+// flight; a frame that arrives while it is busy stays pending (replacing an older pending one) and is drawn when the copy completes. So the
+// curved screen holds at most two colour-ring slots and the present thread always has one free (SDEPTH_RING is 3).
 // The colour token is released when the copy's command buffer completes, or at once when the frame is dropped.
 //
 // The copy is the render pass the DrawableQueue mirror used: it scales, and for an 8-bit frame decodes its sRGB-encoded values so the sRGB
@@ -669,7 +670,7 @@ final class VisionStereoMirror: @unchecked Sendable {
     @MainActor private var flatDecidePipeline: MTLComputePipelineState?
     @MainActor private var flatStateBuffer: MTLBuffer?
     // Per-frame copy of the decide kernel's log fields (logKind, logSpread, seq, logFlat), so a later frame cannot overwrite
-    // them before this frame's completion handler reads them. Ring of 3: at most 2 frames are in flight.
+    // them before this frame's completion handler reads them. Ring of 3; at most 1 frame is in flight (see drainOnMain), so it never wraps.
     @MainActor private var flatLogBuffers: [MTLBuffer] = []
     @MainActor private var flatLogNext = 0
     @MainActor private var flatFrameSeq: UInt64 = 0
