@@ -8,7 +8,7 @@
 #import <Metal/Metal.h>
 #import "vision_front.h"
 
-void vision_present_mirror(void *texture, void *event, uint64_t value);   // EngineBridge.swift
+void vision_present_stereo(void *texture, void *event, uint64_t value, void *depth_texture, void *depth_event, uint64_t depth_value, int reversed_z, void *hud_mask, uint64_t depth_token, uint64_t color_token, int depth_external);   // EngineBridge.swift
 long vision_mirror_copied(void);   // EngineBridge.swift
 
 static int g_pauses, g_resumes, g_paused, g_mirror, g_touches;
@@ -125,7 +125,22 @@ static void state_refresh(void) {
     [cb encodeSignalEvent:_presented value:n];
     [cb presentDrawable:drawable];
     [cb commit];
-    if (g_mirror) vision_present_mirror((__bridge void *)presented, (__bridge void *)_presented, n);   // like present_now: right after the commit
+    if (g_mirror) {
+        // Like present_now's stereo-direct path on the headset: render the frame into a texture of our own (a fresh one each frame, so a
+        // frame the curved screen has not copied yet is never drawn over) and hand it to the stereo hook straight after the commit.
+        MTLTextureDescriptor *kd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:presented.pixelFormat width:presented.width height:presented.height mipmapped:NO];
+        kd.usage = MTLTextureUsageShaderRead;
+        kd.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> kept = [_device newTextureWithDescriptor:kd];
+        id<MTLCommandBuffer> kc = [_queue commandBuffer];
+        [kc encodeWaitForEvent:_presented value:n];
+        id<MTLBlitCommandEncoder> kb = [kc blitCommandEncoder];
+        [kb copyFromTexture:presented toTexture:kept];
+        [kb endEncoding];
+        [kc commit];
+        [kc waitUntilCompleted];
+        vision_present_stereo((__bridge void *)kept, NULL, 0, NULL, NULL, 0, 0, NULL, 0, 0, 0);
+    }
     if (g_mirror && n % 30 == 0) state_refresh();
 }
 @end
@@ -140,11 +155,19 @@ UIViewController *vision_root_controller(void) { return [ShellVC new]; }
 void vision_focus(int ev) { shell_log([NSString stringWithFormat:@"focus %d", ev]); }
 void vision_set_scene_id(const char *ident) { (void)ident; }
 void vision_lock_drawable(void) {}
-void vision_mirror_set(int on) { shell_log([NSString stringWithFormat:@"mirror %d", on]); g_mirror = on; state_refresh(); }
-void vision_stereo_set(int on) { shell_log([NSString stringWithFormat:@"stereo %d", on]); }
+void vision_present_mode_set(int mode) {
+    shell_log([NSString stringWithFormat:@"present mode %d", mode]);
+    g_mirror = (mode == VISION_PRESENT_CURVED);
+    state_refresh();
+}
 void vision_stereo_hud_set(int on) { shell_log([NSString stringWithFormat:@"stereo hud %d", on]); }
 void vision_stereo_release_depth(uint64_t token) { (void)token; }
-void vision_stereo_release_color(uint64_t token) { (void)token; }
+// Colour-ring tokens released so far, for VisionMirrorTests (the curved screen must release every slot exactly once).
+uint64_t g_shell_released_color[4096];
+int g_shell_released_color_n;
+void vision_stereo_release_color(uint64_t token) {
+    if (g_shell_released_color_n < 4096) g_shell_released_color[g_shell_released_color_n++] = token;
+}
 void vision_picture_hidden(int hidden) {
     g_game.alpha = hidden ? 0 : 1;
     g_game.superview.backgroundColor = hidden ? UIColor.clearColor : UIColor.blackColor;

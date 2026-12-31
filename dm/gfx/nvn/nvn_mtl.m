@@ -63,11 +63,10 @@ const char *dm_sh_chain(void);   // defined in dmsh_chain.c (the sole consumer o
 #define DMSH_CHAIN dm_sh_chain()
 #include <game_profile.h>   // runtime game profile (profile id, the profile's switches)
 #include "present_mirror.h"
-// Mac and iOS never register this, so a present there does not take the branch. The visionOS front sets it only while the curved mesh is showing.
-static dm_present_mirror_fn g_present_mirror;
-static id<MTLSharedEvent> g_mirror_ev;   // present_now signals it after each present while the hook is set (present_mirror.h)
+#if TARGET_OS_VISION
+static id<MTLSharedEvent> g_mirror_ev;   // present_now signals it after each present while the stereo/curved colour ring is active (present_mirror.h)
 static uint64_t g_mirror_seq;            // present thread only
-void dm_present_mirror_set(dm_present_mirror_fn fn) { g_present_mirror = fn; }
+#endif
 // The present observer (present_mirror.h). Mac and iOS never register one.
 static dm_present_observer_fn g_present_observer;
 void dm_present_observer_set(dm_present_observer_fn fn) { g_present_observer = fn; }
@@ -48834,10 +48833,9 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
     if (atomic_load_explicit(&g_cap_pending, memory_order_acquire)) grab_capture(src, crop);   // Clean native-resolution screenshot (dm_gfx_capture_next)
 #if TARGET_OS_VISION
     dm_present_stereo_fn stereo_fn = g_present_stereo;
-    dm_present_mirror_fn mirror = g_present_mirror;
     id<MTLTexture> scolor = nil; int scolor_slot = -1;
     int stereo_direct = 0;
-    if (stereo_fn && !mirror) {
+    if (stereo_fn) {
         NSUInteger dw = (NSUInteger)llround(layer.drawableSize.width);
         NSUInteger dh = (NSUInteger)llround(layer.drawableSize.height);
         if (dw >= 1 && dh >= 1) {
@@ -48991,21 +48989,13 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
     [q commit:buffers count:1 options:o];
     os_unfair_lock_unlock(&g_res_commit_mu);
     g_pq_used_q4 = !on_pq;
-    // The mirror's copy runs on its own queue: it waits for this signal, after the render into dr.texture (or scolor) just committed (present_mirror.h)
-#if !TARGET_OS_VISION
-    dm_present_mirror_fn mirror = g_present_mirror;
-#endif
-    uint64_t mirror_v = 0;
 #if TARGET_OS_VISION
-    int need_mirror_ev = mirror != NULL || scolor != nil;
-#else
-    int need_mirror_ev = mirror != NULL;
-#endif
-    if (need_mirror_ev) {
+    // The curved/stereo consumer runs on its own queue: it waits for this signal, after the render into scolor just committed (present_mirror.h)
+    uint64_t mirror_v = 0;
+    if (scolor) {
         if (!g_mirror_ev) g_mirror_ev = [g_dev newSharedEvent];
         if (g_mirror_ev) { mirror_v = ++g_mirror_seq; [q signalEvent:g_mirror_ev value:mirror_v]; }
     }
-#if TARGET_OS_VISION
     if (scolor && scolor_slot >= 0 && mirror_v) {
         os_unfair_lock_lock(&g_scolor_ring_mu);
         sdepth_ring_set_prod_val(&g_scolor_ring, scolor_slot, mirror_v);
@@ -49083,9 +49073,8 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
 #endif
     }
     (void)frame;
-    // After a successful present only. A format mismatch returned above and must not be copied. The texture stays valid for this call; the hook retains it if it keeps the frame.
-    if (mirror && mirror_v && dr.texture) mirror((__bridge void *)dr.texture, (__bridge void *)g_mirror_ev, mirror_v);
 #if TARGET_OS_VISION
+    // After a successful present only. The colour ring slot stays valid until released via dm_stereo_release_color.
     if (stereo_fn && mirror_v && scolor) {
         dm_stereo_depth_info di = {0};
         if (sdepth) {

@@ -22,10 +22,9 @@ void vision_focus(int ev);
 void vision_set_scene_id(const char *ident);
 // Freeze the Metal drawable at the window's pixel size when the game starts, so a later window resize scales the picture and leaves the guest's resolution alone.
 void vision_lock_drawable(void);
-// Register the present-thread copy (vision_present_mirror, defined in Swift) while the curved screen shows.
-void vision_mirror_set(int on);
-// Register the 3D portal stereo hook (vision_present_stereo, defined in Swift) and toggle scene depth capture in nvn_mtl.m.
-void vision_stereo_set(int on);
+// Presentation hook mode: flat (no hook), curved 2D (stereo colour ring hook without stereo depth), or 3D portal (colour ring hook + stereo depth).
+enum { VISION_PRESENT_FLAT = 0, VISION_PRESENT_CURVED = 1, VISION_PRESENT_PORTAL = 2 };
+void vision_present_mode_set(int mode);
 // Flat 2D HUD inside the 3D portal (Settings "Keep HUD in 2D").
 void vision_stereo_hud_set(int on);
 // Consumer-to-producer ring release hooks for the stereo depth/HUD and color snapshot rings (present_mirror.h).

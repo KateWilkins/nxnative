@@ -98,26 +98,21 @@ final class CurvedScreenTests: XCTestCase {
         XCTAssertEqual(PlayLayout.trayGap, 14)
     }
 
-    // A new curved screen asks for its texture queue only after RealityKit has run a few scene updates with it in the scene. A queue made in the
-    // pass that adds the entity got no drawable for a second on the headset.
-    func testTextureQueueWaitsForSceneUpdates() {
+    // A new curved screen makes its LowLevelTexture straight away, without waiting for scene updates (the DrawableQueue it replaced had to
+    // wait, and could stay black when RealityKit never handed it a drawable).
+    func testCurvedTextureIsMadeWithoutWaitingForSceneUpdates() {
         let screen = CurvedScreenEntity()
         let mirror = VisionMirror()
         mirror.log = { _ in }
         screen.mirror = mirror
         screen.frameProvider = { (2560, 1440, false) }
         screen.update(size: .init(windowWidth: 1.28, windowHeight: 0.72, depth: 0.06), aspect: 16 / 9, amount: 0.5, frameGeneration: 0)
-        XCTAssertEqual(screen.textureState, .waiting(updates: 0), "no queue made by the pass that adds the entity")
-        for n in 1..<CurvedScreenEntity.updatesBeforeQueue {
-            screen.sceneUpdated()
-            XCTAssertEqual(screen.textureState, .waiting(updates: n))
+        let deadline = Date().addingTimeInterval(5)
+        while !(screen.picture.model?.materials.first is UnlitMaterial && (screen.picture.model?.materials.first as? UnlitMaterial)?.color.texture != nil), Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
         }
-        screen.sceneUpdated()
-        XCTAssertEqual(screen.textureState, .ready, "queue made once the scene has updated \(CurvedScreenEntity.updatesBeforeQueue) times")
-        // A change of frame size or format asks again and waits again.
-        screen.frameProvider = { (1280, 720, false) }
-        screen.update(size: .init(windowWidth: 1.28, windowHeight: 0.72, depth: 0.06), aspect: 16 / 9, amount: 0.5, frameGeneration: 0)
-        XCTAssertEqual(screen.textureState, .waiting(updates: 0))
+        let material = screen.picture.model?.materials.first as? UnlitMaterial
+        XCTAssertNotNil(material?.color.texture, "the curved picture has its texture without any scene update")
     }
 
     func testNoDepthMeansFlat() {

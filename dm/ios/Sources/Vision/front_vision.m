@@ -54,7 +54,6 @@ const char *front_ios_device_check(void);
 bool front_ios_hud_enabled_from_saved_choice(void);
 bool dm_show_launcher(void *view_controller, void (*done)(void));
 void dm_prewarm_upload_schedule(void);
-extern void vision_present_mirror(void *texture, void *event, uint64_t value);   // EngineBridge.swift
 extern void vision_present_stereo(void *texture, void *event, uint64_t value, void *depth_texture, void *depth_event, uint64_t depth_value, int reversed_z, void *hud_mask, uint64_t depth_token, uint64_t color_token, int depth_external);   // EngineBridge.swift
 void mtl_present_edr(float potential, float live);   // nvn_mtl.h
 int mtl_warm_budget_pct(void);   // nvn_mtl.m (visionOS): the prewarm memory budget used, 0..100, or -1 when no budget is active
@@ -1440,7 +1439,6 @@ int vision_fps_state(int *fps) {   // the counter's setting, and its latest rate
     if (fps) *fps = atomic_load_explicit(&g_fps_value, memory_order_relaxed);
     return atomic_load_explicit(&g_fps_on, memory_order_relaxed);
 }
-void vision_mirror_set(int on) { dm_present_mirror_set(on ? vision_present_mirror : NULL); }
 static void vision_stereo_bridge(void *color_texture, void *color_event, uint64_t color_value, const dm_stereo_depth_info *depth) {
     vision_present_stereo(color_texture, color_event, color_value,
                           depth ? depth->depth_texture : NULL,
@@ -1452,9 +1450,14 @@ static void vision_stereo_bridge(void *color_texture, void *color_event, uint64_
                           depth ? depth->color_token : 0,
                           depth ? depth->depth_external : 0);
 }
-void vision_stereo_set(int on) {
-    dm_present_stereo_set(on ? vision_stereo_bridge : NULL);
-    dm_stereo_set(on ? 1 : 0);
+// Curved 2D and the 3D portal both take their frames through the stereo colour ring: present_now renders straight into a ring slot
+// (stereo_color_acquire) and hands it, with its colour token, to the stereo hook, so the frame stays valid until the main actor has copied it
+// into the LowLevelTexture. Stereo depth tracking (dm_stereo_set) stays off for curved 2D, so no depth is snapshotted for the curved screen.
+void vision_present_mode_set(int mode) {
+    int hook = (mode == VISION_PRESENT_CURVED || mode == VISION_PRESENT_PORTAL);
+    int stereo = (mode == VISION_PRESENT_PORTAL);
+    dm_present_stereo_set(hook ? vision_stereo_bridge : NULL);
+    dm_stereo_set(stereo ? 1 : 0);
 }
 void vision_stereo_hud_set(int on) { dm_stereo_hud_set(on ? 1 : 0); }
 void vision_stereo_release_depth(uint64_t token) { dm_stereo_release_depth(token); }

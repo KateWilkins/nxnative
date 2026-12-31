@@ -1731,13 +1731,13 @@ static void die_if_reached(void) { g_calls++; }
         eb = ENGINE_BRIDGE.read_text()
         cs = CURVED_SCREEN.read_text()
         self.assertIn('static let on = ProcessInfo.processInfo.environment["DM_STEREO_DIAG"] == "1"', eb)
-        for sig in ('static func event(', 'static func queueCreated(', 'static func nextDrawable('):
+        for sig in ('static func event(', 'static func detail(', 'static func stereoTeardown('):
             body = eb[eb.index(sig):]
             self.assertIn('guard on else { return }', body[:200], sig)
         calls = [l for t in (eb, cs) for l in t.splitlines() if 'CurvedDiag.' in l]
         self.assertGreaterEqual(len(calls), 6)
-        self.assertIn('CurvedDiag.nextDrawable(ok: false)', eb)
-        self.assertIn('CurvedDiag.queueCreated(descriptor)', cs)
+        self.assertIn('CurvedDiag.stereoTeardown(', eb)
+        self.assertIn('CurvedDiag.detail("swap 2D before', cs)
 
 
 TRACE2_COMMON = r'''
@@ -1993,7 +1993,7 @@ int main(void) { @autoreleasepool {
         # compile with swiftc, and run with DM_STEREO_DIAG unset (must emit 0 logs) and =1 (must log).
         eb = ENGINE_BRIDGE.read_text()
         start = eb.index('enum CurvedDiag {')
-        end = eb.index('final class VisionMirror:', start)
+        end = eb.index('final class CurvedTiming:', start)
         diag_src = eb[start:end]
         driver = r"""
 import Foundation
@@ -2002,12 +2002,6 @@ import QuartzCore
 nonisolated(unsafe) var loggedLines: [String] = []
 func vision_log(_ s: String) { loggedLines.append(s) }
 
-struct FakeRaw { let rawValue: Int }
-enum TextureResource {
-    enum DrawableQueue {
-        struct Descriptor { let pixelFormat = FakeRaw(rawValue: 70); let width = 1280; let height = 720; let usage = FakeRaw(rawValue: 1); let mipmapsMode = "none" }
-    }
-}
 final class LowLevelTexture {}
 class Entity { let id: UInt64 = 1; var parent: Entity? = nil; var scene: AnyObject? = nil }
 struct FakeColor { struct Tex { let resource: AnyObject = NSObject() }; let texture: Tex? = Tex() }
@@ -2024,10 +2018,7 @@ final class ModelEntity: Entity { let model: FakeModel? = FakeModel() }
         let oid = CurvedDiag.objectID(l)
         CurvedDiag.event("direct")
         CurvedDiag.stereoTeardown(left: l, right: r, reason: "test")
-        CurvedDiag.queueChange(id: 1, installed: true)
-        let err = NSError(domain: "test", code: 1, userInfo: [NSLocalizedDescriptionKey: "timed out"])
-        CurvedDiag.queueResult(id: 1, error: err, started: CACurrentMediaTime())
-        CurvedDiag.queueChange(id: 1, installed: false)
+        CurvedDiag.detail("swap 2D before test")
         let ms = CurvedDiag.materialState(p, root: root)
         print("LOGS=\(loggedLines.count) OID_EMPTY=\(oid.isEmpty) MS_EMPTY=\(ms.isEmpty)")
         for line in loggedLines { print("LINE: \(line)") }
@@ -2047,7 +2038,7 @@ final class ModelEntity: Entity { let model: FakeModel? = FakeModel() }
             out_on = subprocess.run([str(bf)], env=env_on, capture_output=True, text=True, check=True).stdout
             self.assertIn('OID_EMPTY=false MS_EMPTY=false', out_on)
             self.assertIn('since_stereo_teardown=', out_on)
-            self.assertIn('queue_timeouts=1', out_on)
+            self.assertIn('swap 2D before test', out_on)
 
 
 

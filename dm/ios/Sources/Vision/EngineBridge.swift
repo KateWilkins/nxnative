@@ -49,26 +49,33 @@ enum Engine {
     }
 
     static func showScreen(curved: Bool, stereo: Bool) {
-        if let prev = lastScreenState, prev.curved == curved && prev.stereo == stereo { return }
+        let prev = lastScreenState
+        if let prev, prev.curved == curved && prev.stereo == stereo { return }
         lastScreenState = (curved, stereo)
         log("screen: curved=\(curved ? "on" : "off"), stereo=\(stereo ? "on" : "off")")
         let showReality = curved || stereo
         if !showReality {
+            VisionMirror.shared.setActive(false)
             VisionMirror.shared.clear()
             VisionStereoMirror.shared.clear()
-            vision_mirror_set(0)
-            vision_stereo_set(0)
+            vision_present_mode_set(Int32(VISION_PRESENT_FLAT))
+            CurvedTiming.shared.curvedHidden()
             vision_picture_hidden(0)
             vision_touch_replace(nil, nil, nil, 0)
         } else if stereo {
+            VisionMirror.shared.setActive(false)
             VisionMirror.shared.clear()
-            vision_mirror_set(0)
-            vision_stereo_set(1)
+            vision_present_mode_set(Int32(VISION_PRESENT_PORTAL))
             vision_picture_hidden(1)
+            CurvedTiming.shared.curvedHidden()
         } else {
+            // Curved 2D: frames come through the stereo colour ring (VISION_PRESENT_CURVED registers the hook without turning stereo
+            // depth tracking on), and the stereo hook's frames are routed to the curved screen.
+            CurvedTiming.shared.curvedShowing(prev == nil ? "the launch (curved=on, stereo=off)"
+                                              : "screen: curved=on, stereo=off (from curved=\(prev!.curved ? "on" : "off"), stereo=\(prev!.stereo ? "on" : "off"))")
             VisionStereoMirror.shared.clear()
-            vision_stereo_set(0)
-            vision_mirror_set(1)
+            vision_present_mode_set(Int32(VISION_PRESENT_CURVED))
+            VisionMirror.shared.setActive(true)
             vision_picture_hidden(1)
         }
     }
@@ -138,30 +145,29 @@ struct GameHostView: UIViewControllerRepresentable {
     }
 }
 
-// Copies each presented frame onto the curved mesh (CurvedScreen.swift), in two steps so the game's present thread never waits for RealityKit.
+// Copies each presented frame onto the curved mesh (CurvedScreen.swift) through a LowLevelTexture, the way the 3D portal feeds its eye textures.
 //
-// 1. On the caller's thread (nvn_mtl.m present_now): a small render pass draws the presented texture into one of three textures of our own, the
-//    size and format of the curve's DrawableQueue. It waits for the shared event present_now signals once its Metal 4 queue has drawn the frame,
-//    which this classic queue does not otherwise follow. It scales (any frame size works) and, for an 8-bit frame, decodes its sRGB-encoded
-//    values so the sRGB queue re-encodes the same bytes (RealityKit reads a non-sRGB 8-bit texture as linear, which washes the picture out).
-//    HDR frames (RGBA16Float) pass through. Nothing here blocks.
-// 2. On the mirror's own thread: take the newest finished texture, wait for a drawable from the queue (TextureResource.DrawableQueue.nextDrawable
-//    blocks until RealityKit hands one back) and blit into it. Frames that arrive meanwhile replace the waiting one.
+// The present thread (nvn_mtl.m present_now) renders the frame straight into a slot of the stereo colour ring (stereo_color_acquire,
+// g_scolor_ring) and hands the slot over with its colour token, through the same stereo hook the 3D portal uses. The slot stays ours until the
+// token is released, so it is not drawn over while the copy below is still to come.
 //
-// Calling nextDrawable on the caller's thread, as the first version did, could keep the curve black: in the simulator harness, which presents on
-// the main thread, the queue then never handed out a drawable (3 runs in 4, 11 Dec 2026); on the headset it would hold the game's present thread
-// for up to a second per frame.
+// On the main actor: the newest frame replaces any frame still waiting (latest wins), and one command buffer waits for the present queue's
+// shared event, draws the frame into the texture RealityKit returns from LowLevelTexture.replace(using:), and commits. RealityKit uses that
+// texture for rendering only once the command buffer has completed, so it never samples a half-written frame. At most two copies are in
+// flight; a frame that arrives while both are busy stays pending (replacing an older pending one) and is drawn when a copy completes.
+// The colour token is released when the copy's command buffer completes, or at once when the frame is dropped.
 //
-// The game log says "curved mirror:" when a queue is installed or removed, on the first frame shown, the first time a frame is skipped and why,
-// and a count every 600 frames presented, so a headset run shows whether frames reach the curve.
+// The copy is the render pass the DrawableQueue mirror used: it scales, and for an 8-bit frame decodes its sRGB-encoded values so the sRGB
+// target re-encodes the same bytes. HDR frames (RGBA16Float) pass through.
+//
+// There is no drawable to acquire, so none of the DrawableQueue's failures (nextDrawable timeouts while RealityKit binds a new queue) exist here.
 
 // DM_STEREO_DIAG=1 trace only (read from the environment, which main.m fills from Documents/env.txt): timestamps of the curved
-// mirror's drawable queue creation, texture/material swap and nextDrawable calls, to see their order. Logs only; changes nothing.
+// screen's texture creation, material swaps and stereo teardown, to see their order. Logs only; changes nothing.
 enum CurvedDiag {
     static let on = ProcessInfo.processInfo.environment["DM_STEREO_DIAG"] == "1"
     private static let lock = NSLock()
     nonisolated(unsafe) private static var materialSwaps = 0
-    nonisolated(unsafe) private static var nextDrawables = 0
     nonisolated(unsafe) private static var seq = 0
     static func event(_ what: String) {
         guard on else { return }
@@ -171,23 +177,8 @@ enum CurvedDiag {
         lock.unlock()
         vision_log("curved diag: #\(n) t=\(String(format: "%.3f", CACurrentMediaTime())) \(what) (material swaps so far \(swaps))")
     }
-    static func queueCreated(_ d: TextureResource.DrawableQueue.Descriptor) {
-        guard on else { return }
-        event("DrawableQueue created: descriptor pixelFormat=\(d.pixelFormat.rawValue) size=\(d.width)x\(d.height) usage=\(d.usage.rawValue) mipmapsMode=\(d.mipmapsMode) count=not part of DrawableQueue.Descriptor")
-    }
-    static func nextDrawable(ok: Bool) {
-        guard on else { return }
-        lock.lock(); nextDrawables += 1; let n = nextDrawables; let swaps = materialSwaps; lock.unlock()
-        if n <= 5 || !ok && n % 60 == 0 {
-            event("nextDrawable #\(n) \(ok ? "ok" : "failed")\(swaps == 0 ? " BEFORE any material swap" : " after \(swaps) material swap(s)")")
-        }
-    }
-
-    private struct QueueCounts { var requests = 0, timeouts = 0, otherErrors = 0, successes = 0; var installed = CACurrentMediaTime() }
-    nonisolated(unsafe) private static var queues: [Int: QueueCounts] = [:]
     nonisolated(unsafe) private static var lastStereoTeardown: CFTimeInterval?
     nonisolated(unsafe) private static var stereoTeardowns = 0
-    nonisolated(unsafe) private static var totalTimeouts = 0
 
     static func detail(_ what: @autoclosure () -> String) {
         guard on else { return }
@@ -212,45 +203,6 @@ enum CurvedDiag {
         stereoTeardowns += 1
         lock.unlock()
         detail("stereo LowLevelTexture teardown reason=\(reason) left=\(objectID(left)) right=\(objectID(right))")
-    }
-
-    static func queueChange(id: Int, installed: Bool) {
-        guard on else { return }
-        lock.lock()
-        var summary = ""
-        if installed {
-            if queues[id] == nil { queues[id] = QueueCounts() }
-            summary = "queue-instance=\(id) installed"
-        } else if let q = queues.removeValue(forKey: id) {
-            summary = "queue-instance=\(id) removed requests=\(q.requests) successes=\(q.successes) timeouts=\(q.timeouts) other_errors=\(q.otherErrors)"
-        } else {
-            summary = "queue-instance=\(id) removed requests=0 successes=0 timeouts=0 other_errors=0"
-        }
-        lock.unlock()
-        detail(summary)
-    }
-
-    static func queueResult(id: Int, error: Error?, started: CFTimeInterval) {
-        guard on else { return }
-        let message = error?.localizedDescription ?? ""
-        // The queue enables allowsNextDrawableTimeout; a timeout is the error observed on the headset.
-        let timeout = error != nil && (message.localizedCaseInsensitiveContains("timeout") || message.localizedCaseInsensitiveContains("timed out"))
-        lock.lock()
-        var q = queues[id] ?? QueueCounts()
-        q.requests += 1
-        if error == nil { q.successes += 1 }
-        else if timeout { q.timeouts += 1; totalTimeouts += 1 }
-        else { q.otherErrors += 1 }
-        // The queue may already have been replaced while this request was waiting; keep its final counts only for this log.
-        if queues[id] != nil { queues[id] = q }
-        let total = totalTimeouts
-        lock.unlock()
-        if error != nil {
-            let kind = timeout ? "nextDrawable timeout" : "nextDrawable error"
-            detail("\(kind) queue-instance=\(id) queue_timeouts=\(q.timeouts) total_timeouts=\(total) queue_errors=\(q.otherErrors) requests=\(q.requests) waited=\(String(format: "%.3f", (CACurrentMediaTime() - started) * 1000))ms queue_age=\(String(format: "%.3f", (CACurrentMediaTime() - q.installed) * 1000))ms error=\(message)")
-        } else if q.successes == 1 || total > 0 && q.requests == q.timeouts + q.otherErrors + 1 {
-            detail("nextDrawable first success queue-instance=\(id) queue_timeouts=\(q.timeouts) requests=\(q.requests)")
-        }
     }
 
     @MainActor static func materialState(_ picture: ModelEntity, root: Entity) -> String {
@@ -280,37 +232,92 @@ enum CurvedDiag {
     }
 }
 
+/// DM_STEREO_DIAG=1 only: how long the curved screen takes to show its first frame after it starts showing (a switch from the 3D portal or
+/// flat, or the launch), and how long each frame takes from its arrival on the present thread to the copy into the LowLevelTexture completing
+/// (p50 / p95 / max, logged once a second). Logs only; changes nothing.
+final class CurvedTiming: @unchecked Sendable {
+    static let shared = CurvedTiming()
+    static let on = ProcessInfo.processInfo.environment["DM_STEREO_DIAG"] == "1"
+    private let lock = NSLock()
+    private var switchStart: CFTimeInterval?
+    private var switchWhat = ""
+    private var samples: [Double] = []
+    private var windowStart: CFTimeInterval = 0
+    private var frames = 0
+
+    // The curved 2D screen starts showing. The next frame copied into its texture ends the measurement.
+    func curvedShowing(_ what: String) {
+        guard Self.on else { return }
+        lock.lock(); switchStart = CACurrentMediaTime(); switchWhat = what; lock.unlock()
+    }
+
+    // The curved 2D screen stopped showing before its first frame.
+    func curvedHidden() {
+        guard Self.on else { return }
+        lock.lock(); switchStart = nil; lock.unlock()
+    }
+
+    // A frame's copy into the curved texture completed (called from the command buffer's completion handler).
+    func copied(arrived: CFTimeInterval) {
+        guard Self.on else { return }
+        let now = CACurrentMediaTime()
+        var lines: [String] = []
+        lock.lock()
+        if let start = switchStart {
+            switchStart = nil
+            lines.append(String(format: "curved timing: first curved frame %.1f ms after %@", (now - start) * 1000, switchWhat))
+        }
+        if arrived > 0 { samples.append((now - arrived) * 1000) }
+        frames += 1
+        if windowStart == 0 { windowStart = now }
+        if now - windowStart >= 1.0 {
+            if !samples.isEmpty {
+                let s = samples.sorted()
+                let p = { (q: Double) -> Double in s[min(s.count - 1, max(0, Int((Double(s.count - 1) * q).rounded())))] }
+                lines.append(String(format: "curved timing (1s): frames=%d n=%d arrival to copy done p50=%.3f p95=%.3f max=%.3f ms",
+                                    frames, s.count, p(0.50), p(0.95), s[s.count - 1]))
+            }
+            samples.removeAll(keepingCapacity: true)
+            frames = 0
+            windowStart = now
+        }
+        lock.unlock()
+        for line in lines { vision_log(line) }
+    }
+}
+
 final class VisionMirror: @unchecked Sendable {
     static let shared = VisionMirror()
 
     struct Stats: Equatable {
-        var calls = 0, staged = 0, copied = 0, noQueue = 0, noDrawable = 0, noPipeline = 0
+        var calls = 0, copied = 0, dropped = 0, replaced = 0
     }
 
-    private let cond = NSCondition()   // guards everything below
-    private var queue: TextureResource.DrawableQueue?
-    private var queueID = 0
-    private var width = 0, height = 0
-    private var format: MTLPixelFormat = .invalid
-    private var staging: [MTLTexture] = []
-    private var stagingInFlight = Set<Int>()   // being drawn on the GPU (step 1)
-    private var ready: Int?                    // the newest finished one, waiting for step 2
-    private var reading: Int?                  // the one step 2 is copying from
-    private var nextSlot = 0
+    private struct PendingFrame {
+        let color: MTLTexture
+        let event: MTLSharedEvent?
+        let value: UInt64
+        let colorToken: UInt64
+        let arrived: CFTimeInterval
+    }
+
+    private let lock = NSLock()
+    private var active = false            // the curved 2D screen is the one showing: stereo-hook frames come here
+    private var installed = false         // a LowLevelTexture is installed
+    private var generation = 0            // changes on every install and clear
+    private var pending: PendingFrame?
+    private var drainScheduled = false
+    private var inFlight = 0
+    private var _stats = Stats()
+    var stats: Stats { lock.lock(); defer { lock.unlock() }; return _stats }
+    var log: (String) -> Void = { line in vision_log("curved mirror: " + line) }
+
+    @MainActor private var target: LowLevelTexture?
     private var commands: MTLCommandQueue?
     private var pipelines: [UInt: MTLRenderPipelineState] = [:]
-    private var logged = Set<String>()
-    private var worker: Thread?
-    private var _stats = Stats()
-    var stats: Stats { cond.lock(); defer { cond.unlock() }; return _stats }
-    var log: (String) -> Void = { line in vision_log("curved mirror: " + line) }
-    // Called (on the mirror's thread) when the queue has given no drawable for stuckAfter frames in a row; CurvedScreen makes a new queue.
-    private var onStuck: (@Sendable () -> Void)?
-    static let stuckAfter = 60
-    private var failedInARow = 0
 
-    // The queue's format for a presented format: the sRGB variant for 8-bit frames, the same format otherwise.
-    static func queueFormat(for source: MTLPixelFormat) -> MTLPixelFormat {
+    // The texture format for a presented format: the sRGB variant for 8-bit frames, the same format otherwise.
+    static func textureFormat(for source: MTLPixelFormat) -> MTLPixelFormat {
         switch source {
         case .bgra8Unorm, .bgra8Unorm_srgb: return .bgra8Unorm_srgb
         case .rgba8Unorm, .rgba8Unorm_srgb: return .rgba8Unorm_srgb
@@ -318,158 +325,163 @@ final class VisionMirror: @unchecked Sendable {
         }
     }
 
-    static func queueDescriptor(width: Int, height: Int, sourceFormat: MTLPixelFormat) -> TextureResource.DrawableQueue.Descriptor {
-        .init(pixelFormat: queueFormat(for: sourceFormat), width: max(width, 1), height: max(height, 1), usage: [.shaderRead, .renderTarget], mipmapsMode: .none)
+    // showScreen: frames from the stereo hook go to the curved screen only while it shows the 2D picture.
+    func setActive(_ on: Bool) {
+        lock.lock()
+        active = on
+        let drop = on ? nil : pending
+        if !on { pending = nil }
+        lock.unlock()
+        if let drop { Self.release(drop) }
     }
 
-    func install(_ queue: TextureResource.DrawableQueue, width: Int, height: Int, sourceFormat: MTLPixelFormat, onStuck: (@Sendable () -> Void)? = nil) {
-        queue.allowsNextDrawableTimeout = true
-        cond.lock()
-        self.onStuck = onStuck
-        self.queue = queue
-        queueID += 1
-        self.width = max(width, 1)
-        self.height = max(height, 1)
-        format = Self.queueFormat(for: sourceFormat)
-        staging = []
-        ready = nil
-        failedInARow = 0
-        logged.remove("copied")
-        logged.remove("noDrawable")
-        if worker == nil {
-            let t = Thread { self.run() }   // lives as long as the process; the shared mirror is never released
-            t.name = "curved-mirror"
-            t.qualityOfService = .userInteractive
-            worker = t
-            t.start()
-        }
-        let diagID = queueID
-        cond.broadcast()
-        cond.unlock()
-        CurvedDiag.queueChange(id: diagID, installed: true)   // DM_STEREO_DIAG=1 trace only
-        log("queue \(width)x\(height) \(Self.name(format)) installed")
+    var isActive: Bool { lock.lock(); defer { lock.unlock() }; return active }
+
+    private static func release(_ frame: PendingFrame) {
+        if frame.colorToken != 0 { vision_stereo_release_color(frame.colorToken) }
     }
 
+    @MainActor
+    func install(_ texture: LowLevelTexture, format: MTLPixelFormat) {
+        lock.lock()
+        generation += 1
+        installed = true
+        let again = pending != nil
+        lock.unlock()
+        target = texture
+        log("texture \(texture.descriptor.width)x\(texture.descriptor.height) \(Self.name(format)) installed")
+        if again { drainOnMain() }
+    }
+
+    @MainActor
     func clear() {
-        cond.lock()
-        let had = queue != nil
-        let diagID = queueID
-        queue = nil
-        queueID += 1
-        ready = nil
+        lock.lock()
+        let had = installed
+        installed = false
+        generation += 1
+        let drop = pending
+        pending = nil
         let copied = _stats.copied
-        cond.broadcast()
-        cond.unlock()
-        if had { CurvedDiag.queueChange(id: diagID, installed: false) }   // DM_STEREO_DIAG=1 trace only
-        if had { log("queue removed after \(copied) frames shown") }
+        lock.unlock()
+        if let drop { Self.release(drop) }
+        target = nil
+        if had { log("texture removed after \(copied) frames shown") }
     }
 
-    // Step 1. source: the presented texture. event/value: wait for the present queue's signal first (nil when the frame is already complete).
-    func copy(_ source: MTLTexture, after event: MTLSharedEvent? = nil, value: UInt64 = 0) {
-        cond.lock()
+    // Present thread, from the stereo hook while the curved 2D screen shows.
+    func enqueue(color: MTLTexture, event: MTLSharedEvent?, value: UInt64, colorToken: UInt64) {
+        let frame = PendingFrame(color: color, event: event, value: value, colorToken: colorToken,
+                                 arrived: CurvedTiming.on ? CACurrentMediaTime() : 0)
+        lock.lock()
         _stats.calls += 1
-        if _stats.calls % 600 == 0 { let st = _stats; cond.unlock(); log("\(st.calls) frames presented: \(st.staged) staged, \(st.copied) shown; skipped: no queue \(st.noQueue), no drawable \(st.noDrawable), busy or no pipeline \(st.noPipeline)"); cond.lock() }
-        guard queue != nil else { cond.unlock(); return skip("noQueue", "a frame arrived with no queue installed") }
-        if commands == nil || commands?.device !== source.device { commands = source.device.makeCommandQueue(); pipelines = [:]; staging = [] }
-        if staging.isEmpty {
-            let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: width, height: height, mipmapped: false)
-            d.usage = [.renderTarget, .shaderRead]
-            d.storageMode = .private
-            staging = (0..<3).compactMap { _ in source.device.makeTexture(descriptor: d) }
-            stagingInFlight = []
-            ready = nil
-            reading = nil
+        if _stats.calls % 600 == 0 { let st = _stats; lock.unlock(); log("\(st.calls) frames presented: \(st.copied) shown, \(st.replaced) replaced while waiting, \(st.dropped) dropped"); lock.lock() }
+        guard active, installed else {
+            _stats.dropped += 1
+            lock.unlock()
+            Self.release(frame)
+            return
         }
-        // A slot neither drawn, waiting nor being read. With three there is always one unless two frames are still on the GPU: then skip this one.
-        guard staging.count == 3, let slot = (0..<3).map({ (nextSlot + $0) % 3 }).first(where: { !stagingInFlight.contains($0) && $0 != ready && $0 != reading }),
-              let commands = self.commands, let buffer = commands.makeCommandBuffer() else {
-            cond.unlock(); return skip("busy", "a frame arrived while the previous ones were still being copied; skipped")
-        }
-        nextSlot = (slot + 1) % 3
-        stagingInFlight.insert(slot)
-        let target = staging[slot], id = queueID
-        cond.unlock()
-        if let event { buffer.encodeWaitForEvent(event, value: value) }
-        guard encodeCopy(from: source, to: target, in: buffer) else {
-            cond.lock(); stagingInFlight.remove(slot); cond.unlock()
-            return skip("noPipeline", "no copy pipeline for \(Self.name(target.pixelFormat))")
-        }
-        buffer.addCompletedHandler { [weak self] b in
-            withExtendedLifetime(source) {}
-            guard let self else { return }
-            self.cond.lock()
-            self.stagingInFlight.remove(slot)
-            if b.error == nil, id == self.queueID {
-                self.ready = slot
-                self._stats.staged += 1
-                self.cond.broadcast()
+        let dropped = pending
+        pending = frame
+        if dropped != nil { _stats.replaced += 1 }
+        let shouldSchedule = !drainScheduled
+        if shouldSchedule { drainScheduled = true }
+        lock.unlock()
+        if let dropped { Self.release(dropped) }
+        if shouldSchedule {
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated { self?.drainOnMain() }
             }
-            self.cond.unlock()
+        }
+    }
+
+    @MainActor
+    private func drainOnMain() {
+        lock.lock()
+        drainScheduled = false
+        guard let frame = pending else { lock.unlock(); return }
+        guard active, installed, let target else {
+            pending = nil
+            _stats.dropped += 1
+            lock.unlock()
+            Self.release(frame)
+            return
+        }
+        if inFlight >= 1 {
+            // One copy is on the GPU: keep the newest frame pending so we hold at most 2 colour tokens (SDEPTH_RING - 1).
+            lock.unlock()
+            return
+        }
+        pending = nil
+        inFlight += 1
+        let gen = generation
+        lock.unlock()
+
+        let done = { [weak self] in
+            guard let self else { return }
+            self.lock.lock(); self.inFlight = max(0, self.inFlight - 1); self.lock.unlock()
+        }
+        guard let commands = ensurePipelines(device: frame.color.device), let buffer = commands.makeCommandBuffer() else {
+            Self.release(frame)
+            done()
+            return
+        }
+        if let event = frame.event { buffer.encodeWaitForEvent(event, value: frame.value) }
+        let dst = target.replace(using: buffer)
+        guard encodeCopy(from: frame.color, to: dst, in: buffer) else {
+            Self.release(frame)
+            done()
+            log("no copy pipeline for \(Self.name(dst.pixelFormat))")
+            return
+        }
+        let token = frame.colorToken
+        let arrived = frame.arrived
+        struct Keep: @unchecked Sendable { let source: MTLTexture; let dst: MTLTexture }
+        let keep = Keep(source: frame.color, dst: dst)
+        buffer.addCompletedHandler { [weak self] b in
+            withExtendedLifetime(keep) {}
+            if token != 0 { vision_stereo_release_color(token) }
+            done()
+            guard let self else { return }
+            if b.error == nil { CurvedTiming.shared.copied(arrived: arrived) }
+            self.lock.lock()
+            if b.error == nil, gen == self.generation { self._stats.copied += 1 }
+            let first = b.error == nil && self._stats.copied == 1
+            let waiting = self.pending != nil
+            self.lock.unlock()
+            if first { self.log("showing frames: \(keep.dst.width)x\(keep.dst.height) \(Self.name(keep.dst.pixelFormat))") }
+            if waiting {
+                DispatchQueue.main.async { MainActor.assumeIsolated { self.drainOnMain() } }
+            }
         }
         buffer.commit()
     }
 
-    // Step 2, on the mirror's thread.
-    private func run() {
-        while true {
-            cond.lock()
-            while ready == nil || queue == nil { cond.wait() }
-            let slot = ready!, queue = self.queue!, id = queueID, texture = staging[slot], commands = self.commands
-            ready = nil
-            reading = slot
-            cond.unlock()
-            let done = { [weak self] in
-                guard let self else { return }
-                self.cond.lock(); if self.reading == slot { self.reading = nil }; self.cond.broadcast(); self.cond.unlock()
-            }
-            let drawable: TextureResource.Drawable
-            let diagStarted: CFTimeInterval = CurvedDiag.on ? CACurrentMediaTime() : 0
-            do { drawable = try queue.nextDrawable(); CurvedDiag.nextDrawable(ok: true); CurvedDiag.queueResult(id: id, error: nil, started: diagStarted) } catch {
-                CurvedDiag.nextDrawable(ok: false)
-                CurvedDiag.queueResult(id: id, error: error, started: diagStarted)
-                done()
-                skip("noDrawable", "no drawable from the queue: \(error.localizedDescription)")
-                cond.lock()
-                failedInARow += 1
-                let stuck = failedInARow == Self.stuckAfter && id == queueID, onStuck = self.onStuck
-                cond.unlock()
-                if stuck { log("no drawable for \(Self.stuckAfter) frames in a row"); onStuck?() }
-                continue
-            }
-            cond.lock(); let current = id == queueID; cond.unlock()
-            guard current, let commands, let buffer = commands.makeCommandBuffer(), let blit = buffer.makeBlitCommandEncoder() else { done(); continue }
-            blit.copy(from: texture, to: drawable.texture)
-            blit.endEncoding()
-            buffer.present(drawable)
-            // Hold the drawable and its queue until the GPU is done. RealityKit's present completion runs on this buffer and uses the queue; if
-            // the main thread had dropped it meanwhile (curve off, resize, format change) that completion crashed (11 Dec 2026, simulator:
-            // EXC_BAD_ACCESS in REDrawablePresentWithCommandBuffer). Handlers run in the order added, so this one outlives RealityKit's.
-            buffer.addCompletedHandler { _ in withExtendedLifetime((drawable, queue, texture)) {}; done() }
-            buffer.commit()
-            cond.lock()
-            failedInARow = 0
-            _stats.copied += 1
-            let first = logged.insert("copied").inserted
-            cond.unlock()
-            if first { log("showing frames: \(texture.width)x\(texture.height) \(Self.name(texture.pixelFormat))") }
-        }
+    // Paints the new texture black before the mesh shows it: a fresh LowLevelTexture's contents are undefined.
+    // Encoded on VisionMirror's own command queue so it is ordered before the first replace(using:) frame copy.
+    @MainActor
+    func clearToBlack(_ texture: LowLevelTexture, device: MTLDevice) {
+        guard let commands = ensurePipelines(device: device), let buffer = commands.makeCommandBuffer() else { return }
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = texture.replace(using: buffer)
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1)
+        pass.colorAttachments[0].storeAction = .store
+        guard let encoder = buffer.makeRenderCommandEncoder(descriptor: pass) else { return }
+        encoder.endEncoding()
+        buffer.commit()
     }
 
-    private func skip(_ reason: String, _ line: String) {
-        cond.lock()
-        switch reason {
-        case "noQueue": _stats.noQueue += 1
-        case "noDrawable": _stats.noDrawable += 1
-        default: _stats.noPipeline += 1
-        }
-        let first = logged.insert(reason).inserted
-        cond.unlock()
-        if first { log(line) }
+    @MainActor
+    private func ensurePipelines(device: MTLDevice) -> MTLCommandQueue? {
+        lock.lock(); defer { lock.unlock() }
+        if commands == nil || commands?.device !== device { commands = device.makeCommandQueue(); pipelines = [:] }
+        return commands
     }
 
-    // Draws source over the whole of target, scaled, decoding sRGB values when target is an sRGB format and source is not.
+    // Draws source over the whole of target, scaled, decoding sRGB values only when target is sRGB and source is 8-bit unorm (never float).
     func encodeCopy(from source: MTLTexture, to target: MTLTexture, in buffer: MTLCommandBuffer) -> Bool {
-        guard let pipeline = pipeline(for: target.pixelFormat, decodeSRGB: Self.isSRGB(target.pixelFormat) && !Self.isSRGB(source.pixelFormat), device: target.device) else { return false }
+        guard let pipeline = pipeline(for: target.pixelFormat, decodeSRGB: Self.isSRGB(target.pixelFormat) && Self.isUnorm8(source.pixelFormat), device: target.device) else { return false }
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = target
         pass.colorAttachments[0].loadAction = .dontCare
@@ -484,7 +496,7 @@ final class VisionMirror: @unchecked Sendable {
 
     private func pipeline(for format: MTLPixelFormat, decodeSRGB: Bool, device: MTLDevice) -> MTLRenderPipelineState? {
         let key = format.rawValue << 1 | (decodeSRGB ? 1 : 0)
-        cond.lock(); defer { cond.unlock() }
+        lock.lock(); defer { lock.unlock() }
         if let p = pipelines[key] { return p }
         do {
             let library = try device.makeLibrary(source: Self.shaders, options: nil)
@@ -502,6 +514,7 @@ final class VisionMirror: @unchecked Sendable {
     }
 
     static func isSRGB(_ f: MTLPixelFormat) -> Bool { f == .bgra8Unorm_srgb || f == .rgba8Unorm_srgb }
+    static func isUnorm8(_ f: MTLPixelFormat) -> Bool { f == .bgra8Unorm || f == .rgba8Unorm }
 
     static func name(_ f: MTLPixelFormat) -> String {
         switch f {
@@ -514,7 +527,7 @@ final class VisionMirror: @unchecked Sendable {
         }
     }
 
-    private static let shaders = """
+    static let shaders = """
     #include <metal_stdlib>
     using namespace metal;
     struct V { float4 position [[position]]; float2 uv; };
@@ -530,16 +543,6 @@ final class VisionMirror: @unchecked Sendable {
         return float4(select(hi, lo, c.rgb <= 0.04045), c.a);
     }
     """
-}
-
-// Called on the present thread (nvn_mtl.m present_now through dm_present_mirror_set) while the curved screen shows. event: an MTLSharedEvent the
-// present queue signals with value once it has drawn this frame (present_mirror.h).
-@_cdecl("vision_present_mirror")
-func vision_present_mirror(_ raw: UnsafeMutableRawPointer?, _ event: UnsafeMutableRawPointer?, _ value: UInt64) {
-    guard let raw else { return }
-    let texture = Unmanaged<MTLTexture>.fromOpaque(raw).takeUnretainedValue()
-    let shared = event.map { Unmanaged<MTLSharedEvent>.fromOpaque($0).takeUnretainedValue() }
-    VisionMirror.shared.copy(texture, after: shared, value: value)
 }
 
 // Frames copied to the curved screen so far (VisionMirror.stats.copied), for the simulator harness's on-screen state.
@@ -814,19 +817,17 @@ final class VisionStereoMirror: @unchecked Sendable {
     @MainActor
     private func drainOnMain() {
         lock.lock()
-        let frame = pending
-        pending = nil
         drainScheduled = false
-        let strength = depthStrength
-        let busy = inFlight >= 2
-        if !busy && frame != nil { inFlight += 1 }
-        lock.unlock()
-
-        guard let frame else { return }
-        if busy {
-            Self.releaseTokens(frame)
+        guard let frame = pending else { lock.unlock(); return }
+        if inFlight >= 1 {
+            // One frame is on the GPU: keep the newest frame pending so we hold at most 2 colour/depth tokens (SDEPTH_RING - 1).
+            lock.unlock()
             return
         }
+        pending = nil
+        inFlight += 1
+        let strength = depthStrength
+        lock.unlock()
         let releaseFlight = { [weak self] in
             guard let self else { return }
             self.lock.lock()
@@ -858,7 +859,7 @@ final class VisionStereoMirror: @unchecked Sendable {
         }
 
         let pf = frame.color.pixelFormat
-        let decodeSRGB: UInt32 = (!VisionMirror.isSRGB(pf) && pf != .rgba16Float) ? 1 : 0
+        let decodeSRGB: UInt32 = VisionMirror.isUnorm8(pf) ? 1 : 0
         // Cap max per-eye horizontal shift at 2.85% of image width at strength=1.0 (~1.4% at default 0.5).
         let maxShift: Float = 0.0285 * strength
         let tg = MTLSize(width: 16, height: 16, depth: 1)
@@ -930,7 +931,7 @@ final class VisionStereoMirror: @unchecked Sendable {
         let flatDiag = CurvedDiag.on   // DM_STEREO_DIAG=1
         flatFrameSeq += 1
         let flatFrame = flatFrameSeq
-        buffer.addCompletedHandler { done in
+        buffer.addCompletedHandler { [weak self] done in
             withExtendedLifetime(keep) {}
             if let fb = keep.f, flatDiag {
                 // Routine flat/3D transition logs and 1s spread histograms stay behind DM_STEREO_DIAG=1.
@@ -965,6 +966,14 @@ final class VisionStereoMirror: @unchecked Sendable {
             if depthToken != 0 { vision_stereo_release_depth(depthToken) }
             if colorToken != 0 { vision_stereo_release_color(colorToken) }
             releaseFlight()
+            if let self {
+                self.lock.lock()
+                let waiting = self.pending != nil
+                self.lock.unlock()
+                if waiting {
+                    DispatchQueue.main.async { MainActor.assumeIsolated { self.drainOnMain() } }
+                }
+            }
             if let shot {
                 let status = done.status
                 let error = done.error?.localizedDescription
@@ -1774,6 +1783,12 @@ func vision_present_stereo(_ colorRaw: UnsafeMutableRawPointer?, _ colorEventRaw
     let colorEvent = colorEventRaw.flatMap { Unmanaged<AnyObject>.fromOpaque($0).takeUnretainedValue() as? MTLSharedEvent }
     let depthTex = depthRaw.flatMap { Unmanaged<AnyObject>.fromOpaque($0).takeUnretainedValue() as? MTLTexture }
     let depthEvent = depthEventRaw.flatMap { Unmanaged<AnyObject>.fromOpaque($0).takeUnretainedValue() as? MTLSharedEvent }
+    if VisionMirror.shared.isActive {
+        // The curved 2D screen: the same colour-ring hand-off, drawn into its LowLevelTexture.
+        if depthToken != 0 { vision_stereo_release_depth(depthToken) }
+        VisionMirror.shared.enqueue(color: colorTex, event: colorEvent, value: colorValue, colorToken: colorToken)
+        return
+    }
     VisionStereoMirror.shared.enqueue(color: colorTex, colorEvent: colorEvent, colorValue: colorValue,
                                       depth: depthTex, depthEvent: depthEvent, depthValue: depthValue,
                                       reversedZ: reversedZ != 0, hud: hudTex,
