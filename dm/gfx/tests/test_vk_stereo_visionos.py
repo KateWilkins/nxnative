@@ -1814,6 +1814,225 @@ class VkStereoPreWipeTests(unittest.TestCase):
         self.assertIn('maxS *= clamp(flatState->scale', swift)
 
 
+SEARLY_HARNESS_PRE = r'''
+// Driver for test_wipe_state_machine_frames_and_slot_ring. The searly state and functions between this preamble and the
+// body are extracted from dm/gfx/nvn/nvn_mtl.m at test time, so the harness always runs the current code.
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <os/lock.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int g_portal = 1, g_diag = 0;
+static int stereo_portal_on(void) { return g_portal; }
+static int stereo_diag_on(void) { return g_diag; }
+static inline int stereo_track_on(void) { return stereo_portal_on() || stereo_diag_on(); }
+
+// Route MLOG to stdout, prefixed so the test can tell log lines from result lines.
+#define MLOG(...) do { printf("LOG "); printf(__VA_ARGS__); printf("\n"); } while (0)
+
+static id<MTLDevice> g_dev;
+static id<MTLSharedEvent> g_sdepth_ev;          // present-side snapshot completion event; signaledValue is the completed value
+static void snap_res_add(id<MTLAllocation> o) { (void)o; }
+static void snap_res_remove_many(NSArray<id<MTLAllocation>> *objs) { (void)objs; }
+
+// Pass table read by searly_cur_pass_locked_sdg.
+#define SDG_MAX 64
+typedef struct { uint64_t pass; } sdg_pass;
+static sdg_pass g_sdg[SDG_MAX];
+static int g_sdg_cur = -1;
+static os_unfair_lock g_sdg_mu = OS_UNFAIR_LOCK_INIT;
+
+'''
+
+SEARLY_HARNESS_BODY = r'''
+static id<MTLTexture> mk(NSUInteger w, NSUInteger h) {
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:w height:h mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    return [g_dev newTextureWithDescriptor:td];
+}
+
+static id<MTLCommandQueue> g_q;
+static id<MTLCommandBuffer> g_cb;
+static uint64_t g_pass_no = 100;
+
+static void begin_pass(void) { g_sdg_cur = 0; g_sdg[0].pass = ++g_pass_no; }
+
+// One depth draw over the 1280x720 scene region of a 1920x1080 depth texture, as vk_stereo_note_wipe reports it.
+static int draw(id<MTLTexture> depth, int depth_write, MTLCompareFunction cmp, int colour_off) {
+    return mtl_stereo_ext_note_draw((__bridge void *)depth, depth_write, (unsigned)cmp, colour_off,
+                                    1, 0, 0, 1280, 720, 1, 0, 0, 1280, 720, 0, 0, 1920, 1080);
+}
+static void scene(id<MTLTexture> depth, int n) {
+    for (int i = 0; i < n; i++)
+        if (draw(depth, 1, MTLCompareFunctionLess, 0)) { printf("FAIL scene draw reported as wipe\n"); exit(1); }
+}
+// A wipe draw: hle_vk.m copies the depth right after note_draw returns 1.
+static int wipe(id<MTLTexture> depth) {
+    int c = draw(depth, 1, MTLCompareFunctionAlways, 1);
+    if (c) mtl_stereo_ext_wipe_copy((__bridge void *)g_cb, (__bridge void *)depth);
+    return c;
+}
+static int slot_of_open(void) { return g_searly_open.slot; }
+
+// Present thread for one external frame: take the oldest sealed frame's pre-wipe copy, then retire it.
+static int present(id<MTLTexture> dsrc, uint64_t *pass, uint64_t snap_ev) {
+    uint64_t p = 0;
+    id<MTLTexture> t = searly_take(dsrc, &p);
+    if (pass) *pass = p;
+    searly_frame_done(t ? snap_ev : 0);
+    return t != nil;
+}
+static void drain(id<MTLTexture> dsrc) {
+    while (g_searly_sn > 0) present(dsrc, NULL, 0);
+    g_sdepth_ev.signaledValue = 0;
+    for (int k = 0; k < SEARLY_RING; k++) { g_searly_busy_until[k] = 0; g_searly_slot_held[k] = 0; }
+}
+
+int main(void) { @autoreleasepool {
+    g_dev = MTLCreateSystemDefaultDevice();
+    if (!g_dev) { printf("FAIL no Metal device\n"); return 1; }
+    g_q = [g_dev newCommandQueue];
+    g_cb = [g_q commandBuffer];
+    g_sdepth_ev = [g_dev newSharedEvent];
+    id<MTLTexture> depth = mk(1920, 1080);
+    id<MTLTexture> other = mk(1920, 1080);
+    if (!depth || !other) { printf("FAIL no depth texture\n"); return 1; }
+    g_searly_open.slot = -1;
+
+    // Frame-start clear quad: full-screen ALWAYS depth write, but it writes colour and precedes any scene draw.
+    begin_pass();
+    int c = draw(depth, 1, MTLCompareFunctionAlways, 0);
+    scene(depth, 5);
+    mtl_stereo_ext_frame_seal();
+    printf("start-colour capture=%d used=%d\n", c, present(depth, NULL, 0));
+    drain(depth);
+
+    // Scene in one pass, wipe as the first draw of the next pass.
+    begin_pass();
+    scene(depth, 5);
+    begin_pass();
+    c = wipe(depth);
+    uint32_t wd = g_searly_open.wipe_draw;
+    mtl_stereo_ext_frame_seal();
+    printf("wipe-draw1 capture=%d draw=%u used=%d\n", c, wd, present(depth, NULL, 0));
+    drain(depth);
+
+    // Scene then wipe in the same pass: the wipe is draw 2.
+    begin_pass();
+    scene(depth, 1);
+    c = wipe(depth);
+    wd = g_searly_open.wipe_draw;
+    mtl_stereo_ext_frame_seal();
+    printf("wipe-draw2 capture=%d draw=%u used=%d\n", c, wd, present(depth, NULL, 0));
+    drain(depth);
+
+    // Off-screen (RTT) wipe after 2 scene depth writes, then the main scene with 30 and its late wipe: the late one is kept.
+    begin_pass();
+    scene(depth, 2);
+    int rtt = wipe(depth);
+    begin_pass();
+    scene(depth, 30);
+    int late = wipe(depth);
+    uint64_t late_pass = g_sdg[0].pass, kept_pass = 0;
+    mtl_stereo_ext_frame_seal();
+    int used = present(depth, &kept_pass, 0);
+    printf("rtt-then-scene rtt_wipe_capture=%d late_capture=%d kept_late=%d used=%d\n", rtt, late, kept_pass == late_pass, used);
+    drain(depth);
+
+    // No wipe: present falls back to the depth at present.
+    begin_pass();
+    scene(depth, 8);
+    mtl_stereo_ext_frame_seal();
+    printf("no-wipe used=%d\n", present(depth, NULL, 0));
+    drain(depth);
+
+    // Keep selection: a later wipe after more scene depth writes replaces the kept one; a later wipe after fewer does not;
+    // a later wipe after the same number replaces it (tie: the later wipe).
+    begin_pass(); scene(depth, 3); wipe(depth);
+    begin_pass(); scene(depth, 10); wipe(depth);
+    uint64_t big_pass = g_sdg[0].pass, p = 0;
+    mtl_stereo_ext_frame_seal();
+    present(depth, &p, 0);
+    int kept_big = p == big_pass;
+    drain(depth);
+
+    begin_pass(); scene(depth, 10); wipe(depth);
+    uint64_t first_pass = g_sdg[0].pass;
+    begin_pass(); scene(depth, 3); wipe(depth);
+    mtl_stereo_ext_frame_seal();
+    present(depth, &p, 0);
+    int kept_big_first = p == first_pass;
+    drain(depth);
+
+    begin_pass(); scene(depth, 6); wipe(depth);
+    begin_pass(); scene(depth, 6); wipe(depth);
+    uint64_t tie_pass = g_sdg[0].pass;
+    mtl_stereo_ext_frame_seal();
+    present(depth, &p, 0);
+    int kept_later_tie = p == tie_pass;
+    drain(depth);
+    printf("multi kept_big=%d kept_big_first=%d kept_later_tie=%d kept_later_bigger=%d\n",
+           kept_big, kept_big_first, kept_later_tie, kept_big && kept_later_tie);
+
+    // Frames in flight: frame N+1 is sealed before frame N is presented. Each present takes its own frame.
+    begin_pass(); scene(depth, 5); wipe(depth);
+    uint64_t pass_n = g_sdg[0].pass;
+    mtl_stereo_ext_frame_seal();
+    begin_pass(); scene(depth, 5); mtl_stereo_ext_frame_seal();
+    uint64_t pn = 0;
+    int n_used = present(depth, &pn, 0);
+    int n1_used = present(depth, NULL, 0);
+    printf("ahead n_used=%d n_pass_ok=%d n1_used=%d\n", n_used, pn == pass_n, n1_used);
+    drain(depth);
+
+    // A sealed frame whose picked depth is a different texture is not given the copy.
+    begin_pass(); scene(depth, 5); wipe(depth);
+    mtl_stereo_ext_frame_seal();
+    printf("other-depth used=%d\n", present(other, NULL, 0));
+    drain(depth);
+
+    // Slot ring: three sealed, unpresented frames hold three distinct slots; a fourth frame finds every slot held.
+    int slots[3];
+    for (int i = 0; i < 3; i++) {
+        begin_pass(); scene(depth, 4); wipe(depth);
+        slots[i] = slot_of_open();
+        mtl_stereo_ext_frame_seal();
+    }
+    int distinct = slots[0] != slots[1] && slots[1] != slots[2] && slots[0] != slots[2];
+    uint64_t fb0 = g_searly_busy_fallbacks;
+    begin_pass(); scene(depth, 4);
+    int busy_capture = wipe(depth);
+    mtl_stereo_ext_frame_seal();
+    printf("ring slots=%d,%d,%d distinct=%d busy_capture=%d fallbacks=%llu\n", slots[0], slots[1], slots[2], distinct,
+           busy_capture, (unsigned long long)(g_searly_busy_fallbacks - fb0));
+    // Present frame A; its snapshot copy completes at event value 10, so slot A stays busy until then. B and C stay sealed.
+    present(depth, NULL, 10);
+    g_sdepth_ev.signaledValue = 5;
+    begin_pass(); scene(depth, 4);
+    int still_busy = wipe(depth);
+    printf("ring still-busy capture=%d fallbacks=%llu\n", still_busy, (unsigned long long)(g_searly_busy_fallbacks - fb0));
+    g_sdepth_ev.signaledValue = 10;
+    begin_pass(); scene(depth, 4);   // a wipe resets the scene count, so the next wipe needs scene draws before it
+    int released = wipe(depth);
+    printf("ring released capture=%d slot=%d\n", released, slot_of_open());
+    mtl_stereo_ext_frame_seal();
+    drain(depth);
+
+    // 3D Portal off (diagnostics only): tracking runs, but no pre-wipe capture.
+    g_portal = 0; g_diag = 1;
+    begin_pass(); scene(depth, 4);
+    c = wipe(depth);
+    printf("portal-off capture=%d slot=%d\n", c, slot_of_open());
+    g_portal = 1; g_diag = 0;
+    [g_cb commit];
+} return 0; }
+'''
+
+
 def _extract_block_between(text, start_marker, end_marker):
     a = text.index(start_marker)
     b = text.index(end_marker, a)
@@ -1840,12 +2059,12 @@ class VkStereoReviewFixTests(unittest.TestCase):
         funcs = ''.join(extract_fn(src, sig) for sig in [
             'static int stereo_wipe_draw(', 'static int stereo_fullcov_always(', 'static int searly_wipe_replaces(',
             'static int searly_ring_choose(', 'static const void *searly_root(', 'static uint64_t searly_cur_pass_locked_sdg(',
-            'int mtl_stereo_ext_note_draw(', 'void mtl_stereo_ext_frame_seal(', 'static id<MTLTexture> searly_take(',
+            'int mtl_stereo_ext_note_draw(', 'void mtl_stereo_ext_wipe_copy(', 'void mtl_stereo_ext_frame_seal(', 'static id<MTLTexture> searly_take(',
             'static void searly_frame_done('])
-        harness = Path('/tmp/galaxy1-fix3/searly_harness.m').read_text()
-        # reuse the harness body written alongside, but rebuild from current sources
-        pre = harness[:harness.index('#define SEARLY_RING 3')]
-        body = harness[harness.index('static id<MTLTexture> mk('):]
+        # The driver (stubs and scenarios) lives here in the test; the searly state and functions are extracted from
+        # nvn_mtl.m below, so the harness always compiles and runs the current code and needs no file outside the repo.
+        pre = SEARLY_HARNESS_PRE
+        body = SEARLY_HARNESS_BODY
         with tempfile.TemporaryDirectory() as td:
             out = self._clang(td, 'searly', pre + state + funcs + body)
         got = dict(line.split(' ', 1) for line in out.strip().splitlines() if not line.startswith('LOG'))
@@ -1856,6 +2075,9 @@ class VkStereoReviewFixTests(unittest.TestCase):
         self.assertEqual(got['no-wipe'], 'used=0')
         self.assertIn('multi kept_big=1', out)
         self.assertIn('kept_later_bigger=1', out)
+        self.assertIn('kept_big_first=1', out)     # a later wipe after fewer scene depth writes does not replace the kept one
+        self.assertIn('kept_later_tie=1', out)     # tie: the later wipe is kept
+        self.assertEqual(got['other-depth'], 'used=0')   # a sealed copy of another depth texture is not handed out
         self.assertEqual(got['ahead'], 'n_used=1 n_pass_ok=1 n1_used=0')
         self.assertIn('ring slots=0,1,2 distinct=1 busy_capture=0 fallbacks=1', out)
         self.assertIn('ring still-busy capture=0', out)
