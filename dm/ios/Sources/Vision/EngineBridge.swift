@@ -547,6 +547,72 @@ func vision_present_mirror(_ raw: UnsafeMutableRawPointer?, _ event: UnsafeMutab
 func vision_mirror_copied() -> Int { VisionMirror.shared.stats.copied }
 
 
+// Flat-gate encoding: begin
+private protocol FlatGateDepth {
+    var width: Int { get }
+    var height: Int { get }
+}
+
+private protocol FlatGateEncoder {
+    associatedtype Pipeline
+    associatedtype Buffer
+    associatedtype Depth: FlatGateDepth
+
+    func setComputePipelineState(_ state: Pipeline)
+    func setBuffer(_ buffer: Buffer?, offset: Int, index: Int)
+    func setTexture(_ texture: Depth?, index: Int)
+    func setBytes(_ bytes: UnsafeRawPointer, length: Int, index: Int)
+    func dispatchThreads(_ threadsPerGrid: MTLSize, threadsPerThreadgroup: MTLSize)
+    func memoryBarrier(scope: MTLBarrierScope)
+}
+
+private struct MetalFlatGateDepth: FlatGateDepth {
+    let base: MTLTexture
+    var width: Int { base.width }
+    var height: Int { base.height }
+}
+
+private struct MetalFlatGateEncoder: FlatGateEncoder {
+    let base: MTLComputeCommandEncoder
+
+    func setComputePipelineState(_ state: MTLComputePipelineState) { base.setComputePipelineState(state) }
+    func setBuffer(_ buffer: MTLBuffer?, offset: Int, index: Int) { base.setBuffer(buffer, offset: offset, index: index) }
+    func setTexture(_ texture: MetalFlatGateDepth?, index: Int) { base.setTexture(texture?.base, index: index) }
+    func setBytes(_ bytes: UnsafeRawPointer, length: Int, index: Int) { base.setBytes(bytes, length: length, index: index) }
+    func dispatchThreads(_ threadsPerGrid: MTLSize, threadsPerThreadgroup: MTLSize) {
+        base.dispatchThreads(threadsPerGrid, threadsPerThreadgroup: threadsPerThreadgroup)
+    }
+    func memoryBarrier(scope: MTLBarrierScope) { base.memoryBarrier(scope: scope) }
+}
+
+private enum FlatGateEncoding {
+    static func encode<E: FlatGateEncoder>(_ encoder: E, reset: E.Pipeline, reduce: E.Pipeline, decide: E.Pipeline,
+                                           state: E.Buffer, depthTex: E.Depth, reversedZ: Bool, bins: Int) {
+        encoder.setComputePipelineState(reset)
+        encoder.setBuffer(state, offset: 0, index: 0)
+        encoder.dispatchThreads(MTLSize(width: bins, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: bins, height: 1, depth: 1))
+        encoder.memoryBarrier(scope: .buffers)   // dispatches in one encoder may overlap; the reduction must see the reset
+        encoder.setComputePipelineState(reduce)
+        encoder.setTexture(depthTex, index: 0)
+        encoder.setBuffer(state, offset: 0, index: 0)
+        var rev: UInt32 = reversedZ ? 1 : 0
+        encoder.setBytes(&rev, length: 4, index: 1)
+        encoder.dispatchThreads(MTLSize(width: (depthTex.width + 1) / 2, height: (depthTex.height + 1) / 2, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+        encoder.memoryBarrier(scope: .buffers)
+        encoder.setComputePipelineState(decide)
+        encoder.setBuffer(state, offset: 0, index: 0)
+        encoder.dispatchThreads(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
+        encoder.memoryBarrier(scope: .buffers)
+    }
+}
+
+private func encodeFlatGate(_ encoder: MTLComputeCommandEncoder, reset: MTLComputePipelineState, reduce: MTLComputePipelineState,
+                            decide: MTLComputePipelineState, state: MTLBuffer, depth: MTLTexture, reversedZ: Bool) {
+    FlatGateEncoding.encode(MetalFlatGateEncoder(base: encoder), reset: reset, reduce: reduce, decide: decide, state: state,
+                            depthTex: MetalFlatGateDepth(base: depth), reversedZ: reversedZ, bins: VisionStereoMirror.flatBins)
+}
+// Flat-gate encoding: end
+
 // Behind-the-glass 3D portal renderer (visionOS only).
 // Receives presented color + depth snapshot from nvn_mtl.m on the present thread, coalesces to the freshest frame,
 // and dispatches a Metal compute warp into RealityKit's Left/Right LowLevelTextures on MainActor.
@@ -607,6 +673,9 @@ final class VisionStereoMirror: @unchecked Sendable {
     // Flat gate scope: on for external (Vulkan) frames; NVN frames skip it unless DM_STEREO_FLAT_NVN=1.
     static let flatDiagLock = NSLock()
     nonisolated(unsafe) static var flatDiagLast: CFAbsoluteTime = 0
+    nonisolated(unsafe) static var flatDiagSpreads: [Float] = []
+    nonisolated(unsafe) static var flatDiagFlatFrames = 0
+    nonisolated(unsafe) static var flatDiag3DFrames = 0
     private static let flatGateForNVN = ProcessInfo.processInfo.environment["DM_STEREO_FLAT_NVN"] == "1"
     static func flatGateEnabled(depthExternal: Bool) -> Bool { depthExternal || flatGateForNVN }
 
@@ -798,22 +867,8 @@ final class VisionStereoMirror: @unchecked Sendable {
         if use3D, let depthTex = frame.depth {
             let flatGate = Self.flatGateEnabled(depthExternal: frame.depthExternal)
             if flatGate, let rb = flatResetPipeline, let rd = flatReducePipeline, let dc = flatDecidePipeline, let sb = flatStateBuffer {
-                encoder.setComputePipelineState(rb)
-                encoder.setBuffer(sb, offset: 0, index: 0)
-                encoder.dispatchThreads(MTLSize(width: Self.flatBins, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: Self.flatBins, height: 1, depth: 1))
-                encoder.memoryBarrier(scope: .buffers)   // dispatches in one encoder may overlap; the reduction must see the reset
-                encoder.setComputePipelineState(rd)
-                encoder.setTexture(depthTex, index: 0)
-                encoder.setBuffer(sb, offset: 0, index: 0)
-                var rev: UInt32 = frame.reversedZ ? 1 : 0
-                encoder.setBytes(&rev, length: 4, index: 1)
-                encoder.dispatchThreads(MTLSize(width: (depthTex.width + 1) / 2, height: (depthTex.height + 1) / 2, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
-                encoder.memoryBarrier(scope: .buffers)
-                encoder.setComputePipelineState(dc)
-                encoder.setBuffer(sb, offset: 0, index: 0)
-                encoder.dispatchThreads(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
-                encoder.memoryBarrier(scope: .buffers)
-                if flatLogBuffers.count == 3 {
+                encodeFlatGate(encoder, reset: rb, reduce: rd, decide: dc, state: sb, depth: depthTex, reversedZ: frame.reversedZ)
+                if CurvedDiag.on, flatLogBuffers.count == 3 {
                     flatLog = flatLogBuffers[flatLogNext]
                     flatLogNext = (flatLogNext + 1) % 3
                 }
@@ -877,19 +932,35 @@ final class VisionStereoMirror: @unchecked Sendable {
         let flatFrame = flatFrameSeq
         buffer.addCompletedHandler { done in
             withExtendedLifetime(keep) {}
-            if let fb = keep.f {
+            if let fb = keep.f, flatDiag {
+                // Routine flat/3D transition logs and 1s spread histograms stay behind DM_STEREO_DIAG=1.
                 let tail = fb.contents().load(as: StereoFlatStateTail.self)
                 if tail.logKind == 1 { vision_log(String(format: "stereo portal: depth flat -> window plane (spread %.4f)", tail.logSpread)) }
                 else if tail.logKind == 2 { vision_log(String(format: "stereo portal: depth 3D again (spread %.4f)", tail.logSpread)) }
-                if flatDiag {
-                    VisionStereoMirror.flatDiagLock.lock()
-                    let now = CFAbsoluteTimeGetCurrent()
-                    if now - VisionStereoMirror.flatDiagLast >= 1.0 {
-                        VisionStereoMirror.flatDiagLast = now
-                        vision_log(String(format: "stereo portal: flat gate frame %llu seq %u spread %.4f state %@", flatFrame, tail.seq, tail.logSpread, tail.logFlat != 0 ? "flat" : "3D"))
+                VisionStereoMirror.flatDiagLock.lock()
+                VisionStereoMirror.flatDiagSpreads.append(tail.logSpread)
+                if tail.logFlat != 0 { VisionStereoMirror.flatDiagFlatFrames += 1 }
+                else { VisionStereoMirror.flatDiag3DFrames += 1 }
+                let now = CFAbsoluteTimeGetCurrent()
+                if VisionStereoMirror.flatDiagLast == 0 {
+                    VisionStereoMirror.flatDiagLast = now
+                } else if now - VisionStereoMirror.flatDiagLast >= 1.0 {
+                    VisionStereoMirror.flatDiagLast = now
+                    let sorted = VisionStereoMirror.flatDiagSpreads.sorted()
+                    let n = sorted.count
+                    let flatN = VisionStereoMirror.flatDiagFlatFrames
+                    let d3N = VisionStereoMirror.flatDiag3DFrames
+                    VisionStereoMirror.flatDiagSpreads.removeAll(keepingCapacity: true)
+                    VisionStereoMirror.flatDiagFlatFrames = 0
+                    VisionStereoMirror.flatDiag3DFrames = 0
+                    if n > 0 {
+                        let p = { (q: Double) -> Float in sorted[min(n - 1, max(0, Int((Double(n - 1) * q).rounded())))] }
+                        vision_log(String(format: "stereo portal: flat gate (1s) frame=%llu seq=%u n=%d flat=%d 3d=%d spread min=%.4f p10=%.4f p50=%.4f p90=%.4f max=%.4f state=%@ scale=%.2f",
+                                          flatFrame, tail.seq, n, flatN, d3N, sorted[0], p(0.10), p(0.50), p(0.90), sorted[n - 1],
+                                          tail.logFlat != 0 ? "flat" : "3D", tail.scale))
                     }
-                    VisionStereoMirror.flatDiagLock.unlock()
                 }
+                VisionStereoMirror.flatDiagLock.unlock()
             }
             if depthToken != 0 { vision_stereo_release_depth(depthToken) }
             if colorToken != 0 { vision_stereo_release_color(colorToken) }
@@ -1422,10 +1493,17 @@ final class VisionStereoMirror: @unchecked Sendable {
     // the warp's shift toward 0 while it is flat, so the picture sits on the window plane. No CPU readback on the frame path.
     // STEREO_FLAT_BINS bins of portal depth. Spread = portal depth span between the 10th and 90th percentile of the histogram, so a few
     // outlier pixels (Galaxy story screens: 2 of 25 probes differ from the flat background) do not count as depth.
-    // Thresholds, from the diag7 pre-wipe 5x5 probes (p90 - p10 of portal depth): title and flat story screens 0.0000; the two-plane
-    // story screens (samples 57-115, planes 0.2658 and 0.2790) 0.0132; gameplay 0.1983 (sample 116) and up. Flat below 0.020 (margin
-    // 0.0068 above the story screens); stays flat until the spread exceeds 0.040 (margin 0.158 below the lowest gameplay sample).
-    // 256 bins resolve spread to 1/256 = 0.0039, so neither threshold falls between bins. Scale moves by 1/12 per frame.
+    // Thresholds, checked against the Galaxy 1 headset session of 31 Dec 2026 (DM_STEREO_DIAG, this 256-bin histogram, 703 one-second
+    // summaries, 42499 frames). Every second in which all frames were flat (301 s: title, menus and the story/movie screens) had spread
+    // <= 0.0039; every second in which all frames were 3D (374 s of gameplay) had spread >= 0.0430 (per-second p50 of spread: p10 0.3867,
+    // median 0.5586). No logged spread fell between 0.0039 and 0.0430. Flat below 0.020: margin 0.0161 above the highest flat spread and
+    // 0.0230 below the lowest gameplay spread. Stays flat until the spread exceeds 0.040: margin 0.0030 (under one bin) below the lowest
+    // gameplay spread, which is kept because a 3D frame already in 3D only returns to flat below 0.020, and the lowest spread logged on a
+    // flat -> 3D transition was 0.0469. (The earlier diag7 5x5 probes gave 0.0132 for two-plane story screens; no such spread appeared here.)
+    // 256 bins resolve spread to 1/256 = 0.0039, so neither threshold falls between bins.
+    // Scale moves by 1/12 per frame (12 frames, about 0.2 s at 60 fps). In that session the gate changed state 41 times; the shortest 3D
+    // excursion lasted 2 frames and the shortest flat dips inside gameplay 4-8 frames, so those moved the scale by at most 8/12 before
+    // reversing, while every sustained transition reached scale 0 or 1 within the same one-second summary.
     #define STEREO_FLAT_BINS 256
     #define STEREO_FLAT_ENTER 0.020
     #define STEREO_FLAT_LEAVE 0.040

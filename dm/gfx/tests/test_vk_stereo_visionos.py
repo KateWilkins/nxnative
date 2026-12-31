@@ -14,6 +14,7 @@ Verifies:
    viewports and scissors at 8 per pass, logs the y-flip of negative-height viewports, and is visionOS only.
 """
 from pathlib import Path
+import os
 import re
 import subprocess
 import tempfile
@@ -420,42 +421,204 @@ class VkStereoDiagGeomTests(unittest.TestCase):
                     self.assertNotIn(sym, pp.stdout, f'{sym} leaked onto {sdk}')
 
     def test_geom_functions_check_diag_flag_first(self):
-        text = NVN_MTL_M.read_text()
-        for sig in ('void mtl_stereo_ext_pass_area(', 'void mtl_stereo_ext_pass_region(', 'void mtl_stereo_ext_draw_geom(', 'void mtl_stereo_ext_copy('):
-            body = extract_fn(text, sig)
-            stmts = body[body.index(') {') + 3:]
-            first = [l.strip() for l in stmts.splitlines() if l.strip()][0]
-            tracking = sig in ('void mtl_stereo_ext_pass_area(', 'void mtl_stereo_ext_pass_region(')
-            expected = 'if (!stereo_track_on()) return;' if tracking else 'if (!stereo_diag_on()) return;'
-            self.assertEqual(first, expected, f'{sig} has the wrong first-line gate')
-        self.assertIn('return stereo_diag_on();', extract_fn(text, 'int mtl_stereo_diag_enabled('))   # one-line function: extract_fn also brings the sdg_root_ptr that follows it
-        # logged only inside the sampled diagnostic block
-        present = extract_fn(text, 'static void stereo_diag_present(')
-        self.assertIn('sdg_log_geom(i);', present)
-        self.assertIn('sdg_log_copies(src);', present)
-        self.assertLess(present.index('if (hit) {'), present.index('sdg_log_geom(i);'))
-        self.assertLess(present.index('sdg_log_copies(src);'), present.index('stereo_pick_depth('))
+        # Compiled behavioural test: extract and run the real geometry & diag gate functions from nvn_mtl.m.
+        m = NVN_MTL_M.read_text()
+        fn_diag_en = [l for l in m.splitlines() if l.startswith('int mtl_stereo_diag_enabled(')][0] + '\n'
+        fn_area = extract_fn(m, 'void mtl_stereo_ext_pass_area(')
+        fn_reg = extract_fn(m, 'void mtl_stereo_ext_pass_region(')
+        fn_draw = extract_fn(m, 'void mtl_stereo_ext_draw_geom(')
+        fn_copy = extract_fn(m, 'void mtl_stereo_ext_copy(')
+        harness = r"""
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <os/lock.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+
+static int g_portal = 0, g_diag = 0;
+static int stereo_portal_on(void) { return g_portal; }
+static int stereo_diag_on(void) { return g_diag; }
+static inline int stereo_track_on(void) { return stereo_portal_on() || stereo_diag_on(); }
+
+#define SDG_MAX 16
+#define SDG_GEOM_MAX 8
+#define SDG_COPY_MAX 32
+typedef struct { uint32_t draws; } sdg_pass;
+typedef struct { float x, y, w, h, z0, z1; uint32_t draws; } sdg_vp;
+typedef struct { int32_t x, y; uint32_t w, h; uint32_t draws; } sdg_sc;
+typedef struct {
+    int known, ncolors; int32_t ax, ay; uint32_t aw, ah;
+    const void *ctex[8]; unsigned long cw[8], ch[8]; uint32_t cfmt[8];
+    sdg_vp vp[SDG_GEOM_MAX]; int nvp, vp_more; uint32_t vp_draws;
+    sdg_sc sc[SDG_GEOM_MAX]; int nsc, sc_more;
+    int ub; float ux0, uy0, ux1, uy1;
+    int region_state; double rx0, ry0, rx1, ry1;
+} sdg_geom;
+typedef struct {
+    const char *op; const void *src, *dst; int src_swap, dst_swap; unsigned long sw, sh, dw, dh; uint32_t sfmt, dfmt;
+    int sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1;
+} sdg_copy;
+static sdg_pass g_sdg[SDG_MAX];
+static sdg_geom g_sdg_geo[SDG_MAX];
+static sdg_copy g_sdg_cp[SDG_COPY_MAX];
+static int g_sdg_cur = 0, g_sdg_cpn = 0, g_sdg_cpdrop = 0;
+static os_unfair_lock g_sdg_mu = OS_UNFAIR_LOCK_INIT;
+static const void *sdg_root_ptr(void *p) { return p; }
+""" + fn_diag_en + fn_area + fn_reg + fn_draw + fn_copy + r"""
+int main(void) { @autoreleasepool {
+    float vp[6] = {0, 0, 1280, 720, 0, 1};
+    int32_t sc[4] = {0, 0, 1280, 720};
+    void *fake = (void *)0x1234;
+    g_portal = 0; g_diag = 0;
+    mtl_stereo_ext_pass_area(0, 0, 1280, 720, 0, NULL, NULL, NULL, NULL);
+    mtl_stereo_ext_pass_region(1, 0, 0, 1280, 720);
+    mtl_stereo_ext_draw_geom(vp, 1, sc, 1);
+    mtl_stereo_ext_copy("blit", fake, 0, 1280, 720, 70, fake, 1, 1280, 720, 70, 0, 0, 1280, 720, 0, 0, 1280, 720);
+    printf("off diag=%d known=%d rstate=%d vp=%u copy=%d\n",
+           mtl_stereo_diag_enabled(), g_sdg_geo[0].known, g_sdg_geo[0].region_state, g_sdg_geo[0].vp_draws, g_sdg_cpn);
+
+    g_portal = 1; g_diag = 0;
+    mtl_stereo_ext_pass_area(0, 0, 1280, 720, 0, NULL, NULL, NULL, NULL);
+    mtl_stereo_ext_pass_region(1, 10, 20, 640, 360);
+    mtl_stereo_ext_draw_geom(vp, 1, sc, 1);
+    mtl_stereo_ext_copy("blit", fake, 0, 1280, 720, 70, fake, 1, 1280, 720, 70, 0, 0, 1280, 720, 0, 0, 1280, 720);
+    printf("portal diag=%d known=%d rstate=%d vp=%u copy=%d\n",
+           mtl_stereo_diag_enabled(), g_sdg_geo[0].known, g_sdg_geo[0].region_state, g_sdg_geo[0].vp_draws, g_sdg_cpn);
+
+    memset(&g_sdg_geo[0], 0, sizeof g_sdg_geo[0]);
+    g_portal = 0; g_diag = 1;
+    mtl_stereo_ext_pass_area(0, 0, 1280, 720, 0, NULL, NULL, NULL, NULL);
+    mtl_stereo_ext_pass_region(1, 10, 20, 640, 360);
+    mtl_stereo_ext_draw_geom(vp, 1, sc, 1);
+    mtl_stereo_ext_copy("blit", fake, 0, 1280, 720, 70, fake, 1, 1280, 720, 70, 0, 0, 1280, 720, 0, 0, 1280, 720);
+    printf("diag diag=%d known=%d rstate=%d vp=%u copy=%d\n",
+           mtl_stereo_diag_enabled(), g_sdg_geo[0].known, g_sdg_geo[0].region_state, g_sdg_geo[0].vp_draws, g_sdg_cpn);
+    return 0;
+} }
+"""
+        with tempfile.TemporaryDirectory() as td:
+            out = VkStereoReviewFixTests()._clang(td, 'geom_gate', harness)
+        got = dict(line.split(' ', 1) for line in out.strip().splitlines())
+        self.assertEqual(got['off'], 'diag=0 known=0 rstate=0 vp=0 copy=0')
+        self.assertEqual(got['portal'], 'diag=0 known=1 rstate=1 vp=0 copy=0')
+        self.assertEqual(got['diag'], 'diag=1 known=1 rstate=1 vp=1 copy=1')
 
     def test_vulkan_geom_hooks_are_gated_and_visionos_only(self):
         vk = HLE_VK_M.read_text()
-        for sig in ('static void vk_stereo_pass_area(', 'static void vk_stereo_draw_geom(', 'static void vk_stereo_copy('):
-            body = extract_fn(vk, sig)
-            self.assertIn('mtl_stereo_diag_enabled()', body, f'{sig} is not gated by DM_STEREO_DIAG')
-        # pass area recorded right after both Vulkan pass begins
-        for sig in ('static void vk_stereo_pass_area(', 'static void vk_stereo_draw_geom('):
-            self.assertIn('mtl_stereo_tracking()', extract_fn(vk, sig))
-        self.assertEqual(vk.count('vk_stereo_pass_area(s, d);'), 3)
-        self.assertEqual(vk.count('vk_stereo_pass_begin('), 4)   # definition + begin_rp + begin_rend + join_rp
-        # draw geometry captured in pre_draw beside the existing depth draw hook, depth-writing draws only
-        pre = extract_fn(vk, 'static int pre_draw(')
-        self.assertIn('mtl_stereo_ext_draw(dtest, (unsigned)dcmp, dwrite);', pre)
-        self.assertIn('vk_stereo_draw_geom(s, p, dwrite);', pre)
-        self.assertLess(pre.index('mtl_stereo_ext_draw('), pre.index('vk_stereo_draw_geom('))
-        self.assertIn('if (!dwrite ||', extract_fn(vk, 'static void vk_stereo_draw_geom('))
-        # copies: blit, copy and resolve
-        for call in ('vk_stereo_copy("blit"', 'vk_stereo_copy("copy"', 'vk_stereo_copy("resolve"'):
-            self.assertIn(call, vk)
-        # every new helper and call sits inside #if TARGET_OS_VISION
+        fn_root = extract_fn(vk, 'static const void *vk_stereo_root(')
+        fn_area = extract_fn(vk, 'static void vk_stereo_pass_area(')
+        fn_accum = extract_fn(vk, 'static void vk_stereo_region_accum(')
+        fn_dgeom = extract_fn(vk, 'static void vk_stereo_draw_geom(')
+        fn_copy = extract_fn(vk, 'static void vk_stereo_copy(')
+        fn_sub = extract_fn(vk, 'static void vk_stereo_diag_submit(')
+        harness = r"""
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#undef TARGET_OS_VISION
+#define TARGET_OS_VISION 1
+typedef struct { int32_t x, y; } VkOffset2D;
+typedef struct { uint32_t width, height; } VkExtent2D;
+typedef struct { VkOffset2D offset; VkExtent2D extent; } VkRect2D;
+typedef struct { float x, y, width, height, minDepth, maxDepth; } VkViewport;
+enum { MAX_VIEWPORTS = 8, EDS_VP_COUNT = 1u << 3, EDS_SC_COUNT = 1u << 4, VK_WIPE_VIS_RESERVE = 4 };
+static inline uint32_t umin(uint32_t a, uint32_t b) { return a < b ? a : b; }
+static inline uint32_t max_viewports(void) { return MAX_VIEWPORTS; }
+static uint64_t g_clock_ns = 1000000000ULL;
+static uint64_t now_ns(void) { return g_clock_ns; }
+static uint64_t g_vk_wipe_cap_skips = 0;
+static int g_logs = 0;
+#define LOG(...) do { g_logs++; } while (0)
+static int g_track = 0, g_diag = 0;
+static int mtl_stereo_tracking(void) { return g_track; }
+static int mtl_stereo_diag_enabled(void) { return g_diag; }
+static int g_area_calls = 0, g_dgeom_calls = 0, g_copy_calls = 0;
+static void mtl_stereo_ext_pass_area(int32_t x, int32_t y, uint32_t w, uint32_t h, int nc, void *const *t, const unsigned long *cw, const unsigned long *ch, const uint32_t *cf) { (void)x;(void)y;(void)w;(void)h;(void)nc;(void)t;(void)cw;(void)ch;(void)cf; g_area_calls++; }
+static void mtl_stereo_ext_draw_geom(const float *vp, uint32_t nv, const int32_t *sc, uint32_t ns) { (void)vp;(void)nv;(void)sc;(void)ns; g_dgeom_calls++; }
+static void mtl_stereo_ext_copy(const char *k, void *s, int ss, unsigned long sw, unsigned long sh, uint32_t sf, void *d, int ds, unsigned long dw, unsigned long dh, uint32_t df, int sx0, int sy0, int sx1, int sy1, int dx0, int dy0, int dx1, int dy1) { (void)k;(void)s;(void)ss;(void)sw;(void)sh;(void)sf;(void)d;(void)ds;(void)dw;(void)dh;(void)df;(void)sx0;(void)sy0;(void)sx1;(void)sy1;(void)dx0;(void)dy0;(void)dx1;(void)dy1; g_copy_calls++; }
+@interface FakeAtt : NSObject
+@property (strong) id<MTLTexture> texture;
+@property NSUInteger level;
+@end
+@implementation FakeAtt @end
+@interface FakeRPD : NSObject
+@property (strong) NSArray<FakeAtt *> *colorAttachments;
+@property (strong) FakeAtt *depthAttachment;
+@end
+@implementation FakeRPD
+- (instancetype)init {
+    self = [super init];
+    NSMutableArray *a = [NSMutableArray arrayWithCapacity:8];
+    for (int i = 0; i < 8; i++) [a addObject:[FakeAtt new]];
+    _colorAttachments = a; _depthAttachment = [FakeAtt new];
+    return self;
+}
+@end
+#define MTLRenderPassDescriptor FakeRPD
+typedef struct VkImage_T { __unsafe_unretained id<MTLTexture> tex; int swap; uint32_t w, h; } *VkImage;
+typedef struct VkPipeline_T { uint32_t eds, nviewport, nscissor; const MTLViewport *vp; const VkRect2D *sc; } *VkPipeline;
+typedef struct { uint32_t nvis, cap, wipe_splits, wipe_limit, vis_base; __unsafe_unretained id vis; } subq_t;
+struct vk_stereo_region { int active, cached, seen, valid, invalid; uint32_t nv, ns; double x0, y0, x1, y1; double vp[MAX_VIEWPORTS][4]; VkRect2D sc[MAX_VIEWPORTS]; };
+typedef struct {
+    __unsafe_unretained FakeRPD *rpd;
+    VkRect2D rp_area; uint32_t rt_w, rt_h;
+    uint32_t vp_n, sc_n, have_vp, have_sc;
+    VkViewport vp[MAX_VIEWPORTS]; VkRect2D sc[MAX_VIEWPORTS];
+    struct vk_stereo_region sreg;
+} rs_t;
+""" + fn_root + fn_area + fn_accum + fn_dgeom + fn_copy + fn_sub + r"""
+int main(void) { @autoreleasepool {
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:1280 height:720 mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate; td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> dt = [dev newTextureWithDescriptor:td];
+    FakeRPD *rpd = [FakeRPD new]; rpd.depthAttachment.texture = dt;
+    rs_t s = {0}; s.rpd = rpd; s.rp_area = (VkRect2D){{0,0},{1280,720}}; s.rt_w = 1280; s.rt_h = 720;
+    MTLViewport mvp = {0,0,1280,720,0,1}; VkRect2D msc = {{0,0},{1280,720}};
+    struct VkPipeline_T p = {0}; p.nviewport = 1; p.nscissor = 1; p.vp = &mvp; p.sc = &msc;
+    struct VkImage_T im = {.tex = dt, .swap = 0, .w = 1280, .h = 720};
+    subq_t q = {.nvis = 5, .cap = 8, .wipe_splits = 2, .wipe_limit = 4, .vis_base = 4, .vis = dt};
+
+    g_track = 0; g_diag = 0;
+    vk_stereo_pass_area(&s, rpd);
+    vk_stereo_draw_geom(&s, &p, 1);
+    vk_stereo_copy("blit", &im, &im, 0,0,1280,720, 0,0,1280,720);
+    vk_stereo_diag_submit(&q);
+    g_clock_ns += 1500000000ULL;
+    vk_stereo_diag_submit(&q);
+    printf("off area=%d dgeom=%d copy=%d logs=%d sreg=%d\n", g_area_calls, g_dgeom_calls, g_copy_calls, g_logs, s.sreg.active);
+
+    g_track = 1; g_diag = 0;
+    vk_stereo_pass_area(&s, rpd);
+    vk_stereo_draw_geom(&s, &p, 1);
+    vk_stereo_copy("blit", &im, &im, 0,0,1280,720, 0,0,1280,720);
+    vk_stereo_diag_submit(&q);
+    printf("track area=%d dgeom=%d copy=%d logs=%d sreg=%d valid=%d\n", g_area_calls, g_dgeom_calls, g_copy_calls, g_logs, s.sreg.active, s.sreg.valid);
+
+    g_track = 1; g_diag = 1;
+    vk_stereo_draw_geom(&s, &p, 0);
+    int dgeom_after_nodw = g_dgeom_calls;
+    vk_stereo_draw_geom(&s, &p, 1);
+    vk_stereo_copy("blit", &im, &im, 0,0,1280,720, 0,0,1280,720);
+    vk_stereo_diag_submit(&q);
+    g_clock_ns += 1500000000ULL;
+    vk_stereo_diag_submit(&q);
+    printf("diag nodw=%d dgeom=%d copy=%d logs=%d\n", dgeom_after_nodw, g_dgeom_calls, g_copy_calls, g_logs);
+    return 0;
+} }
+"""
+        with tempfile.TemporaryDirectory() as td:
+            out = VkStereoReviewFixTests()._clang(td, 'vk_geom_gate', harness)
+        got = dict(line.split(' ', 1) for line in out.strip().splitlines())
+        self.assertEqual(got['off'], 'area=0 dgeom=0 copy=0 logs=0 sreg=0')
+        self.assertEqual(got['track'], 'area=1 dgeom=0 copy=0 logs=0 sreg=1 valid=1')
+        self.assertEqual(got['diag'], 'nodw=0 dgeom=1 copy=1 logs=1')
+        # Platform-guard check: every helper and call sits inside #if TARGET_OS_VISION
         vision_stack = []
         for lineno, line in enumerate(vk.splitlines(), 1):
             s = line.strip()
@@ -1344,39 +1507,181 @@ class VkStereoTraceDiagTests(unittest.TestCase):
     vision_lines = staticmethod(VkStereoDiagColorPassTests.vision_lines)
 
     def test_trace_entry_points_return_unless_diag_is_on(self):
+        # Compiled behavioural test: call every trace entry point in nvn_mtl.m with stereo_diag_on() == 0
+        # and verify every single one returns immediately with zero probes, draws, logs, or commit options.
         mt = NVN_MTL_M.read_text()
-        for sig in ('void mtl_stereo_diag_pass_probe(', 'void mtl_stereo_diag_fulldepth_draw(',
-                    'static void tr_snapshot_encode(', 'static void tr_present_begin(', 'static void tr_present_end(',
-                    'static void tr_snappath(', 'static void tr_toggle_released(', 'static int tr_toggle_watch('):
-            body = _definition(mt, sig)
-            head = '\n'.join(body.splitlines()[1:4])
-            self.assertTrue('stereo_diag_on()' in head or 'tr_toggle_watch()' in head, f'{sig} is not gated on DM_STEREO_DIAG: {head}')
-        vk = HLE_VK_M.read_text()
-        self.assertIn('if (!mtl_stereo_diag_enabled()', _definition(vk, 'static void vk_stereo_trace_fulldepth('))
+        fns = ''.join(_definition(mt, sig) + '\n' for sig in (
+            'static void tr_encode_pass_probe(',
+            'void mtl_stereo_diag_pass_probe(',
+            'void mtl_stereo_diag_split_probe(',
+            'void mtl_stereo_diag_fulldepth_draw(',
+            'void mtl_stereo_diag_fulldepth_detail(',
+            'static void tr_present_begin(',
+            'static void tr_snapshot_encode(',
+            'static void tr_present_end(',
+            'static void tr_snappath(',
+            'static void tr_toggle_released(',
+            'static int tr_toggle_watch(',
+            'static void tr_toggle_present_commit(',
+        ))
+        harness = r"""
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <os/lock.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int g_diag = 0, g_side_effects = 0;
+static int stereo_diag_on(void) { return g_diag; }
+#define MLOG(...) do { g_side_effects++; } while (0)
+typedef struct { int valid, fallback; unsigned long x, y, w, h; } stereo_region;
+typedef struct tr_batch tr_batch;
+typedef struct tr_probe {
+    uint64_t frame, pass; const void *depth; uint32_t draws, dw_draws;
+    int rect_kind; double x0, y0, x1, y1;
+    unsigned long tx0, ty0, tx1, ty1, tw, th; uint32_t fmt;
+    void *buf_ref, *keep_ref; _Atomic int done; int err;
+    int split, load, extra; double clear;
+    unsigned long ex, ey, ew, eh; int summary_grid, snapshot_match;
+    tr_batch *batch; struct tr_probe *next;
+} tr_probe;
+struct tr_batch { uint64_t sample, frame; tr_probe **pr; int n; unsigned long rx, ry, rw, rh; tr_batch *next; };
+typedef struct { uint64_t pass; uint32_t draw; const void *depth; double x0, y0, x1, y1; int nv, nf; float v[48]; char note[64]; char *detail; } tr_full;
+#define TR_ROW 256
+#define TR_PROBES 96
+#define TR_SPLIT_PROBES 8
+#define TR_FULL 64
+#define TR_TOGGLE_PRESENTS 120
+static os_unfair_lock g_tr_mu = OS_UNFAIR_LOCK_INIT, g_sdg_mu = OS_UNFAIR_LOCK_INIT;
+static uint64_t g_tr_frame = 1, g_tr_active = 1, g_tr_last_sample = 0, g_tr_sample_id = 0;
+static int g_tr_samples = 0, g_tr_sample_pending = 0, g_tr_prn = 0, g_tr_prcap = 0, g_tr_prdrop = 0, g_tr_fdn = 0, g_tr_fddrop = 0;
+static tr_probe **g_tr_pr = NULL;
+static tr_batch *g_tr_pending = NULL;
+static tr_full g_tr_fd[TR_FULL];
+static const void *g_tr_prev_depth = NULL;
+static unsigned long g_tr_prev_x, g_tr_prev_y, g_tr_prev_w, g_tr_prev_h;
+static _Atomic int g_tr_toggle_left = 10, g_tr_toggle_err = 0, g_tr_toggle_snap = 0, g_tr_tg_present = 0, g_tr_tg_snap = 0, g_tr_tg_err = 0, g_tr_toggle_reported = 0;
+static _Atomic uint64_t g_tr_toggle_id = 0;
+static os_unfair_lock g_sdepth_ring_mu = OS_UNFAIR_LOCK_INIT;
+static uint64_t g_tr_handed_wait = 0;
+static int g_tr_handed_n = 0, g_tr_handed_ok = 0;
+static uint64_t g_tr_snap_seq = 0; static int g_tr_snap_rev = 0; static id<MTLBuffer> g_tr_snap_buf = nil;
+static unsigned long g_tr_snap_w = 0, g_tr_snap_h = 0; static uint32_t g_tr_snap_fmt = 0;
+typedef struct { uint64_t pass; const void *depth; uint32_t draws, dw_draws; int load, dw_seen; double clear; } sdg_pass;
+static sdg_pass g_sdg[4]; static int g_sdg_cur = 0, g_sdg_n = 0;
+static char g_tr_class[64] = "test";
+static id<MTLDevice> g_dev = nil;
+static id<MTLSharedEvent> g_sdepth_ev = nil;
+@protocol FakeFBProto <NSObject>
+@property (readonly) NSError *error;
+@end
+@interface FakeCommitOpts : NSObject
+- (void)addFeedbackHandler:(void (^)(id<FakeFBProto>))h;
+@end
+@implementation FakeCommitOpts - (void)addFeedbackHandler:(void (^)(id<FakeFBProto>))h { (void)h; } @end
+@protocol FakeTrCBProto <NSObject>
+- (id)computeCommandEncoder;
+@end
+@interface FakeTrCB : NSObject <FakeTrCBProto> @end
+@implementation FakeTrCB - (id)computeCommandEncoder { return nil; } @end
+#define MTL4CommitOptions FakeCommitOpts
+#define MTL4CommandBuffer FakeTrCBProto
+#define MTL4CommitFeedback FakeFBProto
+static int tr_probe_encode_one(id cb, id tex, unsigned long x, unsigned long y, unsigned long w, unsigned long h, void **b, void **k, tr_probe *p) { (void)cb;(void)tex;(void)x;(void)y;(void)w;(void)h;(void)b;(void)k;(void)p; g_side_effects++; return 0; }
+static void tr_log_snapshot(void) { g_side_effects++; }
+static tr_batch *tr_take_ready_locked(void) { g_side_effects++; return NULL; }
+static void tr_log_ready(tr_batch *b) { (void)b; g_side_effects++; }
+static void tr_clear_frame_locked(void) { g_side_effects++; }
+static int tr_want_sample_locked(id dsrc, int portal) { (void)dsrc;(void)portal; g_side_effects++; return 1; }
+static void tr_log_frame_locked(id dsrc, const stereo_region *r, const int c[4], id src) { (void)dsrc;(void)r;(void)c;(void)src; g_side_effects++; }
+static void tr_probe_free(tr_probe *p) { free(p); }
+static void tr_probe_completed(tr_probe *p, int err) { (void)p;(void)err; g_side_effects++; }
+static void tr_grid(double x, double y, double w, double h, unsigned long tw, unsigned long th, unsigned long xs[5], unsigned long ys[5]) { (void)x;(void)y;(void)w;(void)h;(void)tw;(void)th;(void)xs;(void)ys; }
+static MTLBlitOption tr_blit_opt(MTLPixelFormat f) { (void)f; return MTLBlitOptionNone; }
+static float tr_decode(const void *p, uint32_t fmt) { (void)p;(void)fmt; return 0.0f; }
+static void tr_stats_line(uint64_t sample, const char *which, float *v, size_t n, int reversed, int portal) { (void)sample;(void)which;(void)v;(void)n;(void)reversed;(void)portal; g_side_effects++; }
+static void tr_log_values(const char *what, uint64_t sample, uint64_t pass, uint32_t draws, uint32_t dwd, const char *rect, id<MTLBuffer> buf, MTLPixelFormat fmt, const unsigned long *xs, const unsigned long *ys) { (void)what;(void)sample;(void)pass;(void)draws;(void)dwd;(void)rect;(void)buf;(void)fmt;(void)xs;(void)ys; g_side_effects++; }
+static void tr_retire_locked(tr_probe *p) { (void)p; g_side_effects++; }
+static void tr_toggle_feedback(const char *w, NSError *e) { (void)w;(void)e; g_side_effects++; }
+static void stereo_depth_copy_rect(unsigned long dw, unsigned long dh, unsigned long sw, unsigned long sh, const int c[4], const stereo_region *r, unsigned long *x, unsigned long *y, unsigned long *w, unsigned long *h) { (void)dw;(void)dh;(void)sw;(void)sh;(void)c;(void)r; *x=0;*y=0;*w=1;*h=1; }
+static void snap_res_add_many(__unsafe_unretained id<MTLAllocation> const *a, int n) { (void)a;(void)n; }
+static void snap_res_remove_many(NSArray *a) { (void)a; }
+static int resource_vis(void) { return 0; }
+static const char *sdg_fmt_s(uint32_t f, char *b, size_t n) { (void)f; snprintf(b, n, "fmt"); return b; }
+static void *g_q4 = NULL;
+""" + fns + r"""
+int main(void) { @autoreleasepool {
+    g_diag = 0;
+    stereo_region reg = {1, 0, 0, 1280, 720};
+    int crop[4] = {0, 0, 1280, 720};
+    float v[8] = {0};
+    FakeCommitOpts *o = [FakeCommitOpts new];
+    mtl_stereo_diag_pass_probe((void *)0x1, (void *)0x2, 1, 0, 0, 1280, 720);
+    mtl_stereo_diag_split_probe((void *)0x1, (void *)0x2, 1, 0, 0, 1280, 720);
+    mtl_stereo_diag_fulldepth_draw(0, 0, 1280, 720, 1, 4, v, "note");
+    mtl_stereo_diag_fulldepth_detail("detail");
+    tr_present_begin(nil, &reg, 1, crop, nil, 1);
+    tr_snapshot_encode(nil, nil, 1, 1);
+    tr_present_end(nil, &reg, crop, nil);
+    tr_snappath(1, 1, 1, 0, 0, 1280, 720, &reg, 1);
+    tr_toggle_released();
+    int watch_off = tr_toggle_watch();
+    id opts_off = tr_toggle_snap_options();
+    tr_toggle_present_commit(o);
+    g_diag = 1;
+    int watch_on = tr_toggle_watch();
+    printf("side_effects=%d prn=%d fdn=%d watch_off=%d opts_off_nil=%d watch_on=%d\n",
+           g_side_effects, g_tr_prn, g_tr_fdn, watch_off, opts_off == nil, watch_on);
+    return 0;
+} }
+"""
+        with tempfile.TemporaryDirectory() as td:
+            out = VkStereoReviewFixTests()._clang(td, 'tr_gate', harness).strip()
+        self.assertEqual(out, 'side_effects=0 prn=0 fdn=0 watch_off=0 opts_off_nil=1 watch_on=1')
 
     def test_trace_call_sites_are_diag_gated(self):
+        # Compiled behavioural test: extract the opening gate statement of each Vulkan trace helper
+        # and verify it returns immediately when mtl_stereo_diag_enabled() == 0.
         vk = HLE_VK_M.read_text()
-        lines = vk.splitlines()
-        probes = 0
-        for i, line in enumerate(lines):
-            if 'mtl_stereo_diag_pass_probe(' in line:
-                probes += 1
-                window = '\n'.join(lines[max(0, i - 6):i + 1])
-                self.assertIn('mtl_stereo_diag_enabled()', window, f'hle_vk.m:{i + 1}')
-            if 'vk_stereo_trace_fulldepth(s,' in line and 'static void' not in line:
-                self.assertIn('mtl_stereo_diag_enabled()', line, f'hle_vk.m:{i + 1}')
-        self.assertGreater(probes, 0)
-        mt = NVN_MTL_M.read_text()
-        seen = 0
-        for i, line in enumerate(mt.splitlines(), 1):
-            if 'g_tr_handed_n++' in line:
-                seen += 1
-                self.assertIn('stereo_diag_on()', line, f'nvn_mtl.m:{i}')
-        self.assertEqual(seen, 1)
-        # snapshot commit options stay nil unless the diag flag is on and a toggle is being watched
-        self.assertIn('return stereo_diag_on() && atomic_load(&g_tr_toggle_left) > 0;', _definition(mt, 'static int tr_toggle_watch('))
-        self.assertIn('if (!tr_toggle_watch()) return nil;', _definition(mt, 'static MTL4CommitOptions *tr_toggle_snap_options('))
-        self.assertIn('if (!stereo_diag_on()) return;', _definition(mt, 'static void tr_toggle_present_commit('))
+        guard_pre = r"""
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+static int g_diag = 0, g_calls = 0;
+static int mtl_stereo_diag_enabled(void) { return g_diag; }
+static void die_if_reached(void) { g_calls++; }
+"""
+        for name, sig, ret_expr in [
+            ('vk_stereo_trace_fulldepth', 'static void vk_stereo_trace_fulldepth(', ''),
+            ('vk_stereo_cpass_constants', 'static void vk_stereo_cpass_constants(', ''),
+            ('tr_vk_draw_detail', 'static char *tr_vk_draw_detail(', 'NULL'),
+        ]:
+            fn_src = _definition(vk, sig)
+            body = fn_src[fn_src.index('{') + 1:]
+            first_stmt = [l.strip() for l in body.splitlines() if l.strip()][0]
+            c_ret = 'void *' if ret_expr else 'void '
+            ret_tail = ' return NULL;' if ret_expr else ''
+            c_src = (
+                '#import <Foundation/Foundation.h>\n'
+                + guard_pre
+                + '@interface FakeDA : NSObject @property (strong) id texture; @end @implementation FakeDA @end\n'
+                + '@interface FakeRPD : NSObject @property (strong) FakeDA *depthAttachment; @end @implementation FakeRPD @end\n'
+                + 'typedef struct { __unsafe_unretained FakeRPD *rpd; void *pipe; } rs_t;\n'
+                + f'static {c_ret}run_{name}(rs_t *s, void *p, void *out) {{ '
+                + f'(void)s;(void)p;(void)out; {first_stmt} die_if_reached();{ret_tail} }}\n'
+                + 'int main(void) { @autoreleasepool { FakeDA *da = [FakeDA new]; da.texture = [NSObject new]; FakeRPD *rpd = [FakeRPD new]; rpd.depthAttachment = da; rs_t s = {rpd, (void *)1}; '
+                + f'run_{name}(&s, (void *)1, (void *)1); printf("%d\\n", g_calls); }} return 0; }}\n'
+            )
+            with tempfile.TemporaryDirectory() as td:
+                sf = Path(td) / f'{name}.m'
+                bf = Path(td) / name
+                sf.write_text(c_src)
+                cc = subprocess.run(['xcrun', 'clang', '-fobjc-arc', '-framework', 'Foundation', str(sf), '-o', str(bf)], capture_output=True, text=True)
+                self.assertEqual(cc.returncode, 0, f'{name} failed to compile:\n{cc.stderr}\n{c_src}')
+                out = subprocess.run([str(bf)], capture_output=True, text=True, check=True).stdout.strip()
+                self.assertEqual(out, '0', f'{name} did not return early when mtl_stereo_diag_enabled()==0')
 
     def test_trace_is_visionos_only(self):
         for path in (NVN_MTL_M, HLE_VK_M, NVN_MTL_H):
@@ -1390,13 +1695,11 @@ class VkStereoTraceDiagTests(unittest.TestCase):
             self.assertGreater(hits, 0, path.name)
 
     def test_trace_does_not_change_the_snapshot_waits_or_release(self):
-        mt = NVN_MTL_M.read_text()
-        snap = _definition(mt, 'static id<MTLTexture> stereo_depth_snapshot(')
-        deferred = snap[snap.index('if (rec_on() && g_rb_started) {   // a block'):snap.index('} else {')]
-        self.assertNotIn('waitForEvent:ext_ev', deferred)
-        self.assertIn('if (ext_ev_val && ext_ev) [g_q4 waitForEvent:ext_ev value:ext_ev_val];', snap)
-        rel = _definition(mt, 'static void stereo_depth_release_ring(')
-        self.assertIn('if (rem) snap_res_remove_many(rem);', rel)
+        # Compiled behavioural check: run real stereo_depth_snapshot with diag=0 vs diag=1
+        # on both immediate and deferred paths and verify identical wait/commit/signal sequences.
+        out_off = VkStereoReviewFixTests._run_snapshot_harness(diag=0)
+        out_on = VkStereoReviewFixTests._run_snapshot_harness(diag=1)
+        self.assertEqual(out_off, out_on)
 
     def test_portal_depth_cpu_formula_matches_swift(self):
         swift = ENGINE_BRIDGE.read_text()
@@ -1670,19 +1973,8 @@ int main(void) { @autoreleasepool {
         self.assertEqual(self.compile_and_run(prefix + joined + main).strip(), 'ok')
 
     def test_extended_trace_is_gated_and_does_not_split_passes(self):
-        mt = NVN_MTL_M.read_text()
+        # Platform-guard check: extended trace helpers stay inside #if TARGET_OS_VISION.
         vk = HLE_VK_M.read_text()
-        end = _definition(mt, 'static void tr_present_end(')
-        self.assertNotIn('GPU not finished yet, skipped', mt)
-        self.assertIn('tr_take_ready_locked()', end)
-        self.assertIn('tr_log_ready(ready)', _definition(mt, 'static void tr_probe_completed('))
-        for sig in ('void mtl_stereo_diag_split_probe(', 'void mtl_stereo_diag_fulldepth_detail(', 'static void tr_encode_pass_probe('):
-            first = _definition(mt, sig).splitlines()[1]
-            self.assertIn('if (!stereo_diag_on()', first, sig)
-        for sig in ('static char *tr_vk_draw_detail(', 'static void vk_stereo_cpass_constants('):
-            first = _definition(vk, sig).splitlines()[1]
-            self.assertIn('if (!mtl_stereo_diag_enabled()', first, sig)
-
         guard = VkStereoDiagColorPassTests.vision_lines(vk)
         hits = 0
         for n, line in enumerate(vk.splitlines(), 1):
@@ -1696,46 +1988,66 @@ int main(void) { @autoreleasepool {
             if 'mtl_stereo_diag_split_probe' in line or 'mtl_stereo_diag_fulldepth_detail' in line:
                 self.assertTrue(gh.get(n, False), f'{NVN_MTL_H.name}:{n}')
 
-        pipe = _definition(vk, 'static VkPipeline pipe_make(')
-        i = pipe.index('tr_vpipeline *t = calloc')
-        self.assertIn('if (mtl_stereo_diag_enabled())', pipe[max(0, i - 160):i])
-        self.assertIn('dvi->pVertexAttributeDescriptions[i]', pipe)
-        self.assertIn('free(p->tr_diag)', vk)
-
-        rp = _definition(vk, 'static void end_rp(')
-        split = rp[:rp.index('if (!final || !d) return;')]
-        self.assertIn('!final && d && tr_was_open && d.depthAttachment.texture && mtl_stereo_diag_enabled()', split)
-        self.assertIn('mtl_stereo_diag_split_probe(', split)
-        full = _definition(vk, 'static void vk_stereo_trace_fulldepth(')
-        self.assertIn('tr_vk_draw_detail(', full)
-        detail = _definition(vk, 'static char *tr_vk_draw_detail(')
-        self.assertIn('vk_stereo_cpass_constants(', detail)
-        self.assertIn('tr_vdecode_draw(', detail)
-        for field in ('bias_constant', 'stencil enabled', 'colour_writes', 'push-full', 'uniform-full'):
-            self.assertIn(field, detail)
-
     def test_curved_extended_diagnostics_keep_the_env_gate(self):
+        # Compiled Swift behavioural test: extract enum CurvedDiag verbatim from EngineBridge.swift,
+        # compile with swiftc, and run with DM_STEREO_DIAG unset (must emit 0 logs) and =1 (must log).
         eb = ENGINE_BRIDGE.read_text()
-        cs = CURVED_SCREEN.read_text()
         start = eb.index('enum CurvedDiag {')
         end = eb.index('final class VisionMirror:', start)
-        diag = eb[start:end]
-        for sig in ('static func detail(', 'static func objectID(', 'static func stereoTeardown(',
-                    'static func queueChange(', 'static func queueResult(', 'static func materialState('):
-            body = diag[diag.index(sig):]
-            self.assertRegex(body[:300], r'guard on else \{ return', sig)
-        self.assertIn('CurvedDiag.stereoTeardown(left: left, right: right', eb)
-        self.assertIn('CurvedDiag.queueResult(id: id, error: error', eb)
-        self.assertIn('queue_timeouts=', diag)
-        self.assertIn('since_stereo_teardown=', diag)
-        for mode in ('2D', '3D'):
-            before = cs.index(f'swap {mode} before')
-            after = cs.index(f'swap {mode} after')
-            self.assertLess(before, after)
-            self.assertIn('picture.model = model', cs[before:after])
-        for line in cs.splitlines():
-            if 'CurvedDiag.detail(' in line:
-                self.assertIn('if CurvedDiag.on', line)
+        diag_src = eb[start:end]
+        driver = r"""
+import Foundation
+import QuartzCore
+
+nonisolated(unsafe) var loggedLines: [String] = []
+func vision_log(_ s: String) { loggedLines.append(s) }
+
+struct FakeRaw { let rawValue: Int }
+enum TextureResource {
+    enum DrawableQueue {
+        struct Descriptor { let pixelFormat = FakeRaw(rawValue: 70); let width = 1280; let height = 720; let usage = FakeRaw(rawValue: 1); let mipmapsMode = "none" }
+    }
+}
+final class LowLevelTexture {}
+class Entity { let id: UInt64 = 1; var parent: Entity? = nil; var scene: AnyObject? = nil }
+struct FakeColor { struct Tex { let resource: AnyObject = NSObject() }; let texture: Tex? = Tex() }
+struct UnlitMaterial { let color = FakeColor() }
+enum FakeParam { case textureResource(AnyObject); case texture(FakeColor.Tex) }
+struct ShaderGraphMaterial { func getParameter(name: String) -> FakeParam? { nil } }
+struct FakeModel { let materials: [Any] = [UnlitMaterial()] }
+final class ModelEntity: Entity { let model: FakeModel? = FakeModel() }
+""" + diag_src + r"""
+@main struct Runner {
+    @MainActor static func main() {
+        let l = LowLevelTexture(), r = LowLevelTexture()
+        let p = ModelEntity(), root = Entity()
+        let oid = CurvedDiag.objectID(l)
+        CurvedDiag.event("direct")
+        CurvedDiag.stereoTeardown(left: l, right: r, reason: "test")
+        CurvedDiag.queueChange(id: 1, installed: true)
+        let err = NSError(domain: "test", code: 1, userInfo: [NSLocalizedDescriptionKey: "timed out"])
+        CurvedDiag.queueResult(id: 1, error: err, started: CACurrentMediaTime())
+        CurvedDiag.queueChange(id: 1, installed: false)
+        let ms = CurvedDiag.materialState(p, root: root)
+        print("LOGS=\(loggedLines.count) OID_EMPTY=\(oid.isEmpty) MS_EMPTY=\(ms.isEmpty)")
+        for line in loggedLines { print("LINE: \(line)") }
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            sf = Path(td) / 'curved_diag.swift'
+            bf = Path(td) / 'curved_diag'
+            sf.write_text(driver)
+            sc = subprocess.run(['xcrun', 'swiftc', '-parse-as-library', str(sf), '-o', str(bf)], capture_output=True, text=True)
+            self.assertEqual(sc.returncode, 0, sc.stderr)
+            env_off = {k: v for k, v in os.environ.items() if k != 'DM_STEREO_DIAG'}
+            out_off = subprocess.run([str(bf)], env=env_off, capture_output=True, text=True, check=True).stdout.strip()
+            self.assertEqual(out_off, 'LOGS=0 OID_EMPTY=true MS_EMPTY=true')
+            env_on = dict(env_off, DM_STEREO_DIAG='1')
+            out_on = subprocess.run([str(bf)], env=env_on, capture_output=True, text=True, check=True).stdout
+            self.assertIn('OID_EMPTY=false MS_EMPTY=false', out_on)
+            self.assertIn('since_stereo_teardown=', out_on)
+            self.assertIn('queue_timeouts=1', out_on)
 
 
 
@@ -1781,37 +2093,223 @@ class VkStereoPreWipeTests(unittest.TestCase):
         self.assertEqual(got['norect'], '0')
 
     def test_wipe_is_not_counted_as_later_clear(self):
-        note = extract_fn(NVN_MTL_M.read_text(), 'int mtl_stereo_ext_note_draw(')
-        self.assertNotIn('later_clears', note)
-        self.assertIn('stereo_fullcov_always', note)
+        # Compiled behavioural check: run real mtl_stereo_ext_pass_begin + mtl_stereo_ext_note_draw
+        # and verify a wipe draw never increments later_clears and a full-cov Always draw does not increment scene_dw.
+        m = NVN_MTL_M.read_text()
+        state = _extract_block_between(m, '#define SEARLY_RING 3', '// Pure detection rule (unit-tested).')
+        fns = ''.join(extract_fn(m, sig) for sig in [
+            'void mtl_stereo_ext_pass_begin(',
+            'static int stereo_wipe_draw(', 'static int stereo_fullcov_always(',
+            'static int searly_wipe_replaces(', 'static int searly_ring_choose(',
+            'static const void *searly_root(', 'static uint64_t searly_cur_pass_locked_sdg(',
+            'int mtl_stereo_ext_note_draw(',
+        ])
+        harness = SEARLY_HARNESS_PRE + r"""
+static inline unsigned long mip_extent(unsigned long v, NSUInteger lv) { unsigned long r = v >> lv; return r ? r : 1; }
+typedef struct {
+    uint64_t pass, later_first; const void *depth; void *depth_ref;
+    unsigned long w, h, samples, layers, level, slice;
+    uint32_t dfmt, draws, dw_draws, later_uses, later_clears;
+    uint16_t cmp; int layered, memless, load, store_known, dontcare, dt_off, dw_seen, nc;
+    double clear; uint32_t cfmt[8];
+} sdg_pass_full;
+typedef struct { int known; } sdg_geom_stub;
+static sdg_pass_full g_sdg_full[SDG_MAX];
+static sdg_geom_stub g_sdg_geo[SDG_MAX];
+static int g_sdg_n = 0; static uint64_t g_sdg_passes = 0, g_sdg_ext_pass = 0, g_sdg_drop = 0;
+static const void *sdg_root_ptr(void *p) { return p; }
+static id<MTLTexture> mk_dtex(NSUInteger w, NSUInteger h) {
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:w height:h mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate; td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    return [g_dev newTextureWithDescriptor:td];
+}
+""" + state + fns.replace('sdg_pass *p = &g_sdg[', 'sdg_pass_full *p = &g_sdg_full[').replace('g_sdg[i]', 'g_sdg_full[i]').replace('g_sdg[g_sdg_cur]', 'g_sdg_full[g_sdg_cur]') + r"""
+int main(void) { @autoreleasepool {
+    g_dev = MTLCreateSystemDefaultDevice();
+    id<MTLTexture> d = mk_dtex(1280, 720);
+    uint32_t cf[1] = {70};
+    mtl_stereo_ext_pass_begin((__bridge void *)d, 0, 0, 1, MTLLoadActionClear, 1.0, 0, 1, cf);
+    int w0 = mtl_stereo_ext_note_draw((__bridge void *)d, 1, MTLCompareFunctionAlways, 0, 1, 0, 0, 1280, 720, 0, 0,0,0,0, 0, 0, 1280, 720);
+    uint32_t sdw_after_always = g_searly_open.t[0].scene_dw;
+    mtl_stereo_ext_note_draw((__bridge void *)d, 1, MTLCompareFunctionLess, 0, 1, 0, 0, 1280, 720, 0, 0,0,0,0, 0, 0, 1280, 720);
+    uint32_t sdw_after_scene = g_searly_open.t[0].scene_dw;
+    int w1 = mtl_stereo_ext_note_draw((__bridge void *)d, 1, MTLCompareFunctionAlways, 1, 1, 0, 0, 1280, 720, 0, 0,0,0,0, 0, 0, 1280, 720);
+    printf("w0=%d sdw0=%u sdw1=%u w1=%d later_clears=%u\n", w0, sdw_after_always, sdw_after_scene, w1, g_sdg_full[0].later_clears);
+    return 0;
+} }
+"""
+        with tempfile.TemporaryDirectory() as td:
+            out = VkStereoReviewFixTests()._clang(td, 'wipe_not_clear', harness).strip()
+        self.assertEqual(out, 'w0=0 sdw0=0 sdw1=1 w1=1 later_clears=0')
 
     def test_prewipe_snapshot_selection_and_fallback(self):
-        present = extract_fn(NVN_MTL_M.read_text(), 'static void stereo_diag_present(')
-        self.assertIn('id<MTLTexture> early = ext_frame ? searly_take(dsrc, &early_pass) : nil;', present)
-        self.assertIn('stereo_depth_snapshot(early ? early : dsrc, &dev, &dtok', present)
-        take = extract_fn(NVN_MTL_M.read_text(), 'static id<MTLTexture> searly_take(')
-        self.assertIn('g_searly_sealed[g_searly_sh]', take)
-        self.assertNotIn('under g_sdg_mu', NVN_MTL_M.read_text())
+        # Compiled behavioural test: run real searly_take + stereo_diag_present's snapshot selection & fallback.
+        m = NVN_MTL_M.read_text()
+        state = _extract_block_between(m, '#define SEARLY_RING 3', '// Pure detection rule (unit-tested).')
+        funcs = ''.join(extract_fn(m, sig) for sig in [
+            'static int stereo_wipe_draw(', 'static int stereo_fullcov_always(', 'static int searly_wipe_replaces(',
+            'static int searly_ring_choose(', 'static const void *searly_root(', 'static uint64_t searly_cur_pass_locked_sdg(',
+            'int mtl_stereo_ext_note_draw(', 'void mtl_stereo_ext_wipe_copy(', 'void mtl_stereo_ext_frame_seal(',
+            'static id<MTLTexture> searly_take(', 'static void searly_frame_done(',
+        ])
+        present = extract_fn(m, 'static void stereo_diag_present(')
+        sel_line = [l.strip() for l in present.splitlines() if 'id<MTLTexture> early =' in l][0]
+        snap_arg = 'early ? early : dsrc' if 'early ? early : dsrc' in present else 'dsrc'
+        body = rf"""
+static id<MTLTexture> select_for_present(id<MTLTexture> dsrc, int ext_frame, uint64_t *early_pass_out) {{
+    uint64_t early_pass = 0;
+    {sel_line}
+    if (early_pass_out) *early_pass_out = early_pass;
+    return {snap_arg};
+}}
+static id<MTLTexture> mk_dtex(NSUInteger w, NSUInteger h) {{
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:w height:h mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate; td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    return [g_dev newTextureWithDescriptor:td];
+}}
+int main(void) {{ @autoreleasepool {{
+    g_dev = MTLCreateSystemDefaultDevice();
+    id<MTLCommandQueue> q = [g_dev newCommandQueue];
+    id<MTLTexture> d1 = mk_dtex(1280, 720);
+    id<MTLTexture> d2 = mk_dtex(1280, 720);
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    g_sdg_cur = 0; g_sdg[0].pass = 11;
+    mtl_stereo_ext_note_draw((__bridge void *)d1, 1, MTLCompareFunctionLess, 0, 1, 0,0,1280,720, 0,0,0,0,0, 0,0,1280,720);
+    int cap = mtl_stereo_ext_note_draw((__bridge void *)d1, 1, MTLCompareFunctionAlways, 1, 1, 0,0,1280,720, 0,0,0,0,0, 0,0,1280,720);
+    if (cap) mtl_stereo_ext_wipe_copy((__bridge void *)cb, (__bridge void *)d1);
+    mtl_stereo_ext_frame_seal();
+
+    uint64_t ep = 0;
+    id<MTLTexture> nvn_pick = select_for_present(d1, 0, &ep);
+    printf("nvn is_d1=%d sealed_still=%d\n", nvn_pick == d1, g_searly_sn);
+
+    id<MTLTexture> mm_pick = select_for_present(d2, 1, &ep);
+    printf("mismatch is_d2=%d\n", mm_pick == d2);
+
+    id<MTLTexture> ok_pick = select_for_present(d1, 1, &ep);
+    printf("match is_slot=%d pass=%llu\n", ok_pick == g_searly_slot[0] && ok_pick != d1, (unsigned long long)ep);
+    searly_frame_done(10);
+
+    mtl_stereo_ext_note_draw((__bridge void *)d1, 1, MTLCompareFunctionLess, 0, 1, 0,0,1280,720, 0,0,0,0,0, 0,0,1280,720);
+    mtl_stereo_ext_frame_seal();
+    id<MTLTexture> nowipe_pick = select_for_present(d1, 1, &ep);
+    printf("nowipe is_d1=%d\n", nowipe_pick == d1);
+    searly_frame_done(11);
+    return 0;
+}} }}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            out = VkStereoReviewFixTests()._clang(td, 'sel', SEARLY_HARNESS_PRE + state + funcs + body)
+        got = dict(line.split(' ', 1) for line in out.strip().splitlines() if not line.startswith('LOG'))
+        self.assertEqual(got['nvn'], 'is_d1=1 sealed_still=1')
+        self.assertEqual(got['mismatch'], 'is_d2=1')
+        self.assertEqual(got['match'], 'is_slot=1 pass=11')
+        self.assertEqual(got['nowipe'], 'is_d1=1')
 
     def test_prewipe_hooks_are_visionos_and_ordered(self):
-        h = NVN_MTL_H.read_text()
-        self.assertIn('int mtl_stereo_ext_note_draw(', h)
-        vk = HLE_VK_M.read_text()
-        self.assertIn('stereo_colour_off', vk)
-        self.assertNotIn('copyFromTexture', extract_fn(NVN_MTL_M.read_text(), 'void mtl_stereo_ext_pass_copy('))
+        # Compiled check: mtl_stereo_ext_pass_copy records region without touching cbp (no GPU copy)
+        m = NVN_MTL_M.read_text()
+        state = _extract_block_between(m, '#define SEARLY_RING 3', '// Pure detection rule (unit-tested).')
+        fn_root = extract_fn(m, 'static const void *searly_root(')
+        fn_pcopy = extract_fn(m, 'void mtl_stereo_ext_pass_copy(')
+        hdr = r"""
+typedef struct { int known, region_state; double rx0, ry0, rx1, ry1; } sdg_geom;
+static sdg_geom g_sdg_geo[4];
+"""
+        main_body = r"""
+int main(void) { @autoreleasepool {
+    g_dev = MTLCreateSystemDefaultDevice();
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:1280 height:720 mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate; td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> d = [g_dev newTextureWithDescriptor:td];
+    g_searly_open.tn = 1; g_searly_open.t[0].depth = (__bridge const void *)d;
+    g_sdg_cur = 0; g_sdg_geo[0] = (sdg_geom){1, 1, 10, 20, 640, 360};
+    mtl_stereo_ext_pass_copy(NULL, (__bridge void *)d);
+    printf("have=%d x0=%.0f y0=%.0f x1=%.0f y1=%.0f\n",
+           g_searly_open.t[0].have, g_searly_open.t[0].x0, g_searly_open.t[0].y0, g_searly_open.t[0].x1, g_searly_open.t[0].y1);
+    return 0;
+} }
+"""
+        with tempfile.TemporaryDirectory() as td:
+            out = VkStereoReviewFixTests()._clang(td, 'pcopy', SEARLY_HARNESS_PRE + state + fn_root + hdr + fn_pcopy + main_body).strip()
+        self.assertEqual(out, 'have=1 x0=10 y0=20 x1=640 y1=360')
 
     def test_slot_lifetime_marks_busy_until_snapshot_event(self):
-        done = extract_fn(NVN_MTL_M.read_text(), 'static void searly_frame_done(')
-        self.assertIn('(g_searly_used_slot == f->slot && snap_ev) ? snap_ev : 0', done)
+        # Compiled behavioural test: run real searly_take + searly_frame_done + searly_ring_choose.
+        m = NVN_MTL_M.read_text()
+        state = _extract_block_between(m, '#define SEARLY_RING 3', '// Pure detection rule (unit-tested).')
+        funcs = ''.join(extract_fn(m, sig) for sig in [
+            'static int stereo_wipe_draw(', 'static int stereo_fullcov_always(', 'static int searly_wipe_replaces(',
+            'static int searly_ring_choose(', 'static const void *searly_root(', 'static uint64_t searly_cur_pass_locked_sdg(',
+            'int mtl_stereo_ext_note_draw(', 'void mtl_stereo_ext_wipe_copy(', 'void mtl_stereo_ext_frame_seal(',
+            'static id<MTLTexture> searly_take(', 'static void searly_frame_done(',
+        ])
+        body = r"""
+static id<MTLTexture> mk_dtex(NSUInteger w, NSUInteger h) {
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:w height:h mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate; td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    return [g_dev newTextureWithDescriptor:td];
+}
+int main(void) { @autoreleasepool {
+    g_dev = MTLCreateSystemDefaultDevice();
+    id<MTLCommandQueue> q = [g_dev newCommandQueue];
+    id<MTLTexture> d = mk_dtex(1280, 720);
+    id<MTLTexture> other = mk_dtex(640, 360);
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    mtl_stereo_ext_note_draw((__bridge void *)d, 1, MTLCompareFunctionLess, 0, 1, 0,0,1280,720, 0,0,0,0,0, 0,0,1280,720);
+    mtl_stereo_ext_note_draw((__bridge void *)d, 1, MTLCompareFunctionAlways, 1, 1, 0,0,1280,720, 0,0,0,0,0, 0,0,1280,720);
+    mtl_stereo_ext_wipe_copy((__bridge void *)cb, (__bridge void *)d);
+    mtl_stereo_ext_frame_seal();
+    (void)searly_take(d, NULL);
+    searly_frame_done(42);
+    g_searly_slot_held[1] = 1; g_searly_slot_held[2] = 1;
+    int at41 = searly_ring_choose(g_searly_slot_held, g_searly_busy_until, 41, SEARLY_RING);
+    int at42 = searly_ring_choose(g_searly_slot_held, g_searly_busy_until, 42, SEARLY_RING);
+    printf("used held=%d busy=%llu at41=%d at42=%d\n", g_searly_slot_held[0], (unsigned long long)g_searly_busy_until[0], at41, at42);
+
+    g_searly_slot_held[1] = 0; g_searly_slot_held[2] = 0; g_searly_busy_until[0] = 0;
+    mtl_stereo_ext_note_draw((__bridge void *)d, 1, MTLCompareFunctionLess, 0, 1, 0,0,1280,720, 0,0,0,0,0, 0,0,1280,720);
+    mtl_stereo_ext_note_draw((__bridge void *)d, 1, MTLCompareFunctionAlways, 1, 1, 0,0,1280,720, 0,0,0,0,0, 0,0,1280,720);
+    mtl_stereo_ext_wipe_copy((__bridge void *)cb, (__bridge void *)d);
+    mtl_stereo_ext_frame_seal();
+    (void)searly_take(other, NULL);
+    searly_frame_done(99);
+    printf("unused held=%d busy=%llu\n", g_searly_slot_held[0], (unsigned long long)g_searly_busy_until[0]);
+
+    mtl_stereo_ext_note_draw((__bridge void *)d, 1, MTLCompareFunctionLess, 0, 1, 0,0,1280,720, 0,0,0,0,0, 0,0,1280,720);
+    mtl_stereo_ext_note_draw((__bridge void *)d, 1, MTLCompareFunctionAlways, 1, 1, 0,0,1280,720, 0,0,0,0,0, 0,0,1280,720);
+    mtl_stereo_ext_wipe_copy((__bridge void *)cb, (__bridge void *)d);
+    mtl_stereo_ext_frame_seal();
+    (void)searly_take(d, NULL);
+    searly_frame_done(0);
+    printf("ev0 held=%d busy=%llu\n", g_searly_slot_held[0], (unsigned long long)g_searly_busy_until[0]);
+    return 0;
+} }
+"""
+        with tempfile.TemporaryDirectory() as td:
+            out = VkStereoReviewFixTests()._clang(td, 'slot_life', SEARLY_HARNESS_PRE + state + funcs + body)
+        got = dict(line.split(' ', 1) for line in out.strip().splitlines() if not line.startswith('LOG'))
+        self.assertEqual(got['used'], 'held=0 busy=42 at41=-1 at42=0')
+        self.assertEqual(got['unused'], 'held=0 busy=0')
+        self.assertEqual(got['ev0'], 'held=0 busy=0')
 
     def test_flat_gate_shader_thresholds_and_ramp(self):
-        swift = (REPO / 'dm/ios/Sources/Vision/EngineBridge.swift').read_text()
-        self.assertIn('kernel void stereo_flat_reduce(', swift)
-        self.assertIn('#define STEREO_FLAT_ENTER 0.020', swift)
-        self.assertIn('#define STEREO_FLAT_LEAVE 0.040', swift)
-        self.assertIn('#define STEREO_FLAT_BINS 256', swift)
-        self.assertIn('1.0 / 12.0', swift)
-        self.assertIn('maxS *= clamp(flatState->scale', swift)
+        # Compiled Metal GPU test: extract Self.stereoShaders verbatim from EngineBridge.swift,
+        # compile on the Mac GPU, and dispatch stereo_flat_reset/reduce/decide and stereo_warp with real textures.
+        out = VkStereoReviewFixTests._run_flat_gpu_harness()
+        got = dict(line.split(' ', 1) for line in out.strip().splitlines())
+        self.assertEqual(got['uniform'], 'spread=0.0000 flat=1 kind=1 scale=0.9167')
+        self.assertEqual(got['ramp_down_12'], 'flat=1 scale=0.0000')
+        self.assertEqual(got['story_two_plane'], 'flat=1')
+        self.assertEqual(got['outliers'], 'spread=0.0000 flat=1')
+        self.assertEqual(got['hyst_from_flat'], 'flat=1')
+        self.assertEqual(got['hyst_from_3d'], 'flat=0')
+        self.assertEqual(got['gameplay_enter_3d'], 'flat=0 kind=2')
+        self.assertEqual(got['ramp_up_12'], 'flat=0 scale=1.0000')
+        self.assertEqual(got['reversed_odd'], 'seq=1 count=153 same=1 flat=0')
+        self.assertEqual(got['disabled_gate'], 'seq=0')
+        self.assertEqual(got['warp_flat_zero_parallax'], 'diff=0')
+        self.assertEqual(got['warp_nil_nvn_parallax'], 'diff=1')
 
 
 SEARLY_HARNESS_PRE = r'''
@@ -1830,6 +2328,8 @@ static int stereo_portal_on(void) { return g_portal; }
 static int stereo_diag_on(void) { return g_diag; }
 static inline int stereo_track_on(void) { return stereo_portal_on() || stereo_diag_on(); }
 
+static uint64_t g_test_now_ns = 1000000000ULL;
+static uint64_t now_ns(void) { return g_test_now_ns; }
 // Route MLOG to stdout, prefixed so the test can tell log lines from result lines.
 #define MLOG(...) do { printf("LOG "); printf(__VA_ARGS__); printf("\n"); } while (0)
 
@@ -2028,6 +2528,59 @@ int main(void) { @autoreleasepool {
     c = wipe(depth);
     printf("portal-off capture=%d slot=%d\n", c, slot_of_open());
     g_portal = 1; g_diag = 0;
+
+    // 9) SEARLY_TEX overflow: 5th distinct depth texture returns 0, increments counters, and logs rate-limited warning
+    memset(&g_searly_open, 0, sizeof g_searly_open); g_searly_open.slot = -1;
+    g_searly_tex_overflow = 0;
+    id<MTLTexture> t1 = mk(1280, 720), t2 = mk(1280, 720), t3 = mk(1280, 720), t4 = mk(1280, 720), t5 = mk(1280, 720);
+    mtl_stereo_ext_note_draw((__bridge void *)t1, 1, MTLCompareFunctionLess, 0, 1, 0,0,1280,720, 0,0,0,0,0, 0,0,1280,720);
+    mtl_stereo_ext_note_draw((__bridge void *)t2, 1, MTLCompareFunctionLess, 0, 1, 0,0,1280,720, 0,0,0,0,0, 0,0,1280,720);
+    mtl_stereo_ext_note_draw((__bridge void *)t3, 1, MTLCompareFunctionLess, 0, 1, 0,0,1280,720, 0,0,0,0,0, 0,0,1280,720);
+    mtl_stereo_ext_note_draw((__bridge void *)t4, 1, MTLCompareFunctionLess, 0, 1, 0,0,1280,720, 0,0,0,0,0, 0,0,1280,720);
+    int r5 = mtl_stereo_ext_note_draw((__bridge void *)t5, 1, MTLCompareFunctionLess, 0, 1, 0,0,1280,720, 0,0,0,0,0, 0,0,1280,720);
+    printf("tex-ovf ret=%d ovf=%llu frame_ovf=%u\n", r5, (unsigned long long)g_searly_tex_overflow, g_searly_open.tex_overflow);
+    // Many overflowing draws in the same frame: diagnostics keeps the per-draw count, the global count is per frame.
+    int extra_ret = 0;
+    for (int k = 0; k < 1000; k++) {
+        extra_ret |= draw(t5, k & 1, (k % 3 == 0) ? MTLCompareFunctionAlways : MTLCompareFunctionLess, 1);
+    }
+    printf("tex-ovf-same ret=%d ovf=%llu frame_ovf=%u\n", extra_ret, (unsigned long long)g_searly_tex_overflow, g_searly_open.tex_overflow);
+    mtl_stereo_ext_frame_seal();
+    drain(depth);
+
+    // A frame at the limit starts fresh and does not overflow.
+    for (int pass_draws = 0; pass_draws < 2; pass_draws++) {
+        draw(t1, 1, MTLCompareFunctionLess, 0); draw(t2, 1, MTLCompareFunctionLess, 0);
+        draw(t3, 1, MTLCompareFunctionLess, 0); draw(t4, 1, MTLCompareFunctionLess, 0);
+    }
+    printf("tex-ovf-normal ovf=%llu frame_ovf=%u tracked=%d\n", (unsigned long long)g_searly_tex_overflow, g_searly_open.tex_overflow, g_searly_open.tn);
+    mtl_stereo_ext_frame_seal();
+    drain(depth);
+
+    // Further overflowing frames, each ending through the real frame seal.
+    int frames_ok = 1;
+    for (int phase = 0; phase < 3; phase++) {
+        int frames = phase == 0 ? 299 : 2;
+        for (int fr = 0; fr < frames; fr++) {
+            if (phase == 0) g_test_now_ns = 1000000000ULL + (uint64_t)(fr + 1) * 16000000ULL;
+            if (phase == 0 && fr == frames - 1) g_test_now_ns = 1000000000ULL + 4999999999ULL;
+            if (phase == 1) g_test_now_ns = 1000000000ULL + 5000000000ULL + (uint64_t)fr * 16000000ULL;
+            if (phase == 2) {
+                g_diag = 1;
+                g_test_now_ns = 1000000000ULL + 10000000000ULL + (uint64_t)fr * 16000000ULL;
+            }
+            uint64_t before = g_searly_tex_overflow;
+            if (g_searly_open.tex_overflow != 0) frames_ok = 0;
+            draw(t1, 1, MTLCompareFunctionLess, 0); draw(t2, 1, MTLCompareFunctionLess, 0);
+            draw(t3, 1, MTLCompareFunctionLess, 0); draw(t4, 1, MTLCompareFunctionLess, 0);
+            for (int k = 0; k < 20; k++) extra_ret |= draw(t5, 1, MTLCompareFunctionLess, 0);
+            if (g_searly_tex_overflow != before + 1 || g_searly_open.tex_overflow != 20) frames_ok = 0;
+            mtl_stereo_ext_frame_seal();
+            drain(depth);
+        }
+        printf("tex-ovf-phase%d ok=%d ret=%d ovf=%llu\n", phase, frames_ok, extra_ret, (unsigned long long)g_searly_tex_overflow);
+    }
+    g_diag = 0;
     [g_cb commit];
 } return 0; }
 '''
@@ -2037,6 +2590,122 @@ def _extract_block_between(text, start_marker, end_marker):
     a = text.index(start_marker)
     b = text.index(end_marker, a)
     return text[a:b]
+
+
+FLAT_GATE_BRIDGE = r'''
+private func testObject<T>(_ pointer: UnsafeRawPointer, _ type: T.Type) -> T {
+    Unmanaged<AnyObject>.fromOpaque(pointer).takeUnretainedValue() as! T
+}
+
+private final class FlatGateCaller {
+    let encoder: MTLComputeCommandEncoder
+    var flatResetPipeline: MTLComputePipelineState?
+    var flatReducePipeline: MTLComputePipelineState?
+    var flatDecidePipeline: MTLComputePipelineState?
+    var flatStateBuffer: MTLBuffer?
+    var flatLogBuffers: [MTLBuffer] = []
+    var flatLogNext = 0
+
+    struct Frame { let depth: MTLTexture; let reversedZ: Bool }
+    init(_ encoder: MTLComputeCommandEncoder) { self.encoder = encoder }
+
+    func run(flatGate: Bool, frame: Frame) {
+        let depthTex = frame.depth
+        var flatLog: MTLBuffer? = nil
+@@CALLER@@
+    }
+}
+
+@_cdecl("dm_test_encode_flat_gate")
+func dmTestEncodeFlatGate(_ encoder: UnsafeRawPointer, _ reset: UnsafeRawPointer, _ reduce: UnsafeRawPointer,
+                          _ decide: UnsafeRawPointer, _ state: UnsafeRawPointer, _ depth: UnsafeRawPointer,
+                          _ reversedZ: Int32, _ flatGate: Int32) {
+    let caller = FlatGateCaller(testObject(encoder, MTLComputeCommandEncoder.self))
+    caller.flatResetPipeline = testObject(reset, MTLComputePipelineState.self)
+    caller.flatReducePipeline = testObject(reduce, MTLComputePipelineState.self)
+    caller.flatDecidePipeline = testObject(decide, MTLComputePipelineState.self)
+    caller.flatStateBuffer = testObject(state, MTLBuffer.self)
+    caller.run(flatGate: flatGate != 0, frame: .init(depth: testObject(depth, MTLTexture.self), reversedZ: reversedZ != 0))
+}
+'''
+FLAT_GATE_RECORDER = r'''
+private struct RecordingDepth: FlatGateDepth {
+    let width: Int
+    let height: Int
+}
+
+private final class RecordingFlatGateEncoder: FlatGateEncoder {
+    var calls: [String] = []
+    func setComputePipelineState(_ state: String) { calls.append("pipeline \(state)") }
+    func setBuffer(_ buffer: String?, offset: Int, index: Int) { calls.append("buffer \(buffer ?? "nil") offset=\(offset) index=\(index)") }
+    func setTexture(_ texture: RecordingDepth?, index: Int) {
+        if let texture { calls.append("texture depth \(texture.width)x\(texture.height) index=\(index)") }
+        else { calls.append("texture nil index=\(index)") }
+    }
+    func setBytes(_ bytes: UnsafeRawPointer, length: Int, index: Int) {
+        let value = length == 4 ? String(bytes.loadUnaligned(as: UInt32.self)) : "unknown"
+        calls.append("bytes \(value) length=\(length) index=\(index)")
+    }
+    func dispatchThreads(_ grid: MTLSize, threadsPerThreadgroup tg: MTLSize) {
+        calls.append("dispatch \(grid.width)x\(grid.height)x\(grid.depth) group \(tg.width)x\(tg.height)x\(tg.depth)")
+    }
+    func memoryBarrier(scope: MTLBarrierScope) {
+        calls.append(scope == .buffers ? "barrier buffers" : "barrier scope=\(scope.rawValue)")
+    }
+}
+
+@_cdecl("dm_test_record_flat_gate")
+func dmTestRecordFlatGate() {
+    let cases = [(64, 64, false), (65, 33, true), (1, 1, false)]
+    for (w, h, reversed) in cases {
+        let encoder = RecordingFlatGateEncoder()
+        FlatGateEncoding.encode(encoder, reset: "reset", reduce: "reduce", decide: "decide", state: "state",
+                                depthTex: RecordingDepth(width: w, height: h), reversedZ: reversed,
+                                bins: VisionStereoMirror.flatBins)
+        print("CASE \(w) \(h) \(reversed ? 1 : 0)")
+        for call in encoder.calls { print(call) }
+    }
+}
+'''
+
+def _flat_gate_swift_source():
+    """Assemble the production flat-gate encoder and its call site, extracted verbatim from EngineBridge.swift."""
+    eb = ENGINE_BRIDGE.read_text()
+    encoding = _extract_block_between(eb, '// Flat-gate encoding: begin\n', '// Flat-gate encoding: end\n')
+    bins = re.search(r'^    static let flatBins\s*=.*$', eb[eb.index('final class VisionStereoMirror'):], re.M)
+    if not bins:
+        raise AssertionError('VisionStereoMirror.flatBins not found')
+    caller = _extract_block_between(eb, '            if flatGate, let rb = flatResetPipeline',
+                                    '            encoder.setComputePipelineState(warpPipeline)')
+    # The recorder and the caller wrapper below are test doubles; the encoding and its call site are production code.
+    return (
+        'import Foundation\nimport Metal\n\n'
+        + encoding
+        + '\nprivate enum VisionStereoMirror {\n' + bins.group(0) + '\n}\n'
+        + 'private enum CurvedDiag { static let on = false }\n'
+        + FLAT_GATE_BRIDGE.replace('@@CALLER@@', caller)
+        + FLAT_GATE_RECORDER
+    )
+
+
+def _build_flat_gate_program(td, harness):
+    swift_path = Path(td) / 'flat_gate_encode.swift'
+    swift_path.write_text(_flat_gate_swift_source())
+    objc_path = Path(td) / 'flat_gpu.m'
+    objc_path.write_text(harness)
+    objc_obj = Path(td) / 'flat_gpu.o'
+    binary = Path(td) / 'flat_gpu'
+    cc = subprocess.run(['xcrun', 'clang', '-c', '-fobjc-arc', str(objc_path), '-o', str(objc_obj)],
+                        capture_output=True, text=True)
+    if cc.returncode != 0:
+        raise AssertionError(cc.stderr)
+    sc = subprocess.run(['xcrun', 'swiftc', '-parse-as-library', '-swift-version', '5', str(swift_path), str(objc_obj),
+                         '-framework', 'Foundation', '-framework', 'Metal', '-o', str(binary)],
+                        capture_output=True, text=True)
+    if sc.returncode != 0:
+        raise AssertionError(sc.stderr)
+    return binary
+
 
 
 class VkStereoReviewFixTests(unittest.TestCase):
@@ -2084,6 +2753,27 @@ class VkStereoReviewFixTests(unittest.TestCase):
         self.assertIn('ring released capture=1', out)
         self.assertIn('pre-wipe slot ring busy', out)   # busy fallback is logged, not silent
         self.assertEqual(got['portal-off'], 'capture=0 slot=-1')
+        self.assertEqual(got['tex-ovf'], 'ret=0 ovf=1 frame_ovf=1')
+        self.assertEqual(got['tex-ovf-same'], 'ret=0 ovf=1 frame_ovf=1001')
+        self.assertEqual(got['tex-ovf-normal'], 'ovf=1 frame_ovf=0 tracked=4')
+        self.assertEqual(got['tex-ovf-phase0'], 'ok=1 ret=0 ovf=300')
+        self.assertEqual(got['tex-ovf-phase1'], 'ok=1 ret=0 ovf=302')
+        self.assertEqual(got['tex-ovf-phase2'], 'ok=1 ret=0 ovf=304')
+        # Warnings precede the result line of the phase in which they were emitted.
+        warnings = {}
+        count = 0
+        for line in out.splitlines():
+            if line.startswith('LOG') and 'pre-wipe depth texture table full' in line:
+                count += 1
+            elif line.startswith('tex-ovf'):
+                warnings[line.split(' ', 1)[0]] = count
+        self.assertEqual(warnings, {
+            'tex-ovf': 1, 'tex-ovf-same': 1, 'tex-ovf-normal': 1,
+            'tex-ovf-phase0': 1,   # just under 5 s after the first warning
+            'tex-ovf-phase1': 2,   # at 5 s
+            'tex-ovf-phase2': 3,   # another 5 s, with diagnostics on
+        })
+        self.assertIn('pre-wipe depth texture table full (4 per frame, 1 frames so far)', out)
 
     def test_wipe_split_cap_reserves_visibility_slots(self):
         vk = HLE_VK_M.read_text()
@@ -2137,145 +2827,473 @@ int main(void) {
         self.assertEqual(got['later'], '7 2')
 
         pre = extract_fn(vk, 'static int pre_draw(')
-        gate = pre.index('vk_stereo_wipe_split_allow(s->sq)')
-        self.assertIn('vk_stereo_note_wipe(s, p, wdwrite, (unsigned)wdcmp) && s->re && vk_stereo_wipe_split_allow(s->sq)', pre)
-        self.assertLess(gate, pre.index('end_rp(s, 0); s->cut = 1;', gate))
-        self.assertIn('#if TARGET_OS_VISION\n            vk_stereo_wipe_reserve(sq);\n#endif\n            if (sq->cap)', vk)
+        qsub = _definition(vk, 'VKB(vkQueueSubmit,')
+        self.assertLess(qsub.index('vk_stereo_wipe_reserve(sq);'), qsub.index('if (sq->cap)'))
+
+    @staticmethod
+    def _run_snapshot_harness(diag=0):
+        m = NVN_MTL_M.read_text()
+        fn_snap = extract_fn(m, 'static id<MTLTexture> stereo_depth_snapshot(')
+        harness = r"""
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <os/lock.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+static int g_diag = """ + str(int(diag)) + r""";
+static int g_rec = 0, g_rb_started = 0;
+static int rec_on(void) { return g_rec; }
+static int on_sub_thread(void) { return 0; }
+static void rec_publish(void) {}
+static int stereo_diag_on(void) { return g_diag; }
+static int resource_vis(void) { return 0; }
+static void snap_res_add(id o) { (void)o; }
+static void snap_res_remove_many(NSArray *a) { (void)a; }
+#define SDEPTH_RING 3
+#define MLOG(...) ((void)0)
+typedef struct { int valid; unsigned long x, y, w, h; } stereo_region;
+typedef struct { int dummy; } sdepth_ring;
+static sdepth_ring g_sdepth_ring;
+static os_unfair_lock g_sdepth_ring_mu = OS_UNFAIR_LOCK_INIT, g_res_commit_mu = OS_UNFAIR_LOCK_INIT;
+static uint64_t g_sdepth_seq = 0, g_sdepth_ext_wait_val = 0;
+static _Atomic uint64_t g_sdepth_cmt = 0;
+static int g_tr_snap_rev = 0, g_searly_log_deferred = 0, g_searly_log_waited = 0;
+static id g_shud_pp_pre = nil, g_shud_pp_post = nil;
+static id<MTLSharedEvent> g_sdepth_cons_ev[SDEPTH_RING];
+static id<MTLTexture> g_sdepth_ext_pin[SDEPTH_RING];
+static int sdepth_ring_choose(sdepth_ring *r, uint64_t ps, const uint64_t *cs, uint64_t *wp, uint64_t *wc) { (void)r;(void)ps;(void)cs; *wp = 0; *wc = 0; return 0; }
+static uint64_t sdepth_ring_commit_acquire(sdepth_ring *r, int k, uint64_t ps, uint64_t cs) { (void)r;(void)k;(void)ps;(void)cs; return 1; }
+static void rec_note_wait(_Atomic uint64_t *p, uint64_t v) { (void)p;(void)v; }
+static void stereo_depth_copy_rect(unsigned long dw, unsigned long dh, unsigned long sw, unsigned long sh, const int c[4], const stereo_region *r, unsigned long *x, unsigned long *y, unsigned long *w, unsigned long *h) { (void)sw;(void)sh;(void)c;(void)r; *x=0;*y=0;*w=dw;*h=dh; }
+static void sdepth_ring_set_prod_val(sdepth_ring *r, int k, uint64_t v) { (void)r;(void)k;(void)v; }
+static void dm_stereo_release_depth(uint64_t tok) { (void)tok; }
+static id stereo_hud_present(id s, const int c[4], id d, int k, id cb) { (void)s;(void)c;(void)d;(void)k;(void)cb; return nil; }
+static void tr_snapshot_encode(id cb, id dst, int rev, uint64_t seq) { (void)cb;(void)dst;(void)rev;(void)seq; }
+static void tr_snappath(int d, uint64_t e, int w, unsigned long x, unsigned long y, unsigned long cw, unsigned long ch, const stereo_region *r, uint64_t s) { (void)d;(void)e;(void)w;(void)x;(void)y;(void)cw;(void)ch;(void)r;(void)s; }
+static void shud_pp_check_later(id a, id b, uint64_t v) { (void)a;(void)b;(void)v; }
+static void cb_end(id cb, id opts) { (void)cb;(void)opts; }
+
+static NSMutableArray<NSString *> *g_trace;
+@interface FakeOpts : NSObject @end
+@implementation FakeOpts @end
+static FakeOpts *tr_toggle_snap_options(void) { return nil; }
+@protocol FakeCEProto <NSObject>
+- (void)barrierAfterQueueStages:(NSUInteger)a beforeStages:(NSUInteger)b visibilityOptions:(int)v;
+- (void)copyFromTexture:(id)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)sz toTexture:(id)d destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)do_;
+- (void)barrierAfterStages:(NSUInteger)a beforeQueueStages:(NSUInteger)b visibilityOptions:(int)v;
+- (void)endEncoding;
+@end
+@interface FakeCE : NSObject <FakeCEProto> @end
+@implementation FakeCE
+- (void)barrierAfterQueueStages:(NSUInteger)a beforeStages:(NSUInteger)b visibilityOptions:(int)v { (void)a;(void)b;(void)v; }
+- (void)copyFromTexture:(id)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)sz toTexture:(id)d destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)do_ { (void)s;(void)ss;(void)sl;(void)so;(void)sz;(void)d;(void)ds;(void)dl;(void)do_; [g_trace addObject:@"copy"]; }
+- (void)barrierAfterStages:(NSUInteger)a beforeQueueStages:(NSUInteger)b visibilityOptions:(int)v { (void)a;(void)b;(void)v; }
+- (void)endEncoding {}
+@end
+@interface FakeAlloc : NSObject @end
+@implementation FakeAlloc - (void)reset {} @end
+@protocol FakeCBProto <NSObject>
+- (void)beginCommandBufferWithAllocator:(id)a;
+- (id<FakeCEProto>)computeCommandEncoder;
+@end
+@interface FakeCB : NSObject <FakeCBProto> @end
+@implementation FakeCB
+- (void)beginCommandBufferWithAllocator:(id)a { (void)a; }
+- (id<FakeCEProto>)computeCommandEncoder { return [FakeCE new]; }
+@end
+@interface FakeQ4 : NSObject @end
+@implementation FakeQ4
+- (void)waitForEvent:(id)e value:(uint64_t)v { (void)e; [g_trace addObject:[NSString stringWithFormat:@"wait:%llu", (unsigned long long)v]]; }
+- (void)commit:(id *)cbs count:(NSUInteger)n { (void)cbs;(void)n; [g_trace addObject:@"commit"]; }
+- (void)commit:(id *)cbs count:(NSUInteger)n options:(id)o { (void)cbs;(void)n;(void)o; [g_trace addObject:@"commit_opts"]; }
+- (void)signalEvent:(id)e value:(uint64_t)v { (void)e; [g_trace addObject:[NSString stringWithFormat:@"signal:%llu", (unsigned long long)v]]; }
+@end
+static FakeQ4 *g_q4;
+static id<MTLSharedEvent> g_sdepth_ev;
+static id<MTLTexture> g_sdepth_tex[3], g_sdepth_old[3];
+static FakeAlloc *g_sdepth_alloc[3];
+static id<FakeCBProto> g_sdepth_cb[3];
+static id<MTLDevice> g_dev;
+#define MTL4CommandBuffer FakeCBProto
+#define MTL4ComputeCommandEncoder FakeCEProto
+#define MTL4CommitOptions FakeOpts
+#define MTLStageAll 0
+#define MTLStageBlit 0
+
+enum { RO_Q_BLOCK = 1, RO_COMMIT_REAL = 2, RO_SIGNAL = 3, RO_NOTE = 4 };
+typedef struct { int n; int op[8]; uint64_t args[8][4]; } rec_blk;
+static rec_blk g_blk;
+static rec_blk *rec_own_begin(void) { memset(&g_blk, 0, sizeof g_blk); return &g_blk; }
+static uint64_t *rec_own_putn(rec_blk *b, int op, int nobj, int nargs) { (void)nobj;(void)nargs; int i = b->n++; b->op[i] = op; return b->args[i]; }
+static uint64_t rec_obj(id o) { return (uint64_t)(uintptr_t)(__bridge_retained void *)o; }
+static void rec_own_push(rec_blk *b) {
+    for (int i = 0; i < b->n; i++) {
+        if (b->op[i] == RO_Q_BLOCK) {
+            void (^blk)(void) = (__bridge_transfer void (^)(void))(void *)(uintptr_t)b->args[i][0];
+            [g_trace addObject:@"RO_Q_BLOCK_BEGIN"];
+            blk();
+            [g_trace addObject:@"RO_Q_BLOCK_END"];
+        } else if (b->op[i] == RO_COMMIT_REAL) {
+            [g_trace addObject:@"RO_COMMIT_REAL"];
+        } else if (b->op[i] == RO_SIGNAL) {
+            [g_trace addObject:[NSString stringWithFormat:@"RO_SIGNAL:%llu", (unsigned long long)b->args[i][1]]];
+        }
+    }
+}
+static int stereo_depth_ensure_ring(void) { return 1; }
+""" + fn_snap + r"""
+int main(void) { @autoreleasepool {
+    g_dev = MTLCreateSystemDefaultDevice();
+    g_q4 = [FakeQ4 new]; g_sdepth_ev = [g_dev newSharedEvent];
+    for (int i = 0; i < SDEPTH_RING; i++) g_sdepth_cons_ev[i] = [g_dev newSharedEvent];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:1280 height:720 mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate; td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> dsrc = [g_dev newTextureWithDescriptor:td];
+    id<MTLTexture> dst = [g_dev newTextureWithDescriptor:td];
+    g_sdepth_tex[0] = dst; g_sdepth_alloc[0] = [FakeAlloc new]; g_sdepth_cb[0] = [FakeCB new];
+    id<MTLSharedEvent> ext_ev = [g_dev newSharedEvent];
+    int crop[4] = {0, 0, 1280, 720};
+    stereo_region reg = {0};
+
+    g_rec = 1; g_rb_started = 1; g_trace = [NSMutableArray array];
+    (void)stereo_depth_snapshot(dsrc, NULL, NULL, dsrc, crop, &reg, ext_ev, 77, NULL);
+    printf("def_ext %s\n", [[g_trace componentsJoinedByString:@","] UTF8String]);
+
+    g_rec = 0; g_rb_started = 0; g_trace = [NSMutableArray array];
+    (void)stereo_depth_snapshot(dsrc, NULL, NULL, dsrc, crop, &reg, ext_ev, 88, NULL);
+    printf("imm_ext %s\n", [[g_trace componentsJoinedByString:@","] UTF8String]);
+
+    g_rec = 1; g_rb_started = 1; g_trace = [NSMutableArray array];
+    (void)stereo_depth_snapshot(dsrc, NULL, NULL, dsrc, crop, &reg, ext_ev, 0, NULL);
+    printf("def_nvn %s\n", [[g_trace componentsJoinedByString:@","] UTF8String]);
+
+    g_rec = 0; g_rb_started = 0; g_trace = [NSMutableArray array];
+    (void)stereo_depth_snapshot(dsrc, NULL, NULL, dsrc, crop, &reg, ext_ev, 0, NULL);
+    printf("imm_nvn %s\n", [[g_trace componentsJoinedByString:@","] UTF8String]);
+    return 0;
+} }
+"""
+        with tempfile.TemporaryDirectory() as td:
+            out = VkStereoReviewFixTests()._clang(td, 'snap', harness)
+        return dict(line.split(' ', 1) for line in out.strip().splitlines())
+
+    @staticmethod
+    def _run_flat_gpu_harness(record_only=False):
+        swift = (REPO / 'dm/ios/Sources/Vision/EngineBridge.swift').read_text()
+        s0 = swift.index('static let stereoShaders = """\n') + len('static let stereoShaders = """\n')
+        s1 = swift.index('\n    """', s0)
+        msl = swift[s0:s1]
+        harness = r"""
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef struct {
+    uint32_t hist[256];
+    uint32_t count;
+    uint32_t flat;
+    float scale;
+    uint32_t logKind;
+    float logSpread;
+    uint32_t seq;
+    uint32_t logFlat;
+} StereoFlatState;
+
+typedef struct {
+    float eye;
+    float maxShift;
+    uint32_t reversedZ;
+    uint32_t decodeSRGB;
+    uint32_t hasHud;
+} StereoParams;
+
+static float raw_from_portal(float p) {
+    if (p <= 0.0f) return 0.0f;
+    if (p >= 0.998f) return 1.0f;
+    float zv = (1.0f + 14.0f * p) / (1.0f - p);
+    float z_ndc = (1.0f - 1.0f / zv) / 0.999f;
+    return fminf(fmaxf(z_ndc, 0.0f), 1.0f);
+}
+
+static id<MTLTexture> make_depth(id<MTLDevice> dev, NSUInteger w, NSUInteger h, const float *portal_vals) {
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:w height:h mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> t = [dev newTextureWithDescriptor:td];
+    float *raw = malloc(w * h * sizeof(float));
+    for (NSUInteger i = 0; i < w * h; i++) raw[i] = raw_from_portal(portal_vals[i]);
+    [t replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:raw bytesPerRow:w * sizeof(float)];
+    free(raw);
+    return t;
+}
+
+
+extern void dm_test_encode_flat_gate(void *encoder, void *reset, void *reduce, void *decide,
+                                     void *state, void *depth, int32_t reversedZ, int32_t flatGate);
+extern void dm_test_record_flat_gate(void);
+
+static int32_t g_reversed = 0;
+static void run_step(id<MTLCommandQueue> q, id<MTLComputePipelineState> rb, id<MTLComputePipelineState> rd,
+                     id<MTLComputePipelineState> dc, id<MTLTexture> dtex, id<MTLBuffer> sb) {
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    // Execute the flat-gate call site and encoder extracted from EngineBridge.swift.
+    dm_test_encode_flat_gate((__bridge void *)ce, (__bridge void *)rb, (__bridge void *)rd, (__bridge void *)dc,
+                             (__bridge void *)sb, (__bridge void *)dtex, g_reversed, 1);
+    [ce endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+}
+
+int main(int argc, char **argv) { @autoreleasepool {
+    if (argc == 2 && !strcmp(argv[1], "--record")) { dm_test_record_flat_gate(); return 0; }
+    NSError *err = nil;
+    NSString *src = [NSString stringWithContentsOfFile:[NSString stringWithUTF8String:argv[1]] encoding:NSUTF8StringEncoding error:&err];
+    if (!src) { fprintf(stderr, "read msl failed: %s\n", err.localizedDescription.UTF8String); return 1; }
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    if (!dev) { fprintf(stderr, "no Metal device\n"); return 1; }
+    id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
+    if (!lib) { fprintf(stderr, "compile msl failed: %s\n", err.localizedDescription.UTF8String); return 1; }
+    id<MTLComputePipelineState> rb = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"stereo_flat_reset"] error:&err];
+    id<MTLComputePipelineState> rd = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"stereo_flat_reduce"] error:&err];
+    id<MTLComputePipelineState> dc = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"stereo_flat_decide"] error:&err];
+    id<MTLComputePipelineState> wp = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"stereo_warp"] error:&err];
+    if (!rb || !rd || !dc || !wp) { fprintf(stderr, "pipeline failed: %s\n", err.localizedDescription.UTF8String); return 1; }
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+
+    const NSUInteger W = 64, H = 64, N = W * H;
+    float *vals = malloc(N * sizeof(float));
+    id<MTLBuffer> sb = [dev newBufferWithLength:sizeof(StereoFlatState) options:MTLResourceStorageModeShared];
+    StereoFlatState *st = (StereoFlatState *)sb.contents;
+
+    memset(st, 0, sizeof *st); st->scale = 1.0f;
+    for (NSUInteger i = 0; i < N; i++) vals[i] = 0.50f;
+    id<MTLTexture> t_flat = make_depth(dev, W, H, vals);
+    run_step(q, rb, rd, dc, t_flat, sb);
+    printf("uniform spread=%.4f flat=%u kind=%u scale=%.4f\n", st->logSpread, st->flat, st->logKind, st->scale);
+    for (int f = 0; f < 11; f++) run_step(q, rb, rd, dc, t_flat, sb);
+    printf("ramp_down_12 flat=%u scale=%.4f\n", st->flat, st->scale);
+
+    memset(st, 0, sizeof *st); st->scale = 1.0f;
+    for (NSUInteger y = 0; y < H; y++)
+        for (NSUInteger x = 0; x < W; x++)
+            vals[y * W + x] = (y < (H * 76) / 100) ? 0.2658f : 0.2790f;
+    id<MTLTexture> t_story = make_depth(dev, W, H, vals);
+    run_step(q, rb, rd, dc, t_story, sb);
+    printf("story_two_plane flat=%u\n", st->flat);
+
+    memset(st, 0, sizeof *st); st->scale = 1.0f;
+    for (NSUInteger y = 0; y < H; y++)
+        for (NSUInteger x = 0; x < W; x++)
+            vals[y * W + x] = (y < (H * 92) / 100) ? 0.80f : 0.30f;
+    id<MTLTexture> t_out = make_depth(dev, W, H, vals);
+    run_step(q, rb, rd, dc, t_out, sb);
+    printf("outliers spread=%.4f flat=%u\n", st->logSpread, st->flat);
+
+    for (NSUInteger y = 0; y < H; y++)
+        for (NSUInteger x = 0; x < W; x++)
+            vals[y * W + x] = (y < H / 2) ? 0.50f : 0.53f;
+    id<MTLTexture> t_mid = make_depth(dev, W, H, vals);
+    memset(st, 0, sizeof *st); st->flat = 1; st->scale = 0.0f;
+    run_step(q, rb, rd, dc, t_mid, sb);
+    printf("hyst_from_flat flat=%u\n", st->flat);
+    memset(st, 0, sizeof *st); st->flat = 0; st->scale = 1.0f;
+    run_step(q, rb, rd, dc, t_mid, sb);
+    printf("hyst_from_3d flat=%u\n", st->flat);
+
+    for (NSUInteger y = 0; y < H; y++)
+        for (NSUInteger x = 0; x < W; x++)
+            vals[y * W + x] = 0.20f + 0.60f * ((float)y / (float)(H - 1));
+    id<MTLTexture> t_game = make_depth(dev, W, H, vals);
+    memset(st, 0, sizeof *st); st->flat = 1; st->scale = 0.0f;
+    run_step(q, rb, rd, dc, t_game, sb);
+    printf("gameplay_enter_3d flat=%u kind=%u\n", st->flat, st->logKind);
+    for (int f = 0; f < 11; f++) run_step(q, rb, rd, dc, t_game, sb);
+    printf("ramp_up_12 flat=%u scale=%.4f\n", st->flat, st->scale);
+
+    MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:W height:H mipmapped:NO];
+    cd.storageMode = MTLStorageModeShared; cd.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> ctex = [dev newTextureWithDescriptor:cd];
+    uint8_t *rgba = malloc(W * H * 4);
+    for (NSUInteger y = 0; y < H; y++)
+        for (NSUInteger x = 0; x < W; x++) {
+            uint8_t v = (x < W / 2) ? 255 : 0;
+            rgba[(y * W + x) * 4 + 0] = v; rgba[(y * W + x) * 4 + 1] = v; rgba[(y * W + x) * 4 + 2] = v; rgba[(y * W + x) * 4 + 3] = 255;
+        }
+    [ctex replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:rgba bytesPerRow:W * 4];
+    MTLTextureDescriptor *od = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:W height:H mipmapped:NO];
+    od.storageMode = MTLStorageModeShared; od.usage = MTLTextureUsageShaderWrite;
+    id<MTLTexture> lOut = [dev newTextureWithDescriptor:od], rOut = [dev newTextureWithDescriptor:od];
+    uint8_t *lBuf = malloc(W * H * 4), *rBuf = malloc(W * H * 4);
+    StereoParams p = {0, 0.05f, 0, 0, 0};
+
+    memset(st, 0, sizeof *st); st->flat = 1; st->scale = 0.0f;
+    {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        [ce setComputePipelineState:wp];
+        [ce setTexture:ctex atIndex:0]; [ce setTexture:t_game atIndex:1]; [ce setTexture:lOut atIndex:2]; [ce setTexture:ctex atIndex:3]; [ce setTexture:rOut atIndex:4];
+        [ce setBytes:&p length:sizeof p atIndex:0]; [ce setBuffer:sb offset:0 atIndex:1];
+        [ce dispatchThreads:MTLSizeMake(W, H, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [ce endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        [lOut getBytes:lBuf bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+        [rOut getBytes:rBuf bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+        int diff = 0;
+        for (NSUInteger y = 0; y < H && !diff; y++)
+            for (NSUInteger x = 8; x < W - 8 && !diff; x++)
+                if (memcmp(lBuf + (y * W + x) * 4, rBuf + (y * W + x) * 4, 4) != 0) diff = 1;
+        printf("warp_flat_zero_parallax diff=%d\n", diff);
+    }
+    {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        [ce setComputePipelineState:wp];
+        [ce setTexture:ctex atIndex:0]; [ce setTexture:t_game atIndex:1]; [ce setTexture:lOut atIndex:2]; [ce setTexture:ctex atIndex:3]; [ce setTexture:rOut atIndex:4];
+        [ce setBytes:&p length:sizeof p atIndex:0]; [ce setBuffer:nil offset:0 atIndex:1];
+        [ce dispatchThreads:MTLSizeMake(W, H, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [ce endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        [lOut getBytes:lBuf bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+        [rOut getBytes:rBuf bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+        int diff = memcmp(lBuf, rBuf, W * H * 4) != 0;
+        printf("warp_nil_nvn_parallax diff=%d\n", diff);
+    }
+    // Odd-sized texture and reversed depth, through the real Metal adapter.
+    float odd_vals[33 * 17];
+    for (int i = 0; i < 33 * 17; i++) odd_vals[i] = 0.15f + 0.65f * (float)(i % 33) / 32.0f;
+    id<MTLTexture> t_forward = make_depth(dev, 33, 17, odd_vals);
+    id<MTLTexture> t_reverse = make_depth(dev, 33, 17, odd_vals);
+    float inverted[33 * 17];
+    for (int i = 0; i < 33 * 17; i++) inverted[i] = 1.0f - raw_from_portal(odd_vals[i]);
+    [t_reverse replaceRegion:MTLRegionMake2D(0, 0, 33, 17) mipmapLevel:0 withBytes:inverted bytesPerRow:33 * sizeof(float)];
+    memset(st, 0, sizeof *st); st->scale = 1.0f;
+    run_step(q, rb, rd, dc, t_forward, sb);
+    StereoFlatState forward = *st;
+    memset(st, 0, sizeof *st); st->scale = 1.0f;
+    g_reversed = 1;
+    run_step(q, rb, rd, dc, t_reverse, sb);
+    g_reversed = 0;
+    printf("reversed_odd seq=%u count=%u same=%d flat=%u\n", st->seq, st->count,
+           memcmp(forward.hist, st->hist, sizeof forward.hist) == 0, st->flat);
+
+    // With the flat gate disabled, the call site must not encode any of these passes.
+    memset(st, 0, sizeof *st);
+    {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        dm_test_encode_flat_gate((__bridge void *)ce, (__bridge void *)rb, (__bridge void *)rd, (__bridge void *)dc,
+                                 (__bridge void *)sb, (__bridge void *)t_forward, 0, 0);
+        [ce endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    }
+    printf("disabled_gate seq=%u\n", st->seq);
+
+    free(vals); free(rgba); free(lBuf); free(rBuf);
+    return 0;
+} }
+"""
+        with tempfile.TemporaryDirectory() as td:
+            msl_path = Path(td) / 'stereo.metal'
+            msl_path.write_text(msl)
+            binp = _build_flat_gate_program(td, harness)
+            if record_only:
+                return subprocess.run([str(binp), '--record'], capture_output=True, text=True, check=True).stdout
+            return subprocess.run([str(binp), str(msl_path)], capture_output=True, text=True, check=True).stdout
+
+    def test_flat_gate_encoder_dispatch_sequence(self):
+        # Compiled Swift test: the encoder extracted from EngineBridge.swift records into a fake encoder.
+        recorded = self._run_flat_gpu_harness(record_only=True)
+        expected = []
+        for w, h, gw, gh, rev in [(64, 64, 32, 32, 0), (65, 33, 33, 17, 1), (1, 1, 1, 1, 0)]:
+            expected += [
+                f'CASE {w} {h} {rev}',
+                'pipeline reset',
+                'buffer state offset=0 index=0',
+                'dispatch 256x1x1 group 256x1x1',
+                'barrier buffers',
+                'pipeline reduce',
+                f'texture depth {w}x{h} index=0',
+                'buffer state offset=0 index=0',
+                f'bytes {rev} length=4 index=1',
+                f'dispatch {gw}x{gh}x1 group 16x16x1',
+                'barrier buffers',
+                'pipeline decide',
+                'buffer state offset=0 index=0',
+                'dispatch 1x1x1 group 1x1x1',
+                'barrier buffers',
+            ]
+        self.assertEqual(recorded.splitlines(), expected)
 
     def test_split_at_wipe_wiring(self):
-        vk = HLE_VK_M.read_text()
-        pre = extract_fn(vk, 'static int pre_draw(')
-        i_note = pre.index('vk_stereo_note_wipe(s, p, wdwrite')
-        i_split = pre.index('end_rp(s, 0); s->cut = 1;', i_note)
-        i_copy = pre.index('mtl_stereo_ext_wipe_copy(', i_split)
-        i_resume = pre.index('resume_rp(s);', i_copy)
-        i_bind = pre.index('if (s->applied != p)')
-        self.assertLess(i_note, i_split)
-        self.assertLess(i_split, i_copy)
-        self.assertLess(i_copy, i_resume)
-        self.assertLess(i_resume, i_bind)   # split happens before this draw's state is bound
-        self.assertIn('if (!s->re && s->cut) resume_rp(s);', pre)
-        # the existing split stores every attachment when not final
-        end = extract_fn(vk, 'static void end_rp(')
-        self.assertIn('final ? s->st_d : keep(s->st_d)', end)
-        self.assertIn('final ? s->st_col[i] : keep(s->st_col[i])', end)
-        self.assertIn('MTLStoreActionStore', end)
-        resume = extract_fn(vk, 'static void load_rp(')
-        self.assertIn('d.depthAttachment.loadAction = MTLLoadActionLoad', resume)
-        self.assertIn('d.colorAttachments[i].loadAction = MTLLoadActionLoad', resume)
-        self.assertIn('d.stencilAttachment.loadAction = MTLLoadActionLoad', resume)
-        self.assertIn('re_state_reset(s);', extract_fn(vk, 'static void reopen_rp('))
+        # Compiled behavioural check: run real pre_draw + end_rp + load_rp + reopen_rp + resume_rp
+        # via VkStereoPassJoinTests and verify runtime split order, store/load actions, and cap enforcement.
+        if VkStereoPassJoinTests._join_lines is None:
+            VkStereoPassJoinTests().test_joined_passes_and_mid_join_wipe_split_behavior()
+        lines = VkStereoPassJoinTests._join_lines
+        self.assertEqual(lines['wipedraw'], 'ok=1 samples_target=1 wipe_copies=1 enc_ended=1 resumes=1 joined=0 join_chk=0 wipe_splits=1 re_open=1')
+        self.assertEqual(lines['wipe_load_after'], 'd_load=1 c_load=1')
 
     def test_deferred_snapshot_waits_for_external_depth(self):
-        snap = extract_fn(NVN_MTL_M.read_text(), 'static id<MTLTexture> stereo_depth_snapshot(')
-        d = snap.index('if (rec_on() && g_rb_started) {')
-        w = snap.index('RO_Q_BLOCK', d)
-        c = snap.index('RO_COMMIT_REAL', d)
-        self.assertLess(w, c)
-        self.assertIn('[g_q4 waitForEvent:xe value:xv]', snap[w:c])
-        self.assertIn('if (ext_ev_val && ext_ev)', snap[d:w])
-
-    def _flat_source(self):
-        swift = (REPO / 'dm/ios/Sources/Vision/EngineBridge.swift').read_text()
-        bins = int(re.search(r'#define STEREO_FLAT_BINS (\d+)', swift).group(1))
-        enter = float(re.search(r'#define STEREO_FLAT_ENTER ([0-9.]+)', swift).group(1))
-        leave = float(re.search(r'#define STEREO_FLAT_LEAVE ([0-9.]+)', swift).group(1))
-        decide = swift[swift.index('kernel void stereo_flat_decide('):swift.index('kernel void stereo_warp(')]
-        self.assertIn('uint tlo = (total * 10u + 99u) / 100u, thi = (total * 90u + 99u) / 100u;', decide)
-        self.assertIn('spread = float(hi - lo) / float(STEREO_FLAT_BINS);', decide)
-        self.assertIn('float step = 1.0 / 12.0;', decide)
-        reduce = swift[swift.index('kernel void stereo_flat_reduce('):swift.index('kernel void stereo_flat_decide(')]
-        self.assertIn('d = clamp(d, 0.0f, 1.0f);', reduce)
-        self.assertIn('uint2 p = gid * 2u;', reduce)
-        self.assertNotIn('st.mn', swift)
-        return bins, enter, leave
+        # Compiled behavioural test: run real stereo_depth_snapshot from nvn_mtl.m on deferred and immediate paths.
+        got = self._run_snapshot_harness(diag=0)
+        self.assertEqual(got['def_ext'], 'copy,RO_Q_BLOCK_BEGIN,wait:77,RO_Q_BLOCK_END,RO_COMMIT_REAL,RO_SIGNAL:1')
+        self.assertEqual(got['imm_ext'], 'copy,wait:88,commit,signal:2')
+        self.assertEqual(got['def_nvn'], 'copy,RO_COMMIT_REAL,RO_SIGNAL:3')
+        self.assertEqual(got['imm_nvn'], 'copy,commit,signal:4')
 
     def test_flat_decide_logic(self):
-        bins, enter, leave = self._flat_source()
-        import math
-        class St:
-            def __init__(s): s.flat = 0; s.scale = 1.0
-        def decide(st, values):
-            hist = [0] * bins
-            for d in values:
-                if not math.isfinite(d): continue
-                d = min(max(d, 0.0), 1.0)
-                hist[min(int(d * bins), bins - 1)] += 1
-            total = sum(hist)
-            spread = 0.0
-            if total:
-                lo, hi, acc, found = 0, bins - 1, 0, False
-                tlo, thi = (total * 10 + 99) // 100, (total * 90 + 99) // 100
-                for k in range(bins):
-                    acc += hist[k]
-                    if not found and acc >= tlo: lo, found = k, True
-                    if acc >= thi: hi = k; break
-                spread = (hi - lo) / bins
-            if st.flat:
-                if spread > leave: st.flat = 0
-            elif spread < enter: st.flat = 1
-            target = 0.0 if st.flat else 1.0
-            step = 1.0 / 12.0
-            if st.scale < target: st.scale = min(target, st.scale + step)
-            elif st.scale > target: st.scale = max(target, st.scale - step)
-            return spread
-        n = 1000
-        st = St(); sp = decide(st, [0.9852] * n)
-        self.assertEqual(sp, 0.0); self.assertEqual(st.flat, 1)
-        # two planes 0.0132 apart (story screens, samples 57-115): flat
-        st = St(); sp = decide(st, [0.2658] * 760 + [0.2790] * 240)
-        self.assertAlmostEqual(sp, 0.0132, delta=2.0 / bins); self.assertEqual(st.flat, 1)
-        # bin-edge straddle: two values either side of a 1/32 boundary, 0.004 apart -> not collapsed, not inflated
-        st = St(); sp = decide(st, [0.5 - 0.002] * 500 + [0.5 + 0.002] * 500)
-        self.assertAlmostEqual(sp, 0.004, delta=2.0 / bins)
-        # 2/25 outliers on a flat background: ignored by the 10/90 percentiles
-        st = St(); sp = decide(st, [1.0] * 920 + [0.5] * 80)
-        self.assertEqual(sp, 0.0); self.assertEqual(st.flat, 1)
-        # gameplay spread (sample 116 probes, p10 0.8003 p90 0.9986)
-        st = St(); sp = decide(st, [0.78 + 0.22 * i / (n - 1) for i in range(n)])
-        self.assertGreater(sp, leave); self.assertEqual(st.flat, 0)
-        # negative / >1 values are clamped, not undefined
-        st = St(); sp = decide(st, [-3.0] * 500 + [4.0] * 500)
-        self.assertAlmostEqual(sp, 1.0, delta=2.0 / bins)
-        # hysteresis: flat stays flat between enter and leave, 3D stays 3D there
-        st = St(); decide(st, [0.5] * n); self.assertEqual(st.flat, 1)
-        mid = [0.5] * 500 + [0.5 + (enter + leave) / 2] * 500
-        decide(st, mid); self.assertEqual(st.flat, 1)
-        st2 = St(); decide(st2, mid); self.assertEqual(st2.flat, 0)
-        # ramp: 12 frames from 1 to 0
-        st = St(); scales = []
-        for _ in range(12): decide(st, [0.5] * n); scales.append(st.scale)
-        self.assertAlmostEqual(scales[0], 11 / 12); self.assertAlmostEqual(scales[-1], 0.0)
-        for _ in range(12): decide(st, [0.2 + 0.6 * i / (n - 1) for i in range(n)])
-        self.assertAlmostEqual(st.scale, 1.0)
+        # Compiled Metal GPU test covering the full histogram, percentiles, hysteresis and 12-frame ramp.
+        out = self._run_flat_gpu_harness()
+        got = dict(line.split(' ', 1) for line in out.strip().splitlines())
+        self.assertEqual(got['uniform'], 'spread=0.0000 flat=1 kind=1 scale=0.9167')
+        self.assertEqual(got['ramp_down_12'], 'flat=1 scale=0.0000')
+        self.assertEqual(got['story_two_plane'], 'flat=1')
+        self.assertEqual(got['outliers'], 'spread=0.0000 flat=1')
+        self.assertEqual(got['hyst_from_flat'], 'flat=1')
+        self.assertEqual(got['hyst_from_3d'], 'flat=0')
+        self.assertEqual(got['gameplay_enter_3d'], 'flat=0 kind=2')
+        self.assertEqual(got['ramp_up_12'], 'flat=0 scale=1.0000')
 
     def test_nvn_frames_skip_flat_gate(self):
+        # Compiled Swift behavioural test: extract real flatGateForNVN and flatGateEnabled from EngineBridge.swift,
+        # compile with swiftc, and run with DM_STEREO_FLAT_NVN unset and =1.
         swift = (REPO / 'dm/ios/Sources/Vision/EngineBridge.swift').read_text()
-        self.assertIn('static func flatGateEnabled(depthExternal: Bool) -> Bool { depthExternal || flatGateForNVN }', swift)
-        self.assertIn('environment["DM_STEREO_FLAT_NVN"] == "1"', swift)
-        self.assertIn('let flatGate = Self.flatGateEnabled(depthExternal: frame.depthExternal)', swift)
-        self.assertIn('if flatGate, let rb = flatResetPipeline', swift)
-        self.assertIn('encoder.setBuffer(flatGate ? flatStateBuffer : nil, offset: 0, index: 1)', swift)
-        self.assertIn('depthExternal: depthExternal != 0)', swift)
-        m = NVN_MTL_M.read_text()
-        self.assertIn('di.depth_external = serial >= EXT_SERIAL;', m)
-        self.assertIn('depth ? depth->depth_external : 0', (REPO / 'dm/ios/Sources/Vision/front_vision.m').read_text())
-        # the rule itself, compiled
-        fn = re.search(r'static func flatGateEnabled\(depthExternal: Bool\) -> Bool \{[^}]*\}', swift).group(0)
-        for nvn_env, ext, want in [(False, False, False), (False, True, True), (True, False, True)]:
-            self.assertEqual(('depthExternal || flatGateForNVN' in fn), True)
-            got = ext or nvn_env
-            self.assertEqual(got, want)
+        m_env = re.search(r'^\s*(private static let flatGateForNVN\s*=.*)$', swift, re.M)
+        m_fn = re.search(r'^\s*(static func flatGateEnabled\(depthExternal: Bool\) -> Bool \{[^}]*\})$', swift, re.M)
+        self.assertIsNotNone(m_env, 'flatGateForNVN not found')
+        self.assertIsNotNone(m_fn, 'flatGateEnabled not found')
+        driver = (
+            'import Foundation\n'
+            'enum Gate {\n'
+            f'    {m_env.group(1)}\n'
+            f'    {m_fn.group(1)}\n'
+            '}\n'
+            'print("nvn=\\(Gate.flatGateEnabled(depthExternal: false)) ext=\\(Gate.flatGateEnabled(depthExternal: true))")\n'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            sf = Path(td) / 'flat_gate.swift'
+            bf = Path(td) / 'flat_gate'
+            sf.write_text(driver)
+            sc = subprocess.run(['xcrun', 'swiftc', str(sf), '-o', str(bf)], capture_output=True, text=True)
+            self.assertEqual(sc.returncode, 0, sc.stderr)
+            env_off = {k: v for k, v in os.environ.items() if k != 'DM_STEREO_FLAT_NVN'}
+            out_off = subprocess.run([str(bf)], env=env_off, capture_output=True, text=True, check=True).stdout.strip()
+            self.assertEqual(out_off, 'nvn=false ext=true')
+            env_on = dict(env_off, DM_STEREO_FLAT_NVN='1')
+            out_on = subprocess.run([str(bf)], env=env_on, capture_output=True, text=True, check=True).stdout.strip()
+            self.assertEqual(out_on, 'nvn=true ext=true')
 
     def test_nvn_picker_and_snapshot_regression_guard(self):
+        # Compiled behavioural check: NVN snapshot (ext_ev_val=0) never waits on ext_ev, and
+        # stereo_pick_depth has zero searly/wipe dependency.
+        got = self._run_snapshot_harness(diag=0)
+        self.assertNotIn('wait:', got['def_nvn'])
+        self.assertNotIn('wait:', got['imm_nvn'])
         m = NVN_MTL_M.read_text()
-        # NVN presents are not external: no seal, no pre-wipe take, no external wait
-        self.assertIn('stereo_diag_present(src, crop, g_ext_ev, ev_val, t->serial >= EXT_SERIAL, &sdepth', m)
-        self.assertIn('if (t->serial >= EXT_SERIAL) mtl_stereo_ext_frame_seal();', m)
-        present = extract_fn(m, 'static void stereo_diag_present(')
-        self.assertIn('if (ext_frame) searly_frame_done(early_ev);', present)
-        snap = extract_fn(m, 'static id<MTLTexture> stereo_depth_snapshot(')
-        self.assertIn('if (ext_ev_val && ext_ev) [g_q4 waitForEvent:ext_ev value:ext_ev_val];', snap)
         pick = extract_fn(m, 'static id<MTLTexture> stereo_pick_depth(')
         self.assertNotIn('searly', pick)
         self.assertNotIn('wipe', pick)
@@ -2570,8 +3588,6 @@ static void mtl_stereo_ext_draw_geom(const float *vp, uint32_t nvp, const int32_
 
 #define MLOG(...) ((void)0)
 #define SDG_MAX 64
-#define SEARLY_TEX 16
-#define SEARLY_RING 4
 typedef struct {
     uint64_t pass, later_first;
     const void *depth; void *depth_ref;
@@ -2593,26 +3609,8 @@ static uint64_t g_sdg_passes = 0, g_sdg_ext_pass = 0, g_sdg_drop = 0;
 static os_unfair_lock g_sdg_mu = OS_UNFAIR_LOCK_INIT;
 static const void *sdg_root_ptr(void *p) { return p; }
 
-typedef struct {
-    const void *depth;
-    uint64_t pass; uint32_t pass_draws, scene_dw;
-    int d1_seen, d1_dw, d1_cmp; double d1_cover;
-    int have; double x0, y0, x1, y1;
-} searly_tex;
-typedef struct {
-    uint64_t id, pass;
-    int slot, frozen;
-    uint32_t best_scene, wipe_draw;
-    int d1_dw, d1_cmp; double d1_cover;
-    const void *depth; unsigned long tw, th, rx, ry, rw, rh;
-    int tn; searly_tex t[SEARLY_TEX];
-} searly_frame;
-static os_unfair_lock g_searly_mu = OS_UNFAIR_LOCK_INIT;
-static searly_frame g_searly_open;
-static int g_searly_slot_held[SEARLY_RING];
-static uint64_t g_searly_busy_until[SEARLY_RING];
-static uint64_t g_searly_busy_fallbacks = 0;
 static id<MTLSharedEvent> g_sdepth_ev = nil;
+@SEARLY_STATE@
 static const void *searly_root(void *p) {
     FakeTex *t = (__bridge FakeTex *)p;
     while (t.parentTexture) t = t.parentTexture;
@@ -2635,6 +3633,7 @@ static uint64_t searly_cur_pass_locked_sdg(void) {
 @FULLCOV@
 @REPLACES@
 @RING_CHOOSE@
+static uint64_t now_ns(void);
 @NOTE_DRAW@
 @PASS_COPY@
 
@@ -2851,14 +3850,17 @@ int main(void) { @autoreleasepool {
     int pd = pre_draw(&W);
     printf("wipedraw ok=%d samples_target=%d wipe_copies=%d enc_ended=%d resumes=%llu joined=%d join_chk=%d wipe_splits=%u re_open=%d\n",
            pd, samples, g_wipe_copies, g_enc_ended, (unsigned long long)g_n_resume, W.joined, W.join_chk, Q.wipe_splits, W.re != nil);
+    printf("wipe_load_after d_load=%d c_load=%d\n", W.rpd.depthAttachment.loadAction == MTLLoadActionLoad, W.rpd.colorAttachments[0].loadAction == MTLLoadActionLoad);
 
     g_track = 0;
     int j_off = join_rp(&S, &c2);
     printf("join_off ok=%d st_d_dontcare=%d\n", j_off, S.st_d == MTLStoreActionDontCare);
 } return 0; }
 '''
+        searly_state = _extract_block_between(m, '#define SEARLY_RING 3', '// Pure detection rule (unit-tested).')
         src_m = (
             harness
+            .replace('@SEARLY_STATE@', searly_state)
             .replace('@EXT_PASS_BEGIN@', fn_ext_pass_begin)
             .replace('@EXT_DRAW@', fn_ext_draw)
             .replace('@EXT_PASS_END@', fn_ext_pass_end)

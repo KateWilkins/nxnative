@@ -2766,7 +2766,7 @@ typedef struct {
     id<MTLCounterSampleBuffer> ts_buf; uint32_t nts, ts_cap, ts_seg_start;
     uint32_t nwrites, write_cap; query_write *writes;
 #if TARGET_OS_VISION
-    uint32_t wipe_splits, wipe_limit;
+    uint32_t wipe_splits, wipe_limit, vis_base;
 #endif
 } subq_t;
 typedef struct { uint64_t offset; uint32_t count, isz, restart, inst; int32_t base; uint32_t first_inst; } fan_p;   // vk_fan.metal's Fan
@@ -2983,6 +2983,9 @@ static void occ_start(rs_t *s) {
 }
 #if TARGET_OS_VISION
 // Each kept-wipe split reopens the render encoder and takes another visibility slot when an occlusion query is active.
+// Galaxy 1 headset session, 31 Dec 2026 (DM_STEREO_DIAG, 716 one-second vk-submit summaries, 215293 submits): wipe splits per submit
+// at most 1 of 4, cap skips 0, so the split cap of 4 is kept. No submit used occlusion queries (vis_submits 0), so the visibility
+// reserve itself was not exercised and is left at 4.
 enum { VK_WIPE_VIS_RESERVE = 4 };
 static uint64_t g_vk_wipe_cap_skips;
 static uint64_t g_vk_wipe_cap_last_log;
@@ -2997,6 +3000,7 @@ static int vk_stereo_wipe_split_allow(subq_t *q) {
     if (q && q->wipe_splits < q->wipe_limit) { q->wipe_splits++; return 1; }
     uint64_t n = __atomic_add_fetch(&g_vk_wipe_cap_skips, 1, __ATOMIC_RELAXED);
     uint64_t now = now_ns(), last = __atomic_load_n(&g_vk_wipe_cap_last_log, __ATOMIC_RELAXED);
+    // Rare abnormal fallback: keep on without DM_STEREO_DIAG (rate-limited to 5s) so a submit exceeding VK_WIPE_VIS_RESERVE is not silent.
     if (!last || now - last >= 5000000000ULL) {
         __atomic_store_n(&g_vk_wipe_cap_last_log, now, __ATOMIC_RELAXED);
         LOG("[vk] pre-wipe split limit reached (%u per submit, %llu skipped so far): this wipe is not captured",
@@ -3342,7 +3346,9 @@ static void begin_rp(rs_t *s, const c_brp *c) {
             }
         }
     }
+#if TARGET_OS_VISION
     int vk_d_was_clear = 0; double vk_d_clear_val = 1.0;
+#endif
     if (rp->depth >= 0 && (uint32_t)rp->depth < fb->n) {
         int a = rp->depth; const ratt *at = &rp->att[a]; const fmt_t *f = fmt_of(at->fmt); id<MTLTexture> t = fb->v[a]->tex;
         w = umin(w, (uint32_t)t.width); h = umin(h, (uint32_t)t.height);
@@ -3350,7 +3356,9 @@ static void begin_rp(rs_t *s, const c_brp *c) {
         VkImageAspectFlags ds_partial = 0;
         if (fmt_has_depth(f)) {
             if (at->load == VK_ATTACHMENT_LOAD_OP_CLEAR && (uint32_t)a < c->nclear) {
+#if TARGET_OS_VISION
                 vk_d_was_clear = 1; vk_d_clear_val = c->clear[a].depthStencil.depth;
+#endif
                 if (full_ds) { d.depthAttachment.loadAction = MTLLoadActionClear; d.depthAttachment.clearDepth = c->clear[a].depthStencil.depth; }
                 else { d.depthAttachment.loadAction = MTLLoadActionLoad; ds_partial |= VK_IMAGE_ASPECT_DEPTH_BIT; }
             } else {
@@ -3403,8 +3411,6 @@ static void begin_rp(rs_t *s, const c_brp *c) {
         }
         vk_stereo_cpass_begin(s, d, sw);
     }
-#else
-    (void)vk_d_was_clear; (void)vk_d_clear_val;
 #endif
 }
 static void begin_rend(rs_t *s, const c_brend *c) {
@@ -3444,14 +3450,18 @@ static void begin_rend(rs_t *s, const c_brend *c) {
             }
         }
     }
+#if TARGET_OS_VISION
     int vk_d_was_clear = 0; double vk_d_clear_val = 1.0;
+#endif
     if (c->has_depth && c->depth.view && c->depth.view->tex) {
         const rend_att *at = &c->depth; const fmt_t *f = fmt_of(at->view->fmt); id<MTLTexture> t = at->view->tex;
         if (fmt_has_depth(f)) {
             any_att = 1; w = umin(w, (uint32_t)t.width); h = umin(h, (uint32_t)t.height);
             int full_d = c->layers == 1 && rect_covers_tex(c->area, t, 0);
             if (!resuming && at->load == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+#if TARGET_OS_VISION
                 vk_d_was_clear = 1; vk_d_clear_val = at->clear.depthStencil.depth;
+#endif
                 if (full_d) { d.depthAttachment.loadAction = MTLLoadActionClear; d.depthAttachment.clearDepth = at->clear.depthStencil.depth; }
                 else { d.depthAttachment.loadAction = MTLLoadActionLoad; pclears[npclear++] = (VkClearAttachment){.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT, .clearValue.depthStencil = at->clear.depthStencil}; }
             } else {
@@ -3525,8 +3535,6 @@ static void begin_rend(rs_t *s, const c_brend *c) {
         }
         vk_stereo_cpass_begin(s, d, sw);
     }
-#else
-    (void)vk_d_was_clear; (void)vk_d_clear_val;
 #endif
 }
 // Bind the resources a shader's table row lists, for one stage (ST_*)
@@ -5872,6 +5880,35 @@ static int try_host_submit(uint32_t n, const VkSubmitInfo *si, VkFence f) {
     return 1;
 }
 
+#if TARGET_OS_VISION
+// DM_STEREO_DIAG=1: once-per-second summary of wipe splits per submit and occlusion visibility slots used vs reserved.
+// Called under g_qmu at submit time (event-driven, no polling); returns immediately when diagnostics are off.
+static void vk_stereo_diag_submit(const subq_t *q) {
+    if (!mtl_stereo_diag_enabled() || !q) return;
+    static uint64_t last_ns;
+    static uint32_t submits, splits_tot, splits_max, vis_submits, vis_used_max, vis_cap_max, vis_res_max;
+    submits++;
+    splits_tot += q->wipe_splits;
+    if (q->wipe_splits > splits_max) splits_max = q->wipe_splits;
+    if (q->vis) {
+        vis_submits++;
+        if (q->nvis > vis_used_max) vis_used_max = q->nvis;
+        if (q->cap > vis_cap_max) vis_cap_max = q->cap;
+        uint32_t res_used = (q->nvis > q->vis_base) ? (q->nvis - q->vis_base) : 0;
+        if (res_used > vis_res_max) vis_res_max = res_used;
+    }
+    uint64_t now = now_ns();
+    if (!last_ns) { last_ns = now; return; }
+    if (now - last_ns < 1000000000ULL) return;
+    last_ns = now;
+    uint64_t skips = __atomic_load_n(&g_vk_wipe_cap_skips, __ATOMIC_RELAXED);
+    LOG("[stereo-diag] vk-submit (1s): submits=%u wipe_splits_max=%u/%u total=%u cap_skips=%llu vis_submits=%u vis_used_max=%u/%u vis_reserve_used_max=%u/%u",
+        submits, splits_max, (unsigned)VK_WIPE_VIS_RESERVE, splits_tot, (unsigned long long)skips,
+        vis_submits, vis_used_max, vis_cap_max, vis_res_max, (unsigned)VK_WIPE_VIS_RESERVE);
+    submits = splits_tot = splits_max = vis_submits = vis_used_max = vis_cap_max = vis_res_max = 0;
+}
+#endif
+
 VKB(vkQueueSubmit, VkResult, VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFence f) {
     (void)q; dm_gfx_enter();   // blocks while the app is in the background (iOS allows no GPU work there)
     @autoreleasepool {
@@ -5890,6 +5927,7 @@ VKB(vkQueueSubmit, VkResult, VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFe
             for (uint32_t i = 0; i < n; i++)   // occlusion and timestamp queries need their buffers before the first encoder
                 for (uint32_t j = 0; j < si[i].commandBufferCount; j++) { int in_q = 0; count_ops(si[i].pCommandBuffers[j], &sq->cap, &nsplit, &nts, &in_q, 0); }
 #if TARGET_OS_VISION
+            sq->vis_base = sq->cap ? (sq->cap + nsplit) : 0;
             vk_stereo_wipe_reserve(sq);
 #endif
             if (sq->cap) {
@@ -5911,6 +5949,9 @@ VKB(vkQueueSubmit, VkResult, VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFe
                     rs_t s = {0}; s.cb = cb; s.sq = sq;
                     replay(&s, si[i].pCommandBuffers[j]); cb = s.cb;
                 }
+#if TARGET_OS_VISION
+            vk_stereo_diag_submit(sq);
+#endif
             submit_segment(cb, sq, f, 1);
             g_n_submit++;
         }

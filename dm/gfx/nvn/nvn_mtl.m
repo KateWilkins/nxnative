@@ -15379,6 +15379,9 @@ static void tr_toggle_present_commit(MTL4CommitOptions *o) {
 // scene, so the main scene is kept. No wipe: present snapshots as before.
 // Frames: vkQueuePresentKHR seals the frame being recorded (mtl_stereo_ext_frame_seal) into a small FIFO; the present thread takes the
 // oldest sealed frame. A frame N+1 submitted before frame N's present_enqueue therefore writes its own state, never N's.
+// Galaxy 1 headset session, 31 Dec 2026 (DM_STEREO_DIAG, 712 one-second prewipe summaries, 43034 frames): depth textures per frame
+// 1..1 of SEARLY_TEX 4, overflow frames 0; sealed FIFO max 1 of SEARLY_SEALED 4; ring held max 1 and busy max 2 of SEARLY_RING 3;
+// slot_busy_fallbacks, seal_overflow and tex_overflow all 0. Each limit kept.
 #define SEARLY_RING 3
 #define SEARLY_TEX 4
 #define SEARLY_SEALED 4
@@ -15394,6 +15397,7 @@ typedef struct {
     uint32_t best_scene;            // scene depth writes since the previous wipe, for the kept wipe
     unsigned long rx, ry, rw, rh, tw, th;   // region copied (texture pixels) and the source texture size
     int d1_dw, d1_cmp; double d1_cover;    // draw 1 of the kept wipe's pass
+    uint32_t tex_overflow;          // depth-texture draws skipped in this frame because tn == SEARLY_TEX
     uint64_t id;                    // seal sequence number
 } searly_frame;
 static searly_frame g_searly_open = {.slot = -1};
@@ -15406,13 +15410,34 @@ static os_unfair_lock g_searly_mu = OS_UNFAIR_LOCK_INIT;
 static int g_searly_used_slot = -1;                 // slot handed to the snapshot this present, marked busy once its event value is known
 static uint64_t g_searly_busy_fallbacks;            // wipes whose capture found every slot busy (present then uses the post-wipe depth)
 static uint64_t g_searly_overflow;                  // seals dropped because the sealed FIFO was full
+static uint64_t g_searly_tex_overflow;              // frames that exceeded SEARLY_TEX depth textures
+static uint64_t g_searly_tex_overflow_last_log;     // protected by g_searly_mu
 // last present's outcome, for the once-per-second DM_STEREO_DIAG line
 static int g_searly_log_taken, g_searly_log_sealed; static uint64_t g_searly_log_id, g_searly_log_pass; static uint32_t g_searly_log_draw;
 static unsigned long g_searly_log_rect[6]; static int g_searly_log_d1_dw, g_searly_log_d1_cmp; static double g_searly_log_d1_cover;
+// DM_STEREO_DIAG=1 per-second window accumulators (protected by g_searly_mu; untouched when diagnostics are off)
+static uint32_t g_searly_d_frames, g_searly_d_tn_min, g_searly_d_tn_max, g_searly_d_ovf_frames;
+static int g_searly_d_sealed_max, g_searly_d_held_max, g_searly_d_busy_max;
+static uint32_t g_searly_d_cov_n, g_searly_d_cov_lt95, g_searly_d_cov_ge95;
+static double g_searly_d_cov_min, g_searly_d_cov_max, g_searly_d_cov_lt95_max, g_searly_d_cov_ge95_min;
+
+static void searly_diag_note_occupancy_locked(void) {
+    if (!stereo_diag_on()) return;
+    if (g_searly_sn > g_searly_d_sealed_max) g_searly_d_sealed_max = g_searly_sn;
+    uint64_t done = g_sdepth_ev ? g_sdepth_ev.signaledValue : 0;
+    int held = 0, busy = 0;
+    for (int k = 0; k < SEARLY_RING; k++) {
+        if (g_searly_slot_held[k]) { held++; busy++; }
+        else if (g_searly_busy_until[k] && done < g_searly_busy_until[k]) busy++;
+    }
+    if (held > g_searly_d_held_max) g_searly_d_held_max = held;
+    if (busy > g_searly_d_busy_max) g_searly_d_busy_max = busy;
+}
 
 // Pure detection rule (unit-tested).
 static int stereo_wipe_draw(int depth_write, unsigned cmp, int colour_off, int have_rect, double cover, uint32_t scene_dw) {
     if (!depth_write || cmp != (unsigned)MTLCompareFunctionAlways || !colour_off || !have_rect) return 0;
+    // Galaxy 1, 31 Dec 2026: all 29226 wipe candidates logged had coverage 1.000 (none below 0.95), so 0.95 is kept.
     if (!(cover >= 0.95)) return 0;
     return scene_dw > 0;
 }
@@ -15463,7 +15488,21 @@ int mtl_stereo_ext_note_draw(void *depth_tex, int depth_write, unsigned mtl_cmp_
     int i = 0;
     for (; i < f->tn; i++) if (f->t[i].depth == root) break;
     if (i == f->tn) {
-        if (f->tn >= SEARLY_TEX) { os_unfair_lock_unlock(&g_searly_mu); return 0; }
+        if (f->tn >= SEARLY_TEX) {
+            // f->tex_overflow counts every skipped draw for diagnostics; the global count and warning are once per frame.
+            if (f->tex_overflow++ == 0) {
+                g_searly_tex_overflow++;
+                uint64_t now = now_ns();
+                // Rare abnormal fallback: keep on without DM_STEREO_DIAG (at most once per 5 s) so a frame exceeding SEARLY_TEX is not silent.
+                if (!g_searly_tex_overflow_last_log || now - g_searly_tex_overflow_last_log >= 5000000000ULL) {
+                    g_searly_tex_overflow_last_log = now;
+                    MLOG("[stereo-picker] pre-wipe depth texture table full (%d per frame, %llu frames so far): extra depth textures are not tracked for wipes",
+                         SEARLY_TEX, (unsigned long long)g_searly_tex_overflow);
+                }
+            }
+            os_unfair_lock_unlock(&g_searly_mu);
+            return 0;
+        }
         memset(&f->t[i], 0, sizeof f->t[i]); f->t[i].depth = root; f->tn++;
     }
     searly_tex *t = &f->t[i];
@@ -15484,6 +15523,18 @@ int mtl_stereo_ext_note_draw(void *depth_tex, int depth_write, unsigned mtl_cmp_
     }
     if (!t->d1_seen) { t->d1_seen = 1; t->d1_dw = depth_write; t->d1_cmp = (int)mtl_cmp_fn; t->d1_cover = cover; }
     if (!depth_write) { os_unfair_lock_unlock(&g_searly_mu); return 0; }
+    if (stereo_diag_on() && mtl_cmp_fn == (unsigned)MTLCompareFunctionAlways && colour_off && have_rect && t->scene_dw > 0) {
+        if (!g_searly_d_cov_n || cover < g_searly_d_cov_min) g_searly_d_cov_min = cover;
+        if (!g_searly_d_cov_n || cover > g_searly_d_cov_max) g_searly_d_cov_max = cover;
+        g_searly_d_cov_n++;
+        if (cover >= 0.95) {
+            if (!g_searly_d_cov_ge95 || cover < g_searly_d_cov_ge95_min) g_searly_d_cov_ge95_min = cover;
+            g_searly_d_cov_ge95++;
+        } else {
+            if (!g_searly_d_cov_lt95 || cover > g_searly_d_cov_lt95_max) g_searly_d_cov_lt95_max = cover;
+            g_searly_d_cov_lt95++;
+        }
+    }
     int wipe = stereo_wipe_draw(depth_write, mtl_cmp_fn, colour_off, have_rect, cover, t->scene_dw);
     uint32_t since = t->scene_dw;
     if (!stereo_fullcov_always(depth_write, mtl_cmp_fn, have_rect, cover)) t->scene_dw++;
@@ -15496,10 +15547,11 @@ int mtl_stereo_ext_note_draw(void *depth_tex, int depth_write, unsigned mtl_cmp_
                 int k = searly_ring_choose(g_searly_slot_held, g_searly_busy_until, done, SEARLY_RING);
                 if (k < 0) {
                     g_searly_busy_fallbacks++;
+                    // Rare abnormal fallback: keep on without DM_STEREO_DIAG (rate-limited) so ring exhaustion is visible.
                     if (g_searly_busy_fallbacks <= 5 || !(g_searly_busy_fallbacks % 120))
                         MLOG("[stereo-picker] pre-wipe slot ring busy (%llu so far): this wipe is not captured, present uses the depth at present",
                              (unsigned long long)g_searly_busy_fallbacks);
-                } else { f->slot = k; g_searly_slot_held[k] = 1; }
+                } else { f->slot = k; g_searly_slot_held[k] = 1; searly_diag_note_occupancy_locked(); }
             }
             if (f->slot >= 0) {
                 capture = 1;
@@ -15590,6 +15642,13 @@ void mtl_stereo_ext_wipe_copy(void *cbp, void *depth_tex) {
 void mtl_stereo_ext_frame_seal(void) {
     if (!stereo_track_on()) return;
     os_unfair_lock_lock(&g_searly_mu);
+    if (stereo_diag_on()) {
+        uint32_t tn = (uint32_t)g_searly_open.tn;
+        if (!g_searly_d_frames || tn < g_searly_d_tn_min) g_searly_d_tn_min = tn;
+        if (!g_searly_d_frames || tn > g_searly_d_tn_max) g_searly_d_tn_max = tn;
+        g_searly_d_frames++;
+        if (g_searly_open.tex_overflow) g_searly_d_ovf_frames++;
+    }
     g_searly_open.id = ++g_searly_seal_seq;
     if (g_searly_sn < SEARLY_SEALED) {
         g_searly_sealed[(g_searly_sh + g_searly_sn) % SEARLY_SEALED] = g_searly_open;
@@ -15597,9 +15656,11 @@ void mtl_stereo_ext_frame_seal(void) {
     } else {
         g_searly_overflow++;
         if (g_searly_open.slot >= 0) g_searly_slot_held[g_searly_open.slot] = 0;
+        // Rare abnormal fallback: keep on without DM_STEREO_DIAG (rate-limited) so sealed FIFO overflow is visible.
         if (g_searly_overflow <= 5 || !(g_searly_overflow % 120))
             MLOG("[stereo-picker] pre-wipe sealed frame queue full (%llu so far): this frame uses the depth at present", (unsigned long long)g_searly_overflow);
     }
+    searly_diag_note_occupancy_locked();
     memset(&g_searly_open, 0, sizeof g_searly_open); g_searly_open.slot = -1;
     os_unfair_lock_unlock(&g_searly_mu);
 }
@@ -15649,12 +15710,22 @@ static void searly_diag_second(int ext_frame) {
     if (last && now - last < 1.0) return;
     last = now;
     os_unfair_lock_lock(&g_searly_mu);
-    MLOG("[stereo-trace] prewipe frame=%llu sealed_waiting=%d slot_used=%d wipe_pass=%llu wipe_draw=%u draw1 dwrite=%d cmp=%d cover=%.2f scene_region=%lu,%lu %lux%lu snapshot=%s ext_wait=%d slot_busy_fallbacks=%llu seal_overflow=%llu",
+    MLOG("[stereo-trace] prewipe frame=%llu sealed_waiting=%d slot_used=%d wipe_pass=%llu wipe_draw=%u draw1 dwrite=%d cmp=%d cover=%.2f scene_region=%lu,%lu %lux%lu snapshot=%s ext_wait=%d slot_busy_fallbacks=%llu seal_overflow=%llu tex_overflow=%llu",
          (unsigned long long)g_searly_log_id, g_searly_log_sealed, g_searly_log_taken, (unsigned long long)g_searly_log_pass, g_searly_log_draw,
          g_searly_log_d1_dw, g_searly_log_d1_cmp, g_searly_log_d1_cover,
          g_searly_log_rect[0], g_searly_log_rect[1], g_searly_log_rect[2], g_searly_log_rect[3],
          g_searly_log_deferred ? "deferred" : "immediate", g_searly_log_waited,
-         (unsigned long long)g_searly_busy_fallbacks, (unsigned long long)g_searly_overflow);
+         (unsigned long long)g_searly_busy_fallbacks, (unsigned long long)g_searly_overflow, (unsigned long long)g_searly_tex_overflow);
+    MLOG("[stereo-diag] prewipe-stats (1s): frames=%u depth_tex=%u..%u/%d ovf_frames=%u sealed_max=%d/%d ring_held_max=%d/%d ring_busy_max=%d/%d wipe_cov_n=%u lt95=%u(max=%.3f) ge95=%u(min=%.3f) range=%.3f..%.3f",
+         g_searly_d_frames, g_searly_d_frames ? g_searly_d_tn_min : 0u, g_searly_d_frames ? g_searly_d_tn_max : 0u, SEARLY_TEX, g_searly_d_ovf_frames,
+         g_searly_d_sealed_max, SEARLY_SEALED, g_searly_d_held_max, SEARLY_RING, g_searly_d_busy_max, SEARLY_RING,
+         g_searly_d_cov_n, g_searly_d_cov_lt95, g_searly_d_cov_lt95 ? g_searly_d_cov_lt95_max : 0.0,
+         g_searly_d_cov_ge95, g_searly_d_cov_ge95 ? g_searly_d_cov_ge95_min : 0.0,
+         g_searly_d_cov_n ? g_searly_d_cov_min : 0.0, g_searly_d_cov_n ? g_searly_d_cov_max : 0.0);
+    g_searly_d_frames = g_searly_d_tn_min = g_searly_d_tn_max = g_searly_d_ovf_frames = 0;
+    g_searly_d_sealed_max = g_searly_d_held_max = g_searly_d_busy_max = 0;
+    g_searly_d_cov_n = g_searly_d_cov_lt95 = g_searly_d_cov_ge95 = 0;
+    g_searly_d_cov_min = g_searly_d_cov_max = g_searly_d_cov_lt95_max = g_searly_d_cov_ge95_min = 0.0;
     os_unfair_lock_unlock(&g_searly_mu);
 }
 // ---------- end pre-wipe depth capture ----------
