@@ -10,6 +10,8 @@ It is not an emulator: the game's own code runs directly on the Apple chip, with
 
 ## Apple Vision Pro
 
+[![Listed in the AVP Ports Index](https://img.shields.io/badge/AVP_Ports_Index-listed-0A84FF)](https://github.com/edgytoast/avp-ports-index/blob/main/ports/nxnative.md)
+
 What this fork adds for visionOS on top of upstream:
 
 - **Real-time 3D Portal** — depth-based stereo rendering behind the glass window, with an adjustable Depth slider and **Keep HUD in 2D** to keep menus and overlays flat on the glass.
