@@ -21,7 +21,23 @@ import tempfile
 import unittest
 
 REPO = Path(__file__).resolve().parents[3]
-NVN_MTL_M = REPO / 'dm/gfx/nvn/nvn_mtl.m'
+# The visionOS stereo, depth-snapshot and Flat HUD code moved out of nvn_mtl.m when upstream split the renderer:
+# the stereo block is nvn_stereo.m, the present hand-off is nvn_present.m, and replay-side call sites are in nvn_mtl.m
+# and its .inc files. The scans and extractions below read all of them as one text, each file kept whole so its
+# TARGET_OS_VISION guards still apply.
+NVN_STEREO_SOURCES = tuple(REPO / 'dm/gfx/nvn' / n for n in (
+    'nvn_mtl.m', 'nvn_stereo.m', 'nvn_present.m',
+    'nvn_compute_copy.inc', 'nvn_pass_lookahead.inc', 'nvn_alias_upscale.inc', 'nvn_upload.inc'))
+
+
+class _JoinedSources:
+    name = 'nvn_mtl.m+nvn_stereo.m+nvn_present.m'
+
+    def read_text(self) -> str:
+        return ''.join(p.read_text() + chr(10) for p in NVN_STEREO_SOURCES)
+
+
+NVN_MTL_M = _JoinedSources()
 NVN_MTL_H = REPO / 'dm/gfx/nvn/nvn_mtl.h'
 HLE_VK_M = REPO / 'dm/gfx/vk/hle_vk.m'
 
@@ -830,8 +846,10 @@ class VkStereoDiagColorPassTests(unittest.TestCase):
         vk = HLE_VK_M.read_text()
         mt = NVN_MTL_M.read_text()
         hd = NVN_MTL_H.read_text()
-        for name, text in (('hle_vk.m', vk), ('nvn_mtl.m', mt), ('nvn_mtl.h', hd)):
+        for name, text in (('hle_vk.m', vk),) + tuple((p.name, p.read_text()) for p in NVN_STEREO_SOURCES + (REPO / 'dm/gfx/nvn/nvn_stereo.h',)) + (('nvn_mtl.h', hd),):
             guard = self.vision_lines(text)
+            if name == 'nvn_stereo.m':
+                self.assertRegex(text, r'cpass|sdg_vc_|g_sdg_vc|sdg_cp_')
             for lineno, line in enumerate(text.splitlines(), 1):
                 if re.search(r'cpass|sdg_vc_|g_sdg_vc|sdg_cp_', line) and lineno in guard:
                     self.assertTrue(guard[lineno], f'{name}:{lineno} uses colour-pass diagnostics outside visionOS: {line}')
@@ -879,7 +897,7 @@ class VkStereoDiagColorPassTests(unittest.TestCase):
             self.assertLess(part.index('pre_draw(s)'), part.index(call))
 
         self.assertIn('sdg_vc_reset();', extract_fn(mt, 'static void sdg_reset_table('))
-        present = extract_fn(mt, 'static void stereo_diag_present(')
+        present = extract_fn(mt, 'void stereo_diag_present(')
         self.assertLess(present.index('if (hit) {'), present.index('sdg_vc_log(src);'))
         self.assertLess(present.index('sdg_log_copies(src);'), present.index('sdg_vc_log(src);'))
         self.assertLess(present.index('sdg_vc_log(src);'), present.rindex('sdg_reset_table();'))
@@ -1479,11 +1497,13 @@ class VkStereoRegionFallbackTests(unittest.TestCase):
             body = extract_fn(vk, sig)
             self.assertNotIn('os_unfair_lock', body)
             self.assertNotIn('mtl_stereo_ext_pass_region(', body)
-        present = extract_fn(mt, 'static void stereo_diag_present(')
+        present = extract_fn(mt, 'void stereo_diag_present(')
         self.assertLess(present.index('stereo_pick_depth(src, crop, &rev_z, &region)'), present.index('sdg_reset_table();', present.index('stereo_pick_depth(')))
         self.assertIn('stereo_depth_snapshot(early ? early : dsrc, &dev, &dtok, src, crop, &region,', present)
-        for name, text in (('hle_vk.m', vk), ('nvn_mtl.m', mt), ('nvn_mtl.h', hd)):
+        for name, text in (('hle_vk.m', vk),) + tuple((p.name, p.read_text()) for p in NVN_STEREO_SOURCES + (REPO / 'dm/gfx/nvn/nvn_stereo.h',)) + (('nvn_mtl.h', hd),):
             guard = VkStereoDiagColorPassTests.vision_lines(text)
+            if name == 'nvn_stereo.m':
+                self.assertRegex(text, r'mtl_stereo_ext_pass_region|vk_stereo_region|stereo_fallback_region|stereo_region')
             for lineno, line in enumerate(text.splitlines(), 1):
                 if re.search(r'mtl_stereo_ext_pass_region|vk_stereo_region|stereo_fallback_region|stereo_region', line) and lineno in guard:
                     self.assertTrue(guard[lineno], f'{name}:{lineno} uses stereo region tracking outside visionOS: {line}')
@@ -1522,7 +1542,7 @@ class VkStereoTraceDiagTests(unittest.TestCase):
             'static void tr_snappath(',
             'static void tr_toggle_released(',
             'static int tr_toggle_watch(',
-            'static void tr_toggle_present_commit(',
+            'void tr_toggle_present_commit(',
         ))
         harness = r"""
 #import <Foundation/Foundation.h>
@@ -1693,6 +1713,16 @@ static void die_if_reached(void) { g_calls++; }
                     hits += 1
                     self.assertTrue(guard.get(lineno, False), f'{path.name}:{lineno} trace code outside TARGET_OS_VISION: {line}')
             self.assertGreater(hits, 0, path.name)
+        present = (REPO / 'dm/gfx/nvn/nvn_present.m').read_text()
+        guard = self.vision_lines(present)
+        seen = 0
+        for lineno, line in enumerate(present.splitlines(), 1):
+            if re.search(r'stereo_color_acquire\(|stereo_color_copy_on_cb\(|stereo_mirror_publish\(|stereo_diag_present\(|sdepth_tok_cleanup|scolor_tok_cleanup', line):
+                seen += 1
+                self.assertTrue(guard.get(lineno, False), f'nvn_present.m:{lineno} stereo present code outside TARGET_OS_VISION: {line}')
+        self.assertGreater(seen, 0, 'nvn_present.m')
+        stereo = (REPO / 'dm/gfx/nvn/nvn_stereo.m').read_text()
+        self.assertIn('void stereo_diag_present(', stereo)
 
     def test_trace_does_not_change_the_snapshot_waits_or_release(self):
         # Compiled behavioural check: run real stereo_depth_snapshot with diag=0 vs diag=1
@@ -2143,7 +2173,7 @@ int main(void) { @autoreleasepool {
             'int mtl_stereo_ext_note_draw(', 'void mtl_stereo_ext_wipe_copy(', 'void mtl_stereo_ext_frame_seal(',
             'static id<MTLTexture> searly_take(', 'static void searly_frame_done(',
         ])
-        present = extract_fn(m, 'static void stereo_diag_present(')
+        present = extract_fn(m, 'void stereo_diag_present(')
         sel_line = [l.strip() for l in present.splitlines() if 'id<MTLTexture> early =' in l][0]
         snap_arg = 'early ? early : dsrc' if 'early ? early : dsrc' in present else 'dsrc'
         body = rf"""
@@ -2706,10 +2736,11 @@ class VkStereoReviewFixTests(unittest.TestCase):
         m = Path(td) / (name + '.m')
         b = Path(td) / name
         m.write_text(src)
+        # The snapshot harness includes nvn_stereo.h, which is empty off visionOS: compile it for visionOS.
         cmd = ['xcrun', 'clang', '-fobjc-arc']
         if frameworks:
             cmd += ['-framework', 'Foundation', '-framework', 'Metal']
-        cc = subprocess.run(cmd + [str(m), '-o', str(b)], capture_output=True, text=True)
+        cc = subprocess.run(cmd + ['-I', str(REPO / 'dm/gfx/nvn'), '-I', str(REPO / 'dm/host'), str(m), '-o', str(b)], capture_output=True, text=True)
         self.assertEqual(cc.returncode, 0, cc.stderr)
         return subprocess.run([str(b)], capture_output=True, text=True, check=True).stdout
 
@@ -2825,6 +2856,14 @@ int main(void) {
     def _run_snapshot_harness(diag=0):
         m = NVN_MTL_M.read_text()
         fn_snap = extract_fn(m, 'static id<MTLTexture> stereo_depth_snapshot(')
+        # nvn_stereo.m reaches the recorder through its runtime hooks: take the wrappers and the replay-side
+        # implementations (nvn_mtl.m mtl_stereo_snapshot_commit) too, so the harness still runs the real deferred path.
+        # One-line wrappers end in "}", not a line of their own, so take the wrapper block by its bounds.
+        w0 = m.index(chr(10) + 'static int rec_on(void) { return g_stereo_hooks') + 1
+        w1 = m.index('#define g_pass stereo_pass_()', w0) + len('#define g_pass stereo_pass_()')
+        impl = 'static int mtl_stereo_snapshot_commit(id<MTL4CommandBuffer> cb, MTL4CommitOptions *o, id<MTLSharedEvent> ext_ev, uint64_t ext_ev_val,'
+        i0 = m.rindex(chr(10) + impl) + 1   # the definition, after its prototype
+        fn_hooks = m[w0:w1] + chr(10) + extract_fn(m, 'static int stereo_snapshot_commit(') + m[i0:m.index(chr(10) + '}' + chr(10), i0) + 3]
         harness = r"""
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -2835,8 +2874,8 @@ int main(void) {
 #include <stdlib.h>
 
 static int g_diag = """ + str(int(diag)) + r""";
-static int g_rec = 0, g_rb_started = 0;
-static int rec_on(void) { return g_rec; }
+static int g_rec = 0, g_harness_rb_started = 0;
+static int harness_rec_on(void) { return g_rec; }
 static int on_sub_thread(void) { return 0; }
 static void rec_publish(void) {}
 static int stereo_diag_on(void) { return g_diag; }
@@ -2865,7 +2904,7 @@ static id stereo_hud_present(id s, const int c[4], id d, int k, id cb) { (void)s
 static void tr_snapshot_encode(id cb, id dst, int rev, uint64_t seq) { (void)cb;(void)dst;(void)rev;(void)seq; }
 static void tr_snappath(int d, uint64_t e, int w, unsigned long x, unsigned long y, unsigned long cw, unsigned long ch, const stereo_region *r, uint64_t s) { (void)d;(void)e;(void)w;(void)x;(void)y;(void)cw;(void)ch;(void)r;(void)s; }
 static void shud_pp_check_later(id a, id b, uint64_t v) { (void)a;(void)b;(void)v; }
-static void cb_end(id cb, id opts) { (void)cb;(void)opts; }
+static void harness_cb_end(id cb, id opts) { (void)cb;(void)opts; }
 
 static NSMutableArray<NSString *> *g_trace;
 @interface FakeOpts : NSObject @end
@@ -2934,9 +2973,22 @@ static void rec_own_push(rec_blk *b) {
         }
     }
 }
+static int harness_rb_started(void) { return g_harness_rb_started; }
 static int stereo_depth_ensure_ring(void) { return 1; }
+#define TARGET_OS_VISION 1   // host build of the visionOS-only nvn_stereo.h declarations
+#include "nvn_stereo.h"
+static nvn_stereo_hooks g_stereo_hooks;
+""" + fn_hooks + r"""
+static void stereo_hooks_install(void) {
+    g_stereo_hooks.cb_end = (void (*)(id, id))harness_cb_end;
+    g_stereo_hooks.rec_on = harness_rec_on;
+    g_stereo_hooks.rb_started = harness_rb_started;
+    g_stereo_hooks.rec_note_wait = rec_note_wait;
+    g_stereo_hooks.snapshot_commit = mtl_stereo_snapshot_commit;
+}
 """ + fn_snap + r"""
 int main(void) { @autoreleasepool {
+    stereo_hooks_install();
     g_dev = MTLCreateSystemDefaultDevice();
     g_q4 = [FakeQ4 new]; g_sdepth_ev = [g_dev newSharedEvent];
     for (int i = 0; i < SDEPTH_RING; i++) g_sdepth_cons_ev[i] = [g_dev newSharedEvent];
@@ -2949,19 +3001,19 @@ int main(void) { @autoreleasepool {
     int crop[4] = {0, 0, 1280, 720};
     stereo_region reg = {0};
 
-    g_rec = 1; g_rb_started = 1; g_trace = [NSMutableArray array];
+    g_rec = 1; g_harness_rb_started = 1; g_trace = [NSMutableArray array];
     (void)stereo_depth_snapshot(dsrc, NULL, NULL, dsrc, crop, &reg, ext_ev, 77, NULL);
     printf("def_ext %s\n", [[g_trace componentsJoinedByString:@","] UTF8String]);
 
-    g_rec = 0; g_rb_started = 0; g_trace = [NSMutableArray array];
+    g_rec = 0; g_harness_rb_started = 0; g_trace = [NSMutableArray array];
     (void)stereo_depth_snapshot(dsrc, NULL, NULL, dsrc, crop, &reg, ext_ev, 88, NULL);
     printf("imm_ext %s\n", [[g_trace componentsJoinedByString:@","] UTF8String]);
 
-    g_rec = 1; g_rb_started = 1; g_trace = [NSMutableArray array];
+    g_rec = 1; g_harness_rb_started = 1; g_trace = [NSMutableArray array];
     (void)stereo_depth_snapshot(dsrc, NULL, NULL, dsrc, crop, &reg, ext_ev, 0, NULL);
     printf("def_nvn %s\n", [[g_trace componentsJoinedByString:@","] UTF8String]);
 
-    g_rec = 0; g_rb_started = 0; g_trace = [NSMutableArray array];
+    g_rec = 0; g_harness_rb_started = 0; g_trace = [NSMutableArray array];
     (void)stereo_depth_snapshot(dsrc, NULL, NULL, dsrc, crop, &reg, ext_ev, 0, NULL);
     printf("imm_nvn %s\n", [[g_trace componentsJoinedByString:@","] UTF8String]);
     return 0;

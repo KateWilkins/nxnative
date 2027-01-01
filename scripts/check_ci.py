@@ -759,6 +759,8 @@ def select_tool_tests(changed: list[str], *, full: bool = False, repo: Path = RE
                     selected.update(('dm/gfx/tests/test_nvn_rt_api.py', 'dm/gfx/tests/test_nvn_rt_program.py'))
                 if name == 'nvn_ndve.inc':
                     selected.add('dm/gfx/tests/test_ndve_engine.py')
+                if name in ('nvn_shader.m', 'nvn_pso.m'):
+                    selected.add('dm/gfx/tests/test_dmsh_metalwa.py')
             elif p.startswith('dm/gfx/gl/'):
                 selected.add('dm/tools/tests/test_gl_aliases.py')
             elif p.startswith('dm/gfx/msl/') or p == 'dm/host/Makefile':
@@ -770,6 +772,8 @@ def select_tool_tests(changed: list[str], *, full: bool = False, repo: Path = RE
                 if p.startswith('dm/gfx/tests/rt_api/'):
                     selected.update(('dm/gfx/tests/test_nvn_rt_api.py', 'dm/gfx/tests/test_nvn_rt_program.py'))
             tokens = [p] if name in ('Makefile', '.gitignore') else [p, name]
+            if p.startswith('dm/gfx/nvn/') and p.endswith('.inc'):
+                tokens.extend(('dm/gfx/nvn/nvn_mtl.m', 'nvn_mtl.m'))
             selected.update(find_tests_mentioning(tokens, NON_GFX_TEST_DIRS, texts=get_texts(), repo=repo))
             continue
 

@@ -1,5 +1,5 @@
 // A stub of the visionOS front (vision_front.h) for the simulator harness. In place of the game it draws a test picture into a CAMetalLayer at 60 Hz,
-// copies each frame to the curved mesh through vision_present_mirror when the mirror is on, and counts the pause calls the model makes.
+// copies each frame into the stereo colour ring for the curved mesh when the stereo consumer is on, and counts the pause calls the model makes.
 // It presents the way nvn_mtl.m present_now does on the headset: a 2560x1440 BGRA8Unorm drawable, a shared event signalled after the frame's GPU
 // work, and the mirror called straight after the commit with that event, before the frame is drawn.
 // The counts are on screen and in the "guest.state" accessibility label, which the UI test reads.

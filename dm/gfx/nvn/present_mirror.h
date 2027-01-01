@@ -1,16 +1,16 @@
-// Present-thread observer and visionOS curved/3D-portal stereo present hook (nvn_mtl.m present_now).
+// Present-thread observer and visionOS curved/3D-portal stereo present hook (nvn_present.m present_now).
 // Mac and iOS never register either hook, so their present path only tests a NULL pointer.
 #pragma once
 #include <stdint.h>
 
-// Optional observer of each present (nvn_mtl.m present_now, once per present, on the present thread). The visionOS front counts presents with it for its
+// Optional observer of each present (nvn_present.m present_now, once per present, on the present thread). The visionOS front counts presents with it for its
 // frame-rate counter, so the count needs no timer. NULL clears it. Mac and iOS never call dm_present_observer_set, so their present path only tests a NULL pointer.
 typedef void (*dm_present_observer_fn)(void);
 void dm_present_observer_set(dm_present_observer_fn fn);
 
-// Optional 3D portal stereo hook (visionOS only). When enabled via dm_stereo_set(1), nvn_mtl.m picks the frame's main scene
+// Optional 3D portal stereo hook (visionOS only). When enabled via dm_stereo_set(1), nvn_stereo.m picks the frame's main scene
 // depth texture generically, snapshots it on the main GPU queue before the next frame overwrites it, and passes it alongside the
-// presented color texture to the stereo hook in present_now. depth is NULL on 2D frames (title/menus).
+// presented color texture to the stereo hook in nvn_present.m present_now. depth is NULL on 2D frames (title/menus).
 typedef struct {
     void *depth_texture;    // id<MTLTexture> snapshot of main scene depth (valid only for the call unless retained)
     void *depth_event;      // id<MTLSharedEvent> signaled when depth_texture copy finishes (NULL if none)

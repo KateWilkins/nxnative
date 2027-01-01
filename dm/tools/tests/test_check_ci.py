@@ -151,6 +151,13 @@ class JobSelection(unittest.TestCase):
         self.assertIn('dm/tools/tests/test_dmsh_abi.py', nvn_plan.files)
         self.assertTrue(all(not f.startswith('dm/gfx/tests/test_dmsh_') for f in nvn_plan.files))
 
+        inc_plan = check_ci.select_tool_tests(['dm/gfx/nvn/nvn_geometry.inc'])
+        self.assertEqual(inc_plan.mode, 'focused')
+        self.assertIn('dm/tools/tests/test_residency_naming.py', inc_plan.files)
+        self.assertIn('dm/tools/tests/test_dmsh_abi.py', inc_plan.files)
+        self.assertIn('dm/tools/tests/test_launcher_settings.py', inc_plan.files)
+        self.assertTrue(all(not f.startswith('dm/gfx/tests/test_dmsh_') for f in inc_plan.files))
+
         rt_plan = check_ci.select_tool_tests(['dm/gfx/nvn/hle_nvn.c'])
         self.assertIn('dm/gfx/tests/test_nvn_rt_api.py', rt_plan.files)
         self.assertIn('dm/gfx/tests/test_nvn_rt_program.py', rt_plan.files)
@@ -158,6 +165,9 @@ class JobSelection(unittest.TestCase):
         ndve_plan = check_ci.select_tool_tests(['dm/gfx/msl/ndve_engine.metal'])
         self.assertIn('dm/gfx/tests/test_ndve_engine.py', ndve_plan.files)
         self.assertIn('dm/tools/tests/test_host_msl.py', ndve_plan.files)
+
+        for p in ('dm/gfx/nvn/nvn_shader.m', 'dm/gfx/nvn/nvn_pso.m'):
+            self.assertIn('dm/gfx/tests/test_dmsh_metalwa.py', check_ci.select_tool_tests([p]).files)
 
         # Shader-chain ABI/version headers always fall back to full tool-tests.
         self.assertEqual(check_ci.select_tool_tests(['dm/gfx/nvn/dmsh_chain.h']).mode, 'full')

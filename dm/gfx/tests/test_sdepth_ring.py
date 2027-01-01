@@ -29,7 +29,8 @@ class SdepthRingTests(unittest.TestCase):
             self.assertIn('0 failed', ran.stdout)
 
     def test_nvn_mtl_checks_wait_return_and_copies_color_before_present(self):
-        src = (TESTS.parent / 'nvn' / 'nvn_mtl.m').read_text()
+        nvn = TESTS.parent / 'nvn'   # upstream split nvn_mtl.m: stereo code is nvn_stereo.m, the present hand-off nvn_present.m, draw call sites nvn_compute_copy.inc
+        src = ''.join((nvn / n).read_text() for n in ('nvn_stereo.m', 'nvn_present.m', 'nvn_compute_copy.inc'))
         self.assertIn('#include "nvn_sdepth_ring.h"', src)
         self.assertIn('if (![g_sdepth_ev waitUntilSignaledValue:', src)
         self.assertIn('if (![g_sdepth_cons_ev[k] waitUntilSignaledValue:', src)
@@ -39,7 +40,8 @@ class SdepthRingTests(unittest.TestCase):
 
 
     def test_nvn_mtl_stereo_direct_skips_hidden_present_and_preserves_pacing(self):
-        src = (TESTS.parent / 'nvn' / 'nvn_mtl.m').read_text()
+        nvn = TESTS.parent / 'nvn'   # upstream split nvn_mtl.m: stereo code is nvn_stereo.m, the present hand-off nvn_present.m, draw call sites nvn_compute_copy.inc
+        src = ''.join((nvn / n).read_text() for n in ('nvn_stereo.m', 'nvn_present.m', 'nvn_compute_copy.inc'))
         self.assertIn('stereo_color_acquire(', src)
         self.assertIn('MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget', src)
         self.assertIn('id<MTLTexture> present_dst = stereo_direct ? scolor : dr.texture;', src)

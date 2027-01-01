@@ -25,7 +25,7 @@ class ShudStateTests(unittest.TestCase):
 
     def test_present_2d_mode_source_rule(self):
         # 2D frames (no depth snapshot) pass no mask, and only a 3D frame that learned no HUD pass forgets the learned target
-        src = (TESTS.parent / 'nvn' / 'nvn_mtl.m').read_text()
+        src = (TESTS.parent / 'nvn' / 'nvn_stereo.m').read_text()   # the stereo/Flat HUD block moved out of nvn_mtl.m
         self.assertIn('if (dsnap && g_shud_began && g_shud_copied && g_shud_target_tex) {', src)
         self.assertIn('else if (dsnap) g_shud_learned = 0;', src)
 

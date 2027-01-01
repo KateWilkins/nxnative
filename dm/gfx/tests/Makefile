@@ -167,8 +167,8 @@ check_t_rt_sub_depth: t_rt_sub_depth
 # target: ./t_x by default, with the environment its RUN_ENV gives it (check_t_x: RUN_ENV = MTL_DEBUG_LAYER=1, beside its build rule), or a check_t_x recipe of its own when it
 # runs several ways. A new test needs its source and its build rule; no list to add it to. NOT_RUN: helpers linked into other tests (t_host_stubs, t_present_rescue_focus, t_present_queue_front, t_gpu_lost_front, t_link_ticks_screen),
 # fixtures test_image_atomic_bounds.py and test_global_memory.py build themselves (t_atomic_return, t_global_memory), t_geometry_primitive_id (the GPU half of test_dmsh_geometry.py, which gives it the directory of
-# its translated fixtures), t_compute_loops (test_dmsh_compute_loops.py supplies its rewritten fixtures), t_gpuprof, which CI's CPU subset runs (.github/workflows/tests.yml), t_gpu_fault_kinds, whose cases fault the GPU on purpose, and t_metalwa (the GPU half of test_dmsh_metalwa.py)
-NOT_RUN = t_host_stubs t_present_rescue_focus t_present_queue_front t_gpu_lost_front t_link_ticks_screen t_atomic_return t_global_memory t_geometry_primitive_id t_compute_loops t_gpuprof t_gpu_fault_kinds t_metalwa
+# its translated fixtures), t_compute_loops (test_dmsh_compute_loops.py supplies its rewritten fixtures), t_gpuprof, which CI's CPU subset runs (.github/workflows/tests.yml), t_gpu_fault_kinds, whose cases fault the GPU on purpose, and t_metalwa (the GPU half of test_dmsh_metalwa.py), and t_stereo_direct_color, which test_sdepth_ring.py builds and runs itself
+NOT_RUN = t_host_stubs t_present_rescue_focus t_present_queue_front t_gpu_lost_front t_link_ticks_screen t_atomic_return t_global_memory t_geometry_primitive_id t_compute_loops t_gpuprof t_gpu_fault_kinds t_metalwa t_stereo_direct_color
 RUN_TESTS = $(filter-out $(NOT_RUN),$(basename $(sort $(wildcard t_*.c t_*.m))))
 check_t_%: t_% $(GAME_PROFILE)
 	$(RUN_ENV) ./$<
@@ -822,6 +822,21 @@ t_vs_unit: t_vs_unit.m ../tools/dmsh_side.py ../tools/dmsh_pull.py ../tools/dmsh
 check_t_vs_unit: RUN_ENV = MTL_DEBUG_LAYER=1
 t_gpuarchiver: t_gpuarchiver.m ../nvn/nvn_gpuarchiver.h ../nvn/nvn_gpuarchiver.m
 	clang -O1 -g -Wall -fobjc-arc -o $@ t_gpuarchiver.m ../nvn/nvn_gpuarchiver.m -framework Foundation
+t_arch_file: t_arch_file.m ../nvn/nvn_arch_file.h ../nvn/nvn_arch_file.m
+	clang -O1 -g -Wall -fobjc-arc -o $@ t_arch_file.m ../nvn/nvn_arch_file.m -framework Foundation
+t_device: t_device.m ../nvn/nvn_device.h ../nvn/nvn_device.m
+	clang -O1 -g -Wall -fobjc-arc -I../../host -o $@ t_device.m ../nvn/nvn_device.m -framework Metal -framework Foundation
+t_mem: t_mem.m ../nvn/nvn_mem.h ../nvn/nvn_mem.m ../nvn/nvn_owner.h ../nvn/nvn_owner.m ../nvn/nvn_device.h ../nvn/nvn_device.m ../nvn/nvn_tex.c ../nvn/nvn_tex.h ../nvn/nvn_hmap.h ../nvn/nvn_obj.h $(GAME_H)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_mem.m ../nvn/nvn_mem.m ../nvn/nvn_owner.m ../nvn/nvn_device.m ../nvn/nvn_tex.c -framework Metal -framework Foundation
+t_shader: t_shader.m ../nvn/nvn_shader.h ../nvn/nvn_shader.m ../nvn/nvn_live.inc ../nvn/nvn_refl.h ../nvn/nvn_refl.m ../nvn/dmsh_chain.c ../nvn/nvn_mem.h ../nvn/nvn_mem.m ../nvn/nvn_owner.h ../nvn/nvn_owner.m ../nvn/nvn_device.h ../nvn/nvn_device.m ../nvn/nvn_tex.c ../nvn/nvn_tex.h ../nvn/nvn_hmap.h ../nvn/nvn_obj.h ../../host/game_profile.c $(GAME_H)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_shader.m ../nvn/nvn_shader.m ../nvn/nvn_refl.m ../nvn/dmsh_chain.c ../nvn/nvn_mem.m ../nvn/nvn_owner.m ../nvn/nvn_device.m ../nvn/nvn_tex.c ../../host/game_profile.c -framework Metal -framework Foundation
+t_tex_mtl: t_tex_mtl.m ../nvn/nvn_tex_mtl.h ../nvn/nvn_tex_mtl.m ../nvn/nvn_mem.h ../nvn/nvn_mem.m ../nvn/nvn_owner.h ../nvn/nvn_owner.m ../nvn/nvn_device.h ../nvn/nvn_device.m ../nvn/nvn_dirty.c ../nvn/nvn_dirty.h ../nvn/nvn_tex.c ../nvn/nvn_tex.h ../tex/nvn_fmt_mtl.c ../tex/nvn_deswizzle.c ../nvn/nvn_hmap.h ../nvn/nvn_obj.h ../../host/crash.c $(GAME_H)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_tex_mtl.m ../nvn/nvn_tex_mtl.m ../nvn/nvn_mem.m ../nvn/nvn_owner.m ../nvn/nvn_device.m ../nvn/nvn_dirty.c ../nvn/nvn_tex.c ../tex/nvn_fmt_mtl.c ../tex/nvn_deswizzle.c ../../host/crash.c -framework Metal -framework Foundation
+t_pso: t_pso.m ../nvn/nvn_pso.h ../nvn/nvn_pso.m ../nvn/nvn_pso_skey.h ../nvn/nvn_shader.h ../nvn/nvn_shader.m ../nvn/nvn_live.inc ../nvn/nvn_tex_mtl.h ../nvn/nvn_tex_mtl.m ../nvn/nvn_mem.h ../nvn/nvn_mem.m ../nvn/nvn_owner.h ../nvn/nvn_owner.m ../nvn/nvn_device.h ../nvn/nvn_device.m ../nvn/nvn_arch_file.h ../nvn/nvn_arch_file.m ../nvn/nvn_arch_trim.h ../nvn/nvn_arch_trim.c ../nvn/nvn_gpuarchiver.h ../nvn/nvn_gpuarchiver.m ../nvn/nvn_refl.h ../nvn/nvn_refl.m ../nvn/dmsh_chain.c ../nvn/nvn_dirty.c ../nvn/nvn_dirty.h ../nvn/nvn_tex.c ../nvn/nvn_tex.h ../tex/nvn_fmt_mtl.c ../tex/nvn_deswizzle.c ../nvn/nvn_hmap.h ../nvn/nvn_obj.h ../../host/game_profile.c ../../host/crash.c $(GAME_H)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_pso.m ../nvn/nvn_pso.m ../nvn/nvn_shader.m ../nvn/nvn_tex_mtl.m ../nvn/nvn_mem.m ../nvn/nvn_owner.m ../nvn/nvn_device.m ../nvn/nvn_arch_file.m ../nvn/nvn_arch_trim.c ../nvn/nvn_gpuarchiver.m ../nvn/nvn_refl.m ../nvn/dmsh_chain.c ../nvn/nvn_dirty.c ../nvn/nvn_tex.c ../tex/nvn_fmt_mtl.c ../tex/nvn_deswizzle.c ../../host/game_profile.c ../../host/crash.c -framework Metal -framework Foundation -lz
+# nvn_present.m calls the visionOS stereo accessors in nvn_stereo.m, which is empty off visionOS: t_present links it on every platform.
+t_present: t_present.m ../nvn/nvn_present.h ../nvn/nvn_present.m ../nvn/nvn_stereo.h ../nvn/nvn_stereo.m ../nvn/nvn_fg.inc ../nvn/nvn_pso.h ../nvn/nvn_pso.m ../nvn/nvn_pso_skey.h ../nvn/nvn_shader.h ../nvn/nvn_shader.m ../nvn/nvn_live.inc ../nvn/nvn_tex_mtl.h ../nvn/nvn_tex_mtl.m ../nvn/nvn_mem.h ../nvn/nvn_mem.m ../nvn/nvn_owner.h ../nvn/nvn_owner.m ../nvn/nvn_device.h ../nvn/nvn_device.m ../nvn/nvn_arch_file.h ../nvn/nvn_arch_file.m ../nvn/nvn_arch_trim.h ../nvn/nvn_arch_trim.c ../nvn/nvn_gpuarchiver.h ../nvn/nvn_gpuarchiver.m ../nvn/nvn_refl.h ../nvn/nvn_refl.m ../nvn/dmsh_chain.c ../nvn/nvn_dirty.c ../nvn/nvn_dirty.h ../nvn/nvn_tex.c ../nvn/nvn_tex.h ../tex/nvn_fmt_mtl.c ../tex/nvn_deswizzle.c ../nvn/nvn_hmap.h ../nvn/nvn_obj.h ../nvn/nvn_link_drain.h ../nvn/nvn_link_latch.h ../nvn/nvn_gpu_keep.h ../nvn/nvn_present_history.h ../../host/front.h ../../host/front_mac_present.h ../../host/game_profile.c ../../host/crash.c $(GAME_H)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_present.m ../nvn/nvn_present.m ../nvn/nvn_stereo.m ../nvn/nvn_pso.m ../nvn/nvn_shader.m ../nvn/nvn_tex_mtl.m ../nvn/nvn_mem.m ../nvn/nvn_owner.m ../nvn/nvn_device.m ../nvn/nvn_arch_file.m ../nvn/nvn_arch_trim.c ../nvn/nvn_gpuarchiver.m ../nvn/nvn_refl.m ../nvn/dmsh_chain.c ../nvn/nvn_dirty.c ../nvn/nvn_tex.c ../tex/nvn_fmt_mtl.c ../tex/nvn_deswizzle.c ../../host/game_profile.c ../../host/crash.c -framework Metal -framework MetalFX -framework Foundation -framework QuartzCore -framework ImageIO -framework CoreGraphics -framework UniformTypeIdentifiers -lz
 t_pso_archive: $(OBJ_DIR)/t/t_pso_archive.m.o $(OBJ_DIR)/up2/host/hle_lifecycle.c.o $(MTL_T_OBJ) | t_gpuarchiver
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 .PHONY: check_t_pso_archive
@@ -926,8 +941,8 @@ t_compressed_copy: $(OBJ_DIR)/t/t_compressed_copy.m.o $(MTL_T_NOHLE_OBJ)
 check_t_compressed_copy: t_compressed_copy
 	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_compressed_copy
 	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_compressed_copy
-	DM_NVN_ENC_THREAD=0 MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1 MTL_SHADER_VALIDATION_FAIL_MODE=abort ./t_compressed_copy
-	DM_NVN_ENC_THREAD=1 MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1 MTL_SHADER_VALIDATION_FAIL_MODE=abort ./t_compressed_copy
+	DM_NVN_ENC_THREAD=0 MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1 MTL_SHADER_VALIDATION_ABORT_ON_FAULT=1 ./t_compressed_copy
+	DM_NVN_ENC_THREAD=1 MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1 MTL_SHADER_VALIDATION_ABORT_ON_FAULT=1 ./t_compressed_copy
 
 t_copy_alias: $(OBJ_DIR)/t/t_copy_alias.m.o $(MTL_T_NOHLE_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
@@ -1043,8 +1058,8 @@ t_dead_targets: $(OBJ_DIR)/t/t_dead_targets.m.o $(MTL_T_OBJ)
 check_t_dead_targets: RUN_ENV = MTL_DEBUG_LAYER=1
 check_t_alias_takeover: RUN_ENV = MTL_DEBUG_LAYER=1
 # The resource owner alone: nvn_owner.m (and the texture layouts it sizes shared entries with) with this test's stand-ins for the replay layer's hooks, no nvn_mtl.m
-t_serial_owner: t_serial_owner.m ../nvn/nvn_owner.m ../nvn/nvn_owner.h ../nvn/nvn_tex.c ../nvn/nvn_tex.h ../nvn/nvn_hmap.h ../nvn/nvn_obj.h $(GAME_H)
-	clang $(CFLAGS) -fobjc-arc -o $@ t_serial_owner.m ../nvn/nvn_owner.m ../nvn/nvn_tex.c -framework Metal -framework Foundation
+t_serial_owner: t_serial_owner.m ../nvn/nvn_owner.m ../nvn/nvn_owner.h ../nvn/nvn_device.m ../nvn/nvn_device.h ../nvn/nvn_tex.c ../nvn/nvn_tex.h ../nvn/nvn_hmap.h ../nvn/nvn_obj.h $(GAME_H)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_serial_owner.m ../nvn/nvn_owner.m ../nvn/nvn_device.m ../nvn/nvn_tex.c -framework Metal -framework Foundation
 t_partial_upload: $(OBJ_DIR)/t/t_partial_upload.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_partial_upload: RUN_ENV = MTL_DEBUG_LAYER=1

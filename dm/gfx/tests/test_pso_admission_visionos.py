@@ -1,4 +1,4 @@
-"""The host's Metal 4 archive admission check (arch_os_match in dm/gfx/nvn/nvn_mtl.m) must accept the visionOS pipeline archives the offline
+"""The host's Metal 4 archive admission check (arch_os_match in dm/gfx/nvn/nvn_arch_file.m) must accept the visionOS pipeline archives the offline
 prewarm bundles. metal-tt -xros-version-min writes LC_BUILD_VERSION platform 11 (PLATFORM_VISIONOS) and minos <major>.0 into them. visionOS defines
 TARGET_OS_IPHONE, so a check that picks its platform with TARGET_OS_IPHONE expects PLATFORM_IOS and rejects every bundled visionOS archive: upstream
 783a8ad20 (merged in 9056707c7) did that, and Ocarina of Time on visionOS 27.3.1 logged "archive admission: 0 files ... (42 incompatible with this OS)".
@@ -15,7 +15,7 @@ import tempfile
 import unittest
 
 REPO = Path(__file__).resolve().parents[3]
-SOURCE = REPO / 'dm/gfx/nvn/nvn_mtl.m'
+SOURCE = REPO / 'dm/gfx/nvn/nvn_arch_file.m'   # arch_os_match moved here when upstream split nvn_mtl.m
 PREFERRED_SIM = '013260AE-8B77-40C8-83B8-301C37261F3F'
 
 HARNESS = r'''
@@ -81,9 +81,11 @@ def extract_arch_os_match(text):
 
 def extract_arch_os_error(text):
     """The arch_reads declaration (which holds bad_plat and bad_minos) followed by arch_os_error itself"""
-    decl_end = text.index('} arch_reads;') + len('} arch_reads;')
-    decl = text[text.rindex('typedef struct', 0, decl_end):decl_end]
-    start = text.index('\nstatic NSError *arch_os_error(') + 1
+    decl_text = (SOURCE.parent / 'nvn_arch_file.h').read_text()   # arch_reads is declared in the header since upstream split nvn_mtl.m
+    decl_end = decl_text.index('} arch_reads;') + len('} arch_reads;')
+    text_decl = decl_text
+    decl = text_decl[text_decl.rindex('typedef struct', 0, decl_end):decl_end]
+    start = text.index('\nNSError *arch_os_error(') + 1
     end = text.index('\n}\n', start) + 3
     return decl, text[start:end]
 
