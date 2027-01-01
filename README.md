@@ -34,6 +34,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Back to the Dawn](dm/games/040055202608A000/README.md) — title, character setup and opening sequence tested with the Mac development build
 - [Bravely Default Flying Fairy HD Remaster](dm/games/0400DC401FCE6000/README.md)
 - [BRIGANDINE ABYSS](dm/games/040010002804A000/README.md) — title, Story Mode opening and first tactical hex battle tested with the Mac development build
+- [Bubsy 4D](dm/games/0400F9E025342000/README.md) — opening cutscene and 3D spaceship hub gameplay tested with the Mac development build
 - [Clive Barker's Hellraiser: Revival](dm/games/04001A3028890000/README.md) — title, opening sequence and Prologue first-person gameplay tested with the Mac development build
 - [Clubhouse Games: 51 Worldwide Classics](dm/games/040047700D540000/README.md) — title, first-run setup and Mancala tested with the Mac development build
 - [Cronos: The New Dawn](dm/games/040023502410A000/README.md) — opening sequence and third-person gameplay tested with the Mac development build
@@ -93,6 +94,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Resident Evil 7 Biohazard Gold Edition](dm/games/0400101024F7A000/README.md)
 - [Resident Evil Requiem](dm/games/0400A58024718000/README.md)
 - [Resident Evil Village Gold Edition](dm/games/0400B78024F7E000/README.md)
+- [RIICHI MAHJONG](dm/games/0400BD002562A000/README.md) — title, menus and 3D Mahjong match tested with the Mac development build
 - [SHINOBI: Art of Vengeance](dm/games/04008D30269A4000/README.md) — title, opening movie and Oboro Village tested with the Mac development build
 - [SnowRunner](dm/games/0400B3E026C64000/README.md) — title, main menu and opening Michigan scene tested with the Mac development build
 - [Sonic Racing: CrossWorlds Nintendo Switch 2 Edition](dm/games/04006E001823C001/README.md) — opening, 3D hub and E-Stadium Grand Prix race tested with the Mac development build

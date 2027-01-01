@@ -69,7 +69,7 @@ class Idcl(unittest.TestCase):
                 plan, loose = jobs(root, path)
                 self.assertEqual(loose, [])
                 self.assertEqual(len(plan), 1)
-                with mock.patch.object(ss, 'oodle', return_value=self.raw) as decoder:
+                with mock.patch.object(ss._comp, 'oodle', return_value=self.raw) as decoder:
                     _, keys, pairs, extra = ss.scan_file(plan[0])
                 decoder.assert_called_once_with(packed, len(self.raw))
                 pair = (ss.skey(*fz.VS), ss.skey(*fz.PS))
@@ -82,7 +82,7 @@ class Idcl(unittest.TestCase):
         self.assertFalse(idcl.needs_oodle(self.path))
         self.assertEqual(profile_guess.decoder_archives([self.root])['oodle_idcl'], 0)
         plan, _ = jobs(self.root, self.path)
-        with mock.patch.object(ss, 'oodle') as decoder:
+        with mock.patch.object(ss._comp, 'oodle') as decoder:
             _, keys, _, extra = ss.scan_file(plan[0])
         decoder.assert_not_called()
         self.assertEqual((len(keys), extra), (2, {}))
@@ -186,7 +186,7 @@ class Idcl(unittest.TestCase):
 
     def test_reflection_only_member_without_glslc_does_not_abort_batch(self):
         stub = b'reflection-only permutation stub with no compiled stages'
-        with mock.patch.object(ss, 'open', mock.mock_open(read_data=stub + self.raw)):
+        with mock.patch.object(ss._fmt, 'open', mock.mock_open(read_data=stub + self.raw)):
             entries = [('stub', 0, len(stub), len(stub)), ('program', len(stub), len(self.raw), len(self.raw))]
             found = ss.idcl_shaders('archive.resources', 'base/archive.resources', entries)
         self.assertEqual(len(found), 2)

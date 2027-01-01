@@ -139,6 +139,8 @@ libt_registration_asan.dylib: $(OBJ_DIR)/reg-asan/t/t_registration_dylib.m.o $(R
 registration-asan: t_registration_asan t_registration_asan_host libt_registration_asan.dylib
 	ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 ./t_registration_asan
 	ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 ./t_registration_asan_host ./libt_registration_asan.dylib
+t_fb_tiled_defer: $(OBJ_DIR)/t/t_fb_tiled_defer.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 t_rt_unbind: $(OBJ_DIR)/t/t_rt_unbind.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 .PHONY: check_t_rt_unbind

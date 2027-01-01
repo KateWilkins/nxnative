@@ -155,6 +155,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Bridge Constructor Portal](010016E004796000/README.md) | `010016E004796000` | 1.1 | 8.3.2 | Unity 2019.1.14f1 IL2CPP, FMOD | NVN | — |
 | [BRIGANDINE ABYSS](040010002804A000/README.md) | `040010002804A000` | 1.0.2 (Switch 2, Mac opening battle verified) | 20.5.28 (Ounce) | Unreal Engine 5.7.1, Bink 2, Oodle, NintendoSDK_movie | NVN2 | [60 fps target](040010002804A000/README.md#frame-rate) |
 | [Brotato](01002EF01A316000/README.md) | `01002EF01A316000` | 1.1.15.4 | 20.5.17 | Godot 3.6.1 (Seaven) | NVN | — |
+| [Bubsy 4D](0400F9E025342000/README.md) | `0400F9E025342000` | 1.4.1 (Switch 2, Mac opening hub verified) | 20.5.29 (Ounce) | Unity 6000.0.62f1 IL2CPP, FMOD, NintendoSDK_movie | NVN2 | — |
 | [BUSTAFELLOWS season2](0100F6F0207CC000/README.md) | `0100F6F0207CC000` | 1.0.3 (Mac opening verified) | 18.3.5 | Unity 6000.0.25f1 IL2CPP, FMOD, NintendoSDK_movie | NVN | — |
 | [Burnout Paradise Remastered](0100DBF01000A000/README.md) | `0100DBF01000A000` | 1.0.0 (base) | 9.3.0 | Criterion's engine | NVN | — |
 | [BUSTAFELLOWS](0100A9101418C000/README.md) | `0100A9101418C000` | 1.0.3 (Mac opening verified) | 10.4.1 | Unity 2019.4.15f1 IL2CPP, FMOD, NintendoSDK_movie | NVN | — |
@@ -580,6 +581,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [RichMan 10](0100C1E01666E000/README.md) | `0100C1E01666E000` | 1.0.0 (base, Mac opening verified) | 10.4.1 | Unity 2019.4.3f1 IL2CPP, FMOD | NVN | — |
 | [Richman 4 Fun](010068B0185E8000/README.md) | `010068B0185E8000` | 1.8 (Mac opening verified) | 14.3.0 | Unity 2021.3.11f1 IL2CPP, FMOD | NVN | — |
 | [RichMan11](0100ACB0187C0000/README.md) | `0100ACB0187C0000` | 1.0.7 (Mac opening verified) | 14.3.0 | Unity 2020.3.35f1 IL2CPP, FMOD | NVN | — |
+| [RIICHI MAHJONG](0400BD002562A000/README.md) | `0400BD002562A000` | 1.0.2 (Switch 2, Mac match verified) | 20.5.17 (Ounce) | Unity 6000.0.52f1 IL2CPP, FMOD, NintendoSDK_movie | NVN2 | — |
 | [Ring Fit Adventure](01002FF008C24000/README.md) | `01002FF008C24000` | 1.2.0 (Mac boot only) | 9.3.0 | Nintendo's sead / agl / gsys | NVN | — |
 | [Risk of Rain](0100AAA00ACBE000/README.md) | `0100AAA00ACBE000` | 1.0.3 | 4.5.0 | — | NVN | — |
 | [Risk of Rain 2](010076D00E4BA000/README.md) | `010076D00E4BA000` | 1.4.1 (provisional Mac profile) | 16.2.6 | Unity 2021.3.33f1 IL2CPP, Wwise | NVN | — |

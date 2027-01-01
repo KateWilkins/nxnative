@@ -148,6 +148,7 @@ dm/gfx/tools/pso_offline.py	api:nvn	the Mac and iOS apps build their offline pip
 dm/gfx/tools/c1_guard.py	shader:stage:*	the c1 guard table
 dm/gfx/tools/cb_extent.py	shader:stage:*	the uniform read extents
 dm/gfx/tools/shader_split.py	shader:stage:*	the shader tables (after a split)
+dm/gfx/tools/split/*	shader:stage:*	the shader tables (after a split)
 dm/gfx/tools/kpka.py	shader:stage:*	RE Engine archive input to shader scanning
 dm/gfx/tools/shader_binary.py	shader:stage:*	NVN shader binary validation during scanning
 dm/gfx/tools/unityfs.py	shader:stage:*	the Unity serialized shader reader (after a split)
@@ -156,6 +157,8 @@ dm/tools/jump_solver.py	*:*	jump-table proofs in the shared rewriter
 dm/tools/nso_*.py	*:*	the rewriter: every game's code
 dm/tools/nso.py	*:*	NSO and NRO module loader: every game's code
 dm/tools/sdk_patches.py	*:*	the SDK modules' patches (by build ID)
+dm/tools/engine_patches.py	*:*	engine-wide and shared-game rewriter patch registry
+dm/tools/patches/*	*:*	engine-wide and shared-game rewriter patch implementations
 dm/tools/romfs_image.py	*:*	RomFS image packing: every game's files
 dm/tools/romfs.py	*:*	RomFS image input: every game's build tools
 dm/tools/decomp.py	*:*	zstd and LZ4 decompression helpers shared by archive and module build tools
