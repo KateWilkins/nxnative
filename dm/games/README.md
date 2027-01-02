@@ -230,6 +230,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Disco Elysium - The Final Cut](01006C5015E84000/README.md) | `01006C5015E84000` | 1.0.13 (Mac opening verified) | 11.4.9 | Unity 2020.3.12f1 IL2CPP, FMOD | NVN | [60 fps target](01006C5015E84000/README.md#frame-rate) |
 | [Dispatch](01008BA02525A000/README.md) | `01008BA02525A000` | 1.0.19657 (Mac opening verified) | 20.5.15 | Unreal Engine 4.27, FMOD | NVN | — |
 | [Divinity: Original Sin 2 - Definitive Edition](010027400CDC6000/README.md) | `010027400CDC6000` | 1.0.12 | 9.3.0 | Larian's engine, Wwise | NVN | [60 fps target](010027400CDC6000/README.md#frame-rate) |
+| [Dome Keeper](0100316025376000/README.md) | `0100316025376000` | 1.0.1 (Mac opening verified) | 21.4.7 | Godot 4.3.1 (Seaven) | NVN | [60 fps target](0100316025376000/README.md#frame-rate) |
 | [Donkey Kong Bananza](040074A01BF12000/README.md) | `040074A01BF12000` | v458752 (Switch 2) | 20.5.19 (Ounce) | Nintendo EPD (sead / agl / gsys) | NVN2 | — |
 | [Splatoon Raiders](0400380020056000/README.md) | `0400380020056000` | v65536 (Switch 2) | 21.4.4 (Ounce) | Nintendo EPD (sead / agl / gsys) | NVN2 | — |
 | [Star Fox](0400E88025B1A000/README.md) | `0400E88025B1A000` | v131072 (Switch 2) | 21.4.4 (Ounce) | Its own engine (`vrender`, `vfs`), Wwise | NVN2 | — |
@@ -443,6 +444,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Monster Boy and the Cursed Kingdom](01006F7001D10000/README.md) | `01006F7001D10000` | 1.0.5 | 8.3.1 | Game Atelier's engine, NintendoSDK_movie | NVN | — |
 | [Monster Hunter Rise](0100B04011742000/README.md) | `0100B04011742000` | 16.0.2 | 11.4.3 | Capcom's RE Engine | NVN | [60 fps target](0100B04011742000/README.md#frame-rate) |
 | [MONSTER HUNTER STORIES 3: TWISTED REFLECTION](0400D1E0237CC000/README.md) | `0400D1E0237CC000` | 1.1.10 (Switch 2, Mac Broadleaf Basin tested) | 20.5.15 (Ounce) | Capcom's RE Engine, Havok, Wwise | NVN2 | — |
+| [Monster Hunter Wilds](04000D2024A7C000/README.md) | `04000D2024A7C000` | 1.0.3 (Switch 2, Mac Windward Plains tested) | 21.4.3 (Ounce) | Capcom's RE Engine, Havok, Wwise | NVN2 | 60 fps target |
 | [Monster Train 2](010051701FB46000/README.md) | `010051701FB46000` | 1.1.1 | 18.3.5 | Unity 2022.3.54f1 IL2CPP | NVN | <!-- frame-rate-note --> [60 fps mode](010051701FB46000/README.md#frame-rate) |
 | [Monument Valley](0100A0D02127E000/README.md) | `0100A0D02127E000` | 1.0.643 (base) | 18.3.2 | Unity 2022.3.53f1 IL2CPP, FMOD | NVN | — |
 | [Monument Valley 2](010078C021280000/README.md) | `010078C021280000` | 1.0.385 (base) | 18.3.2 | Unity 2022.3.53f1 IL2CPP, Wwise | NVN | — |
@@ -776,6 +778,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Twelve Minutes](0100CD701434C000/README.md) | `0100CD701434C000` | 1.0.1 (base) | 12.3.7 | Unity 2019.4.31f1 IL2CPP, FMOD | NVN | — |
 | [Two Point Campus](0100D4A012FF2000/README.md) | `0100D4A012FF2000` | 10.2.144623 (Mac opening verified) | 16.2.0 | Unity 2020.3.47f1 IL2CPP, FMOD | NVN | [60 fps target](0100D4A012FF2000/README.md#frame-rate) |
 | [Two Point Hospital](010031200E044000/README.md) | `010031200E044000` | 1.0.14 (Mac opening verified) | 9.4.1 | Unity 2018.4.16f1 IL2CPP, FMOD | NVN | [60 fps target](010031200E044000/README.md#frame-rate) |
+| [Two Point Museum](0400A02022D2A000/README.md) | `0400A02022D2A000` | 12.0.242469 (Switch 2, Mac opening verified) | 20.5.21 (Ounce) | Unity 6000.0.63f1 IL2CPP, FMOD | NVN2 | [60 fps target](0400A02022D2A000/README.md#frame-rate) |
 | [Ultimate Chicken Horse](0100FCF002A58000/README.md) | `0100FCF002A58000` | 1.13.13.765 (Mac opening verified) | 18.3.5 | Unity 2021.3.45f1 IL2CPP, Wwise | NVN | — |
 | [ULTRA STREET FIGHTER II: The Final Challengers](01007330027EE000/README.md) | `01007330027EE000` | 1.1.1 | 1.3.1 | Capcom's MT Framework | NVN | — |
 | [Umineko When They Cry Saku: Symphony of Catbox and Dreams](01006A300BA2C000/README.md) | `01006A300BA2C000` | 1.0.3 (Mac opening verified) | 9.3.1 | Entergram's `shin::ADV` engine, NintendoSDK_movie | NVN | — |

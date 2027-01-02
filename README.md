@@ -77,6 +77,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Mina the Hollower – Nintendo Switch 2 Edition](dm/games/0400DCD01F306000/README.md) — up to 120 fps
 - [Minecraft: Nintendo Switch 2 Edition](dm/games/04008A90274EC000/README.md) — Vibrant Visuals world tested with the Mac development build
 - [MONSTER HUNTER STORIES 3: TWISTED REFLECTION](dm/games/0400D1E0237CC000/README.md)
+- [Monster Hunter Wilds](dm/games/04000D2024A7C000/README.md) — title, Character Creation, and opening Windward Plains gameplay tested with the Mac development build
 - [MOUSE: P.I. For Hire](dm/games/040094B02455C000/README.md)
 - [Nintendo Switch 2 Welcome Tour](dm/games/040057C02159A000/README.md)
 - [Nintendo Switch Sports Resort](dm/games/04008E001F098000/README.md)
@@ -117,6 +118,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition](dm/games/0400F2C0115B6001/README.md)
 - [The Witcher 3: Wild Hunt – Nintendo Switch 2 Edition](dm/games/040012F028BC2000/README.md)
 - [TRUXTON EXTREME](dm/games/0400E5502720C000/README.md) — opening movies, tutorial, title screen and Stage 1 combat tested with the Mac development build
+- [Two Point Museum](dm/games/0400A02022D2A000/README.md) — opening movies, main menu, county map and Memento Mile tested with the Mac development build
 - [Virtua Fighter 5 R.E.V.O. World Stage](dm/games/0400322024480000/README.md) — opening movie, title screen, Main Menu and Arcade Stage 1 combat tested with the Mac development build
 - [Wo Long Fallen Dynasty Complete Edition](dm/games/04009360204A8000/README.md) — opening movies, character creation and Village of Calamity tested with the Mac development build
 - [Xenoblade Chronicles: Definitive Edition – Nintendo Switch 2 Edition](dm/games/0400FF500E34A001/README.md)

@@ -210,10 +210,11 @@ static void pkg_edge_heap_sub(size_t n) {
     atomic_fetch_sub_explicit(&g_pkg_edge_bytes, (uint64_t)n, memory_order_relaxed);
 }
 static void pkg_hot_del(NvPkg *pk);
+static int pkg_pool_put(id<MTLTexture> tex);
 @implementation NvPkg
 - (void)nvnOwnAddParts:(void (^)(id part))add { if (tex) add(tex); if (view) add(view); if (twin) add(twin); if (spare) add(spare); }
-- (void)nvnOwnMarkRetired { retired = 1; }
-- (void)dealloc { pkg_hot_del(self); tx_vc_set_free(tex_views); tx_vc_set_free(sample_views); defer_obj_release(tex); if (view) defer_obj_unref(view); if (twin) defer_obj_unref(twin); defer_obj_release(spare); if (eb) defer_obj_release(eb); else { for (int i = 0; i < 2; i++) if (edge[i]) { pkg_edge_heap_sub(edge_n[i]); edge_free(edge[i]); } } free(ph); free(wt_t); }
+- (void)nvnOwnMarkRetired { pkg_hot_retire(self); }
+- (void)dealloc { pkg_hot_del(self); tx_vc_set_free(tex_views); tx_vc_set_free(sample_views); if (no_pool || !pkg_pool_put(tex)) defer_obj_release(tex); if (view) defer_obj_unref(view); if (twin) defer_obj_unref(twin); defer_obj_release(spare); if (eb) defer_obj_release(eb); else { for (int i = 0; i < 2; i++) if (edge[i]) { pkg_edge_heap_sub(edge_n[i]); edge_free(edge[i]); } } free(ph); free(wt_t); }
 @end
 // Uploaded backing changes on the replay thread. Drop the old views before publishing a replacement.
 void pkg_replace_texture(NvPkg *pk, id<MTLTexture> texture) {
@@ -252,10 +253,111 @@ id<MTLTexture> pkg_tex_for_fmt(NvPkg *pk, int format, int off, int owned_ok) {
 // At memory pressure (mem_trim) every spare goes. Submit thread only, as are re-uploads
 uint64_t g_spare_idle_ns = 3000000000ull;
 static NSHashTable *g_spare_pkgs; uint64_t g_spare_last; _Atomic uint64_t g_spare_trimmed; static _Atomic uint64_t g_spare_trimmed_bytes, g_spare_held;   // held: spares left after the last walk (the report)
+// Small bounded pool of retired standalone packaged MTLTextures kept resident for reuse by newly initialized NVN textures of the same shape
+// (engines like Unity that finalize and recreate a CPU-written texture every frame otherwise cause 2 residency-set commits + 1 alloc/dealloc per frame).
+// Entries expire after g_spare_idle_ns or immediately on memory-pressure spare_trim(1), and evicted idle packages set no_pool = 1 to bypass it.
+enum { PKG_POOL_MAX = 16 };
+static const uint64_t PKG_POOL_MAX_BYTES = 16ull << 20;
+static const uint64_t PKG_POOL_ITEM_MAX = 4ull << 20;
+typedef struct { CFTypeRef tex; uint64_t fence, t, bytes; } pkg_pool_ent;
+static os_unfair_lock g_pkg_pool_lk = OS_UNFAIR_LOCK_INIT;
+static pkg_pool_ent g_pkg_pool[PKG_POOL_MAX];
+static _Atomic unsigned g_pkg_pool_n;
+static uint64_t g_pkg_pool_bytes;
+_Atomic uint64_t g_pkg_pool_hits;
+
+static int pkg_pool_put(id<MTLTexture> tex) {
+    if (!tex || tex.parentTexture || tex.buffer || tex.heap || tex.isSparse ||
+        tex.storageMode != MTLStorageModePrivate || tex.sampleCount > 1)
+        return 0;
+    uint64_t bytes = tex.allocatedSize;
+    if (!bytes || bytes > PKG_POOL_ITEM_MAX) return 0;
+    os_unfair_lock_lock(&g_res_mu);
+    int resident = res_has_locked(tex);
+    os_unfair_lock_unlock(&g_res_mu);
+    if (!resident) return 0;
+    uint64_t fence = defer_fence_now(), now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    CFTypeRef ref = CFBridgingRetain(tex);
+    CFTypeRef ev_ref[PKG_POOL_MAX];
+    uint64_t ev_fence[PKG_POOL_MAX];
+    unsigned nev = 0;
+    os_unfair_lock_lock(&g_pkg_pool_lk);
+    unsigned cnt = atomic_load_explicit(&g_pkg_pool_n, memory_order_relaxed);
+    while (cnt > 0 && (cnt >= PKG_POOL_MAX || g_pkg_pool_bytes + bytes > PKG_POOL_MAX_BYTES)) {
+        ev_ref[nev] = g_pkg_pool[0].tex;
+        ev_fence[nev] = g_pkg_pool[0].fence;
+        nev++;
+        g_pkg_pool_bytes -= g_pkg_pool[0].bytes;
+        cnt--;
+        if (cnt) memmove(&g_pkg_pool[0], &g_pkg_pool[1], cnt * sizeof g_pkg_pool[0]);
+    }
+    g_pkg_pool[cnt++] = (pkg_pool_ent){.tex = ref, .fence = fence, .t = now, .bytes = bytes};
+    g_pkg_pool_bytes += bytes;
+    atomic_store_explicit(&g_pkg_pool_n, cnt, memory_order_relaxed);
+    os_unfair_lock_unlock(&g_pkg_pool_lk);
+    for (unsigned i = 0; i < nev; i++) {
+        id<MTLTexture> old = CFBridgingRelease(ev_ref[i]);
+        defer_obj_at(old, 0, ev_fence[i]);
+    }
+    return 1;
+}
+
+id<MTLTexture> pkg_pool_take(MTLTextureDescriptor *d) {
+    if (!d || d.storageMode != MTLStorageModePrivate || d.sampleCount > 1 ||
+        !atomic_load_explicit(&g_pkg_pool_n, memory_order_relaxed))
+        return nil;
+    uint64_t done = atomic_load_explicit(&g_done, memory_order_acquire);
+    for (;;) {
+        CFTypeRef ref = NULL;
+        uint64_t fence = 0;
+        os_unfair_lock_lock(&g_pkg_pool_lk);
+        unsigned cnt = atomic_load_explicit(&g_pkg_pool_n, memory_order_relaxed);
+        for (int i = (int)cnt - 1; i >= 0; i--) {
+            if (g_pkg_pool[i].fence > done) continue;
+            id<MTLTexture> t = (__bridge id<MTLTexture>)g_pkg_pool[i].tex;
+            if (t.textureType == d.textureType && t.pixelFormat == d.pixelFormat &&
+                t.width == d.width && t.height == d.height && t.depth == d.depth &&
+                t.arrayLength == d.arrayLength && t.mipmapLevelCount == d.mipmapLevelCount &&
+                t.sampleCount == d.sampleCount && t.storageMode == d.storageMode &&
+                (t.usage & d.usage) == d.usage) {
+                ref = g_pkg_pool[i].tex;
+                fence = g_pkg_pool[i].fence;
+                g_pkg_pool_bytes -= g_pkg_pool[i].bytes;
+                cnt--;
+                if ((unsigned)i < cnt) memmove(&g_pkg_pool[i], &g_pkg_pool[i + 1], (cnt - (unsigned)i) * sizeof g_pkg_pool[0]);
+                atomic_store_explicit(&g_pkg_pool_n, cnt, memory_order_relaxed);
+                break;
+            }
+        }
+        os_unfair_lock_unlock(&g_pkg_pool_lk);
+        if (!ref) return nil;
+        id<MTLTexture> cand = CFBridgingRelease(ref);
+        if (own_object_free(cand)) {
+            atomic_fetch_add_explicit(&g_pkg_pool_hits, 1, memory_order_relaxed);
+            return cand;
+        }
+        defer_obj_at(cand, 0, fence);
+    }
+}
+
+void pkg_pool_each(void (^fn)(id<MTLTexture> t)) {
+    if (!fn || !atomic_load_explicit(&g_pkg_pool_n, memory_order_relaxed)) return;
+    NSMutableArray<id<MTLTexture>> *snap = nil;
+    os_unfair_lock_lock(&g_pkg_pool_lk);
+    unsigned cnt = atomic_load_explicit(&g_pkg_pool_n, memory_order_relaxed);
+    if (cnt) {
+        snap = [NSMutableArray arrayWithCapacity:cnt];
+        for (unsigned i = 0; i < cnt; i++) [snap addObject:(__bridge id<MTLTexture>)g_pkg_pool[i].tex];
+    }
+    os_unfair_lock_unlock(&g_pkg_pool_lk);
+    for (id<MTLTexture> t in snap) fn(t);
+}
+
 void spare_note(NvPkg *pk) { if (!g_spare_pkgs) g_spare_pkgs = [NSHashTable weakObjectsHashTable]; pk->spare_t = clock_gettime_nsec_np(CLOCK_MONOTONIC); [g_spare_pkgs addObject:pk]; }
 uint64_t spare_trim(int all, unsigned *n_out) { @autoreleasepool {
     unsigned n = 0; uint64_t b = 0, now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-    if (!g_spare_pkgs.count || (!all && now - g_spare_last < 250000000ull)) { if (n_out) *n_out = 0; return 0; }
+    unsigned pn0 = atomic_load_explicit(&g_pkg_pool_n, memory_order_relaxed);
+    if ((!g_spare_pkgs.count && !pn0) || (!all && now - g_spare_last < 250000000ull)) { if (n_out) *n_out = 0; return 0; }
     g_spare_last = now;
     NSMutableArray *gone = nil;
     uint64_t held = 0;
@@ -266,6 +368,31 @@ uint64_t spare_trim(int all, unsigned *n_out) { @autoreleasepool {
         [gone addObject:pk];
     }
     for (NvPkg *pk in gone) [g_spare_pkgs removeObject:pk];
+    CFTypeRef ev_ref[PKG_POOL_MAX];
+    uint64_t ev_fence[PKG_POOL_MAX];
+    unsigned nev = 0;
+    os_unfair_lock_lock(&g_pkg_pool_lk);
+    unsigned cnt = atomic_load_explicit(&g_pkg_pool_n, memory_order_relaxed);
+    unsigned keep = 0;
+    for (unsigned i = 0; i < cnt; i++) {
+        if (all || now - g_pkg_pool[i].t >= g_spare_idle_ns) {
+            ev_ref[nev] = g_pkg_pool[i].tex;
+            ev_fence[nev] = g_pkg_pool[i].fence;
+            nev++;
+            n++;
+            b += g_pkg_pool[i].bytes;
+            g_pkg_pool_bytes -= g_pkg_pool[i].bytes;
+        } else {
+            if (keep != i) g_pkg_pool[keep] = g_pkg_pool[i];
+            keep++;
+        }
+    }
+    atomic_store_explicit(&g_pkg_pool_n, keep, memory_order_relaxed);
+    os_unfair_lock_unlock(&g_pkg_pool_lk);
+    for (unsigned i = 0; i < nev; i++) {
+        id<MTLTexture> old = CFBridgingRelease(ev_ref[i]);
+        defer_obj_at(old, 0, ev_fence[i]);
+    }
     atomic_fetch_add(&g_spare_trimmed, n); atomic_fetch_add(&g_spare_trimmed_bytes, b); atomic_store(&g_spare_held, held);
     if (n_out) *n_out = n;
     return b;
@@ -324,7 +451,7 @@ NvPkg *pkg_shared_locked(const tex_t *t, const alias_key *ak) {
     if (pm) {
         alias_key k = pkg_share_key_from(ak);
         NvPkgRef *r = hm_get_id(pm, &k);
-        if (r) { pk = r->pkg; if (!pk || pk->retired) { pk = nil; hm_del_id(pm, &k); } }   // a dead or retired entry reads as a missing one
+        if (r) { pk = r->pkg; if (!pk || atomic_load_explicit(&pk->retired, memory_order_acquire)) { pk = nil; hm_del_id(pm, &k); } }   // a dead or retired entry reads as a missing one
     }
     return pk;
 }
@@ -415,9 +542,26 @@ static os_unfair_lock g_pkg_hot_mu = OS_UNFAIR_LOCK_INIT;
 static void **g_pkg_hot;
 static size_t g_npkg_hot, g_cpkg_hot;
 static _Atomic size_t g_pkg_hot_live;
+static void pkg_hot_remove_locked(NvPkg *pk) {
+    uint32_t pos = atomic_load_explicit(&pk->hot_pos, memory_order_relaxed);
+    if (!pos) return;
+    size_t idx = (size_t)pos - 1;
+    void *last = g_pkg_hot[--g_npkg_hot];
+    if (idx < g_npkg_hot) {
+        g_pkg_hot[idx] = last;
+        atomic_store_explicit(&((__bridge NvPkg *)last)->hot_pos, (uint32_t)(idx + 1), memory_order_release);
+    }
+    atomic_store_explicit(&pk->hot_pos, 0, memory_order_release);
+    atomic_store_explicit(&g_pkg_hot_live, g_npkg_hot, memory_order_release);
+}
 static int pkg_hot_add(NvPkg *pk) {
+    if (atomic_load_explicit(&pk->retired, memory_order_acquire)) return 0;
     os_unfair_lock_lock(&g_pkg_hot_mu);
-    if (!pk->hot_pos) {
+    if (atomic_load_explicit(&pk->retired, memory_order_acquire)) {
+        os_unfair_lock_unlock(&g_pkg_hot_mu);
+        return 0;
+    }
+    if (!atomic_load_explicit(&pk->hot_pos, memory_order_relaxed)) {
         if (g_npkg_hot == g_cpkg_hot) {
             size_t nc = g_cpkg_hot ? g_cpkg_hot * 2 : 16;
             void **nv = nc > g_cpkg_hot && nc <= SIZE_MAX / sizeof *nv
@@ -426,21 +570,51 @@ static int pkg_hot_add(NvPkg *pk) {
             g_pkg_hot = nv; g_cpkg_hot = nc;
         }
         g_pkg_hot[g_npkg_hot++] = (__bridge void *)pk;
-        pk->hot_pos = (uint32_t)g_npkg_hot;
+        atomic_store_explicit(&pk->hot_pos, (uint32_t)g_npkg_hot, memory_order_release);
         atomic_store_explicit(&g_pkg_hot_live, g_npkg_hot, memory_order_release);
     }
     os_unfair_lock_unlock(&g_pkg_hot_mu);
     return 1;
 }
 static void pkg_hot_del(NvPkg *pk) {
-    if (!pk->hot_pos && !atomic_load_explicit(&g_pkg_hot_live, memory_order_acquire)) return;
+    if (!atomic_load_explicit(&pk->hot_pos, memory_order_acquire)) return;
     os_unfair_lock_lock(&g_pkg_hot_mu);
-    if (pk->hot_pos) {
-        size_t idx = (size_t)pk->hot_pos - 1;
-        void *last = g_pkg_hot[--g_npkg_hot];
-        if (idx < g_npkg_hot) { g_pkg_hot[idx] = last; ((__bridge NvPkg *)last)->hot_pos = (uint32_t)(idx + 1); }
-        pk->hot_pos = 0;
-        atomic_store_explicit(&g_pkg_hot_live, g_npkg_hot, memory_order_release);
+    pkg_hot_remove_locked(pk);
+    os_unfair_lock_unlock(&g_pkg_hot_mu);
+}
+void pkg_hot_retire(NvPkg *pk) {
+    if (!pk) return;
+    if (atomic_load_explicit(&pk->retired, memory_order_acquire) &&
+        !atomic_load_explicit(&pk->hot_pos, memory_order_acquire)) return;
+    os_unfair_lock_lock(&g_pkg_hot_mu);
+    atomic_store_explicit(&pk->retired, 1, memory_order_release);
+    pkg_hot_remove_locked(pk);
+    os_unfair_lock_unlock(&g_pkg_hot_mu);
+}
+void pkg_hot_drop_pool(const void *pool) {
+    if (!pool || !atomic_load_explicit(&g_pkg_hot_live, memory_order_acquire)) return;
+    os_unfair_lock_lock(&g_pkg_hot_mu);
+    for (size_t k = g_npkg_hot; k-- > 0; ) {
+        __unsafe_unretained NvPkg *pk = (__bridge NvPkg *)g_pkg_hot[k];
+        if (pk->pool != pool) continue;
+        atomic_store_explicit(&pk->retired, 1, memory_order_release);
+        pkg_hot_remove_locked(pk);
+    }
+    os_unfair_lock_unlock(&g_pkg_hot_mu);
+}
+void mtl_pkg_hot_drop_mem(const void *mem, uint64_t size) {
+    if (!mem || !size || !atomic_load_explicit(&g_pkg_hot_live, memory_order_acquire)) return;
+    uintptr_t lo = (uintptr_t)mem;
+    uintptr_t hi = size > UINTPTR_MAX - lo ? UINTPTR_MAX : lo + (uintptr_t)size;
+    os_unfair_lock_lock(&g_pkg_hot_mu);
+    for (size_t k = g_npkg_hot; k-- > 0; ) {
+        __unsafe_unretained NvPkg *pk = (__bridge NvPkg *)g_pkg_hot[k];
+        if (!pk->mem || !pk->size) continue;
+        uintptr_t plo = pk->mem;
+        uintptr_t phi = pk->size > UINTPTR_MAX - plo ? UINTPTR_MAX : plo + (uintptr_t)pk->size;
+        if (plo >= hi || phi <= lo) continue;
+        atomic_store_explicit(&pk->retired, 1, memory_order_release);
+        pkg_hot_remove_locked(pk);
     }
     os_unfair_lock_unlock(&g_pkg_hot_mu);
 }
@@ -541,16 +715,30 @@ void pkg_prot_span(const NvPkg *pk, const tex_t *t, uintptr_t *plo, uintptr_t *p
     if (hi <= lo) { *plo = e; *phi = e; return; }
     *plo = lo; *phi = hi;
 }
-int pkg_hot_edges_changed(const NvPkg *pk, const tex_t *t) {
-    if (!pk || !pk->hot_edge || !t->mem) return 0;
+// Byte ranges of demoted (unprotected) edge pages that changed since pk->stamp (or cannot be safely compared
+// because a GPU write overlaps the texture or an edge snapshot is missing). Shared by dirty detection
+// (pkg_hot_edges_changed) and partial-upload selection (pkg_written, called after nvn_dirty_protect).
+int pkg_hot_dirty_ranges(const NvPkg *pk, const tex_t *t, uintptr_t out[2][2]) {
+    if (!pk || !pk->hot_edge || !t || !t->mem) return 0;
     uint64_t lo = (uint64_t)(uintptr_t)t->mem, hi = lo + t->L.size;
-    if (tx_pkg_edge_gpu_busy(t, lo, hi)) return 1;
+    int busy = tx_pkg_edge_gpu_busy(t, lo, hi);
     uintptr_t r[2][2], ia, ie; pkg_edge_ranges(t, r, &ia, &ie);
+    int n = 0;
     for (int i = 0; i < 2; i++) {
-        if (!(pk->hot_edge & (1u << i)) || !pk->edge_n[i]) continue;
-        if (!pk->edge[i] || !r[i][0] || memcmp(pk->edge[i], (const void *)r[i][0], pk->edge_n[i])) return 1;
+        if (!(pk->hot_edge & (1u << i)) || r[i][1] <= r[i][0]) continue;
+        size_t len = (size_t)(r[i][1] - r[i][0]);
+        if (busy || !pk->edge[i] || pk->edge_n[i] != (uint32_t)len ||
+            memcmp(pk->edge[i], (const void *)r[i][0], len)) {
+            out[n][0] = r[i][0];
+            out[n][1] = r[i][1];
+            n++;
+        }
     }
-    return 0;
+    return n;
+}
+int pkg_hot_edges_changed(const NvPkg *pk, const tex_t *t) {
+    uintptr_t r[2][2];
+    return pkg_hot_dirty_ranges(pk, t, r) > 0;
 }
 void pkg_hot_edges_poll(void) {
     if (!atomic_load_explicit(&g_pkg_hot_live, memory_order_acquire)) return;
@@ -561,7 +749,7 @@ void pkg_hot_edges_poll(void) {
     for (size_t k = 0; k < g_npkg_hot; k++) {
         __unsafe_unretained NvPkg *pk = (__bridge NvPkg *)g_pkg_hot[k];
         if (!pk->hot_edge || !pk->mem || !pk->size || !pk->span) continue;
-        if (nvn_dirty_span((const void *)pk->mem, pk->size) != pk->span) continue;
+        if (!nvn_dirty_span_valid(pk->span, (const void *)pk->mem, pk->size, pk->stamp)) continue;
         uintptr_t r[2][2], ia, ie; pkg_edge_ranges_mem(pk->mem, pk->size, r, &ia, &ie);
         for (int i = 0; i < 2; i++) {
             if (!(pk->hot_edge & (1u << i)) || !pk->edge_n[i] || !r[i][0]) continue;
@@ -621,6 +809,7 @@ int pkg_edges_clean(NvPkg *pk, const tex_t *t) {   // the covered pages were wri
     }
     if (promote) {
         if (!pk->mem) { pk->mem = (uintptr_t)t->mem; pk->size = t->L.size; }
+        if (!pk->pool) pk->pool = t->pool;
         if (pkg_hot_add(pk)) pk->hot_edge |= promote;
     }
     uintptr_t plo, phi; pkg_prot_span(pk, t, &plo, &phi);
@@ -3072,7 +3261,7 @@ MTLTextureUsage tbuf_usage(MTLPixelFormat pf) {
 }
 
 void mtl_pkg_stats(uint64_t *uploads, uint64_t *reuploads) { *uploads = g_pkg_uploads; *reuploads = g_pkg_reuploads; }
-void mtl_spare_stats(uint64_t *held, uint64_t *trimmed, uint64_t *trimmed_mb) { *held = atomic_load(&g_spare_held); *trimmed = atomic_load(&g_spare_trimmed); *trimmed_mb = atomic_load(&g_spare_trimmed_bytes) >> 20; }
+void mtl_spare_stats(uint64_t *held, uint64_t *trimmed, uint64_t *trimmed_mb) { *held = atomic_load(&g_spare_held) + atomic_load_explicit(&g_pkg_pool_n, memory_order_relaxed); *trimmed = atomic_load(&g_spare_trimmed); *trimmed_mb = atomic_load(&g_spare_trimmed_bytes) >> 20; }
 uint64_t mtl_pkg_edge_skips(void) { return g_pkg_edge_skips; }
 void mtl_pkg_edge_stats(uint64_t *allocs, uint64_t *bytes, uint64_t *peak_bytes, uint64_t *fails, uint64_t *fail_bytes) {
     if (allocs) *allocs = atomic_load_explicit(&g_pkg_edge_allocs, memory_order_relaxed);

@@ -1117,7 +1117,7 @@ static uint64_t pkg_evict_idle(uint32_t idle_ds, unsigned *n_out) { @autorelease
         for (uint32_t j = 0; j < ns; j++) hm_del_id(pm, &ks[j]);
         free(ks);
     }
-    for (NvPkg *pk in victims) { atomic_store_explicit(&pk->wt_ok, 0, memory_order_release); n++; bytes += pk->tex.allocatedSize + (pk->spare && !pk->spare.heap ? pk->spare.allocatedSize : 0); }
+    for (NvPkg *pk in victims) { pk->no_pool = 1; atomic_store_explicit(&pk->wt_ok, 0, memory_order_release); n++; bytes += pk->tex.allocatedSize + (pk->spare && !pk->spare.heap ? pk->spare.allocatedSize : 0); }
     os_unfair_lock_unlock(&g_smu);
     for (int i = 0; i < g_ntreg; i++) { treg_t *r = &g_treg[i]; if (!r->ok || !r->t.serial || !nvn_hm_get(&gone_ser, &r->t.serial)) continue;
         treg_drop_views(r); r->evicted = 1; reg_bump(i, 0); pool_seen_clear(i); }
@@ -2733,8 +2733,9 @@ static int img_atomic_ok(id<MTLTexture> t, const nvn_rbind *b) {
     return fmt && tex_atomic_capable(base) && t.textureType == (MTLTextureType)b->dtt && t.sampleCount == 1;
 }
 // Snapshot substitution for same-pass feedback sampling (registered by fb_prepare, used by encode_args; see the notes before draw)
+enum { FB_SUB_MAX = 16 };
 static uint64_t g_draw_seq, g_fb_seq, g_fb_count; static int g_fb_n; static uint8_t g_fb_stages, g_fb_rebind;
-static __unsafe_unretained id<MTLTexture> g_fb_src[4]; static __strong id<MTLTexture> g_fb_use[4]; static uint64_t g_fb_rid[4]; static uint8_t g_fb_dtt[4];
+static __unsafe_unretained id<MTLTexture> g_fb_src[FB_SUB_MAX]; static __strong id<MTLTexture> g_fb_use[FB_SUB_MAX]; static uint64_t g_fb_rid[FB_SUB_MAX]; static uint8_t g_fb_dtt[FB_SUB_MAX];
 // Tables with their depth attachment views replaced, prepared before the draw opens its pass.
 enum { FB_POOL_TABLES = 8 };
 static struct {
@@ -2857,6 +2858,7 @@ static id<MTLBuffer> gmem_map_ex(int commit_res) {
     g_gmem_active = 1;
     for (int k = 0; k < g_nbig; k++) if (!g_big[k].full && addr_meets(g_big[k].lo, g_big[k].hi)) big_full_locked(&g_big[k], "raw global memory's pool table");   // the pool table reaches all of a large pool
     gen = atomic_load(&g_pool_gen); pidx_sort();
+    NSMutableArray<id<MTLBuffer>> *gone = nil;
     for (int k = 0; k < g_npool; k++) {
         pool_ent *p = &g_pools[g_pidx[k]];
         if (p->reach == REACH_SPAN && !p->res) continue;   // emit already-resident REACH_SPANs so interior base segments are not double-wired
@@ -2864,12 +2866,35 @@ static id<MTLBuffer> gmem_map_ex(int commit_res) {
         // A sparse virtual segment or ordinary pool covered by live block-linear textures, or a dedicated SHADER_CODE pool
         // with shader programs placed by nvnProgramSetShaders and no GPU data use, needs no zero-copy buffer in gmem_map.
         if (pool_gmem_skippable_locked(p)) {
+            if (p->ngsubs) { if (!gone) gone = [NSMutableArray array]; pool_drop_gsubs_locked(p, gone); }
             p->gmem_skip = 1;
             continue;
         }
         p->gmem_skip = 0;
         uint64_t lo = MAX((uint64_t)p->lo, end), hi = p->hi;
         if (lo >= hi) continue;
+        if (!gone) gone = [NSMutableArray array];
+        if (pool_gmem_prepare_carve_locked(p, gone)) {
+            for (int j = 0; j < p->ngsubs; j++) {
+                const pool_gsub *s = &p->gsubs[j];
+                uint64_t slo = MAX((uint64_t)s->lo, end), shi = s->hi;
+                if (slo >= shi) continue;
+                uint64_t delta = s->gpu - s->base;
+                while (slo < shi) {
+                    if (n == DMSH_GMEM_MAP_ENTRIES) { over++; break; }
+                    uint64_t sub_hi = shi;
+                    uint64_t next4g = ((slo >> 32) + 1) << 32;
+                    if (next4g > slo && next4g < sub_hi) sub_hi = next4g;
+                    if (sub_hi - slo > UINT32_MAX) sub_hi = slo + (1ull << 31);
+                    uint8_t *entry = t + (size_t)n++ * DMSH_GMEM_MAP_ENTRY;
+                    uint64_t e[4] = {slo, sub_hi, delta, (uint64_t)(uint32_t)(sub_hi - slo) << 32};
+                    memcpy(entry, e, sizeof e);
+                    slo = sub_hi;
+                }
+                if (slo > end) end = slo;
+            }
+            continue;
+        }
         if (!p->res) { pool_materialize(p); res_add(p->buf); p->res = 1; g_pool_res_n++; }
         uint64_t delta = p->gpu - p->base;
         // Split ranges that cross a 4 GiB boundary (or span a full 4 GiB) into 4 GiB-aligned / 2 GiB sub-ranges so every entry carries a non-zero 32-bit span
@@ -2886,6 +2911,7 @@ static id<MTLBuffer> gmem_map_ex(int commit_res) {
         }
         if (lo > end) end = lo;
     }
+    if (gone && gone.count) pool_gone_release(gone);
     os_unfair_lock_unlock(&g_mu);
     for (int k = n; k < g_gmem_t_hi; k++) {
         uint64_t z[4] = {~0ull, 0, 0, 0};
@@ -3949,10 +3975,11 @@ static __attribute__((noinline)) void ub_fix_init_sh(__unsafe_unretained NvShade
         const nvn_rbind *b = &sh->rf.b[i];
         // ub_bound(size) >= 256 for any non-zero binding, so fixw <= 64 (<= 256 bytes) can never be short-bound.
         if (b->kind == NVN_RB_CBUF && b->fixw > 64 && b->reg < 16 && n < 16) {
-            uint32_t need = 4u * b->fixw;
+            uint32_t words = b->fixw > 16384 ? 16384 : b->fixw;
+            uint32_t need = 4u * words;
             sh->ub_fix_reg[n] = (uint8_t)b->reg;
-            sh->ub_fix_short[n] = (need - 1u) & ~255u;
-            sh->ub_fix_need[n] = need;
+            sh->ub_fix_short256[n] = (uint8_t)((need - 1u) >> 8);
+            sh->ub_fix_words[n] = (uint16_t)words;
             n++;
         }
     }
@@ -3990,9 +4017,9 @@ static __attribute__((noinline)) int ub_padded_prepare_sh_slow(__unsafe_unretain
     uint64_t pgen = pool_gen_cur();
     for (uint8_t i = 0; i < n; i++) {
         int reg = sh->ub_fix_reg[i];
-        uint32_t need = sh->ub_fix_need[i];
         const p_bind_buf *u = &S.ubo[st][reg];
-        if (!u->addr || (u->size - 1u) >= sh->ub_fix_short[i]) continue;
+        if (!u->addr || ((u->size - 1u) >> 8) >= sh->ub_fix_short256[i]) continue;
+        uint32_t need = 4u * sh->ub_fix_words[i];
         if (ub_pad_cache_find(u->addr, u->size, need, pgen)) continue;
         void *mb = NULL; uint64_t mo = 0, gpu = 0;
         uint64_t ul = cb_len(sh, reg, u->size);
@@ -4017,7 +4044,7 @@ static inline __attribute__((always_inline)) int ub_padded_prepare_sh(__unsafe_u
     const p_bind_buf *ubos = S.ubo[st];
     for (uint8_t i = 0; i < n; i++) {
         const p_bind_buf *u = &ubos[sh->ub_fix_reg[i]];
-        if (__builtin_expect(u->addr && (u->size - 1u) < sh->ub_fix_short[i], 0))
+        if (__builtin_expect(u->addr && ((u->size - 1u) >> 8) < sh->ub_fix_short256[i], 0))
             return ub_padded_prepare_sh_slow(sh, st, prepare);
     }
     return 0;
@@ -4248,6 +4275,7 @@ static void sblen_put(uint32_t *t, const nvn_rbind *b, __unsafe_unretained id<MT
 }
 const uint8_t **nvn_sparse_buffer_pages(uint64_t a, uint64_t *n, uint64_t direct_end);
 uint64_t nvn_vpool_mapped_span(uint64_t a);
+int nvn_vpool_mapped_bounds(uint64_t a, uint64_t *lo_out, uint64_t *hi_out, uint64_t *map_gen_out, int *has_shadow_out);
 // A dispatch's hoisted first-invocation store follows the same mapping as its shader.
 static void storage_initial_store(const p_bind_buf *u, uint64_t word, uint32_t value) {
     if (!u->addr) return;
